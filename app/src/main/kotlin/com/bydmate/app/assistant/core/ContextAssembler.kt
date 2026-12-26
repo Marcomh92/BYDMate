@@ -19,6 +19,7 @@ import com.bydmate.app.assistant.tools.CapabilityAvailability
 import com.bydmate.app.voice.AgentIdentity
 import com.bydmate.app.voice.AgentPersona
 import com.bydmate.app.voice.AgentPersonaPrompt
+import com.bydmate.app.voice.SpeakerSeat
 import com.bydmate.app.voice.VoiceLanguage
 import java.time.Instant
 import java.time.format.DateTimeFormatter
@@ -166,7 +167,7 @@ data class RouteSummary(
     val stale: Boolean = false,
 )
 
-/** Live vehicle facts for `<context>` (Appendix B); null fields are omitted from the message. */
+/** Live facts for `<context>` (Appendix B); null fields are omitted from the message. */
 data class LiveContext(
     /** Current speed in km/h; omitted when unknown or 0 (not moving). */
     val movingKmh: Int? = null,
@@ -178,6 +179,8 @@ data class LiveContext(
     val location: String? = null,
     /** Active route summary; null when no route is active. */
     val route: RouteSummary? = null,
+    /** The front seat the turn was spoken from; null when unknown or not spoken. */
+    val speaker: SpeakerSeat? = null,
 )
 
 /** The driver-facing block of one turn message (Appendix B, Section 4.3). */
@@ -379,6 +382,7 @@ class ContextAssembler(
     ): String {
         val attributes = mutableListOf<Pair<String, String>>()
         attributes += "time" to formatInPhoneZone(timeFormat, nowMs)
+        live.speaker?.let { attributes += "speaker" to it.wire }
         live.movingKmh?.takeIf { it > 0 }?.let { attributes += "moving" to "$it km/h" }
         live.batteryPercent?.let { attributes += "battery" to "$it%" }
         live.rangeKm?.let { attributes += "range" to "$it km" }

@@ -36,6 +36,7 @@ import com.bydmate.app.assistant.stage.SurfaceDropReason
 import com.bydmate.app.assistant.stage.SurfaceEvent
 import com.bydmate.app.assistant.safety.isV3Write
 import com.bydmate.app.di.AssistantApplicationScope
+import com.bydmate.app.voice.SpeakerSeat
 import com.bydmate.app.voice.VoiceJournal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -993,7 +994,7 @@ class AssistantVoiceBridge @Inject constructor(
         val voiceGate = armedVoiceGate()
         val startedAtElapsedMs = utteranceStartedAt()
         submitTurn(
-            TurnInput.voice(trimmed, startedAtElapsedMs = startedAtElapsedMs),
+            TurnInput.voice(trimmed, startedAtElapsedMs = startedAtElapsedMs, speaker = utteranceSpeaker()),
             userLine = trimmed,
             voiceConfirmationGate = voiceGate,
         )
@@ -1029,6 +1030,12 @@ class AssistantVoiceBridge @Inject constructor(
     private fun utteranceStartedAt(): Long? {
         val session = synchronized(portLock) { port } ?: return null
         return runCatching { session.utteranceStartedAtElapsedMs() }.getOrNull()
+    }
+
+    /** The front seat the attached voice port heard the utterance from; null when unknown. */
+    private fun utteranceSpeaker(): SpeakerSeat? {
+        val session = synchronized(portLock) { port } ?: return null
+        return runCatching { session.utteranceSpeaker() }.getOrNull()
     }
 
     /**

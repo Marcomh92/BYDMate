@@ -369,6 +369,11 @@ class FakeVoiceSessionPort : VoiceSessionPort {
         tapIgnoredCount++
     }
 
+    /** The seat the next utterances are reported from. */
+    var speaker: com.bydmate.app.voice.SpeakerSeat? = null
+
+    override fun utteranceSpeaker(): com.bydmate.app.voice.SpeakerSeat? = speaker
+
     fun say(text: String) {
         check(utterances.tryEmit(text)) { "utterance buffer full" }
     }

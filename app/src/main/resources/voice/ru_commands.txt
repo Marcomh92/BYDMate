@@ -21,7 +21,9 @@
 #                                            take the other part's verb there)
 # Template syntax: words, <rule>, {slot}, [optional part], (a|b) choice, a|b at the top level.
 # COMMAND: dispatch strings joined by " + ", each {slot} replaced by its value; a value of several
-# symbols "a,b" repeats the command once per symbol, in that order. Built-ins:
+# symbols "a,b" repeats the command once per symbol, in that order. "@own" stands for the speaker's
+# own front seat and "@next" for the other one: the driver's and the passenger's, or the reverse
+# when the passenger speaks. Built-ins:
 #   TEMP +1, TEMP -1    cabin temperature one step up or down
 #   VOL PAYLOAD         media volume: +1, -1, mute, unmute or a level
 #   ASK QUESTION        a question answered from the car's readings, nothing runs: outside_temp,
@@ -65,13 +67,15 @@ list roof_pct: 7..49 => 天窗通风 ; 50..99 => 天窗打开50 ; 100 => 天窗�
 list roof_frac: на треть|на четверть => 天窗通风 ; на три четверти => 天窗打开50
 
 # ---- Windows -------------------------------------------------------------------------------
-# A bare singular "окно" and "моё окно" are the driver's; "левое"/"правое" alone are the rear
-# ones (the front ones are the driver's and the passenger's).
+# A bare singular "окно" and "моё окно" are the speaker's own (the driver's when the car cannot
+# tell who spoke); "левое"/"правое" alone are the rear ones (the front ones are the driver's and
+# the passenger's).
 
 rule okno: окно|окошко|стекло
-list win: <okno>|мое <okno>|<okno> водителя|<okno> у водителя|<okno> на водительской стороне
+list win: <okno>|мое <okno>|форточку => @own ;
+    <okno> водителя|<okno> у водителя|<okno> на водительской стороне
         |водительское [<okno>]|переднее левое <okno>|<okno> спереди слева|<okno> слева спереди
-        |форточку|форточку водителя|водительскую форточку => 主驾 ;
+        |форточку водителя|водительскую форточку => 主驾 ;
     <okno> пассажира|<okno> у пассажира|<okno> на пассажирской стороне|пассажирское [<okno>]
         |переднее правое <okno>|<okno> спереди справа|<okno> справа спереди
         |форточку пассажира|пассажирскую форточку => 副驾 ;
@@ -97,7 +101,7 @@ list wins: окна|все окна|стекла|все стекла|окошк�
 # Halfway.
 (<open>|<close>|<ajar>|<set>) {win} <half> => {win}半开
 <open> <half> {win} => {win}半开
-<open> пол окна => 主驾半开
+<open> пол окна => @own半开
 solo {win} <half> => {win}半开
 (<open>|<close>|<ajar>|<set>) {wins} <half> => {wins}半开
 <open> <half> {wins} => {wins}半开
@@ -109,7 +113,7 @@ solo {wins} <half> => {wins}半开
 <open> {win} <little> => {win}通风
 <air> {win} => {win}通风
 <set> {win} на проветривание => {win}通风
-сделай щелку в окне => 主驾通风
+сделай щелку в окне => @own通风
 solo {win} <little> => {win}通风
 <ajar> {wins} [<little>] => {wins}通风
 {wins} <ajar> => {wins}通风
@@ -138,7 +142,8 @@ solo {wins} {frac} => {wins}{frac}
 
 # Every window but some: each door that is left gets its own command.
 rule all_wins: окна|все окна|стекла|все стекла
-list kept: водительского [окна]|моего [окна]|водителя|переднего левого [окна] => 副驾,后左,后右 ;
+list kept: моего [окна] => @next,后左,后右 ;
+    водительского [окна]|водителя|переднего левого [окна] => 副驾,后左,后右 ;
     пассажирского [окна]|пассажира|переднего правого [окна] => 主驾,后左,后右 ;
     заднего левого [окна] => 主驾,副驾,后右 ;
     заднего правого [окна] => 主驾,副驾,后左 ;
@@ -186,8 +191,8 @@ rule heat: подогрев|обогрев
 rule blow: вентиляцию|вентиляция|обдув
 rule seat1: сиденья|сидения|сиденя|кресла
 rule seats: сидений|кресел
-list seat: <seat1>|<seat1> водителя|водительского <seat1>|моего <seat1>|левого <seat1>
-        |переднего левого <seat1> => 主驾 ;
+list seat: <seat1>|моего <seat1> => @own ;
+    <seat1> водителя|водительского <seat1>|левого <seat1>|переднего левого <seat1> => 主驾 ;
     <seat1> пассажира|пассажирского <seat1>|правого <seat1>|переднего правого <seat1> => 副驾 ;
     <seats>|всех <seats>|обоих <seats>|передних <seats>|<seats> водителя и пассажира
         |<seats> слева и справа => 主驾,副驾

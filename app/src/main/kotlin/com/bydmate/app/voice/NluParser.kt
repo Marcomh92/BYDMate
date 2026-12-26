@@ -71,9 +71,14 @@ object NluParser {
         Log.i(TAG, "self-test: ${pack.selfTestPhrase} -> $summary")
     }
 
-    fun parse(text: String, language: VoiceLanguage = VoiceLanguage.RU): ParseResult {
+    /** [speaker] is whose window and seat a phrase means that names none ("my window"). */
+    fun parse(
+        text: String,
+        language: VoiceLanguage = VoiceLanguage.RU,
+        speaker: SpeakerSeat = SpeakerSeat.DRIVER,
+    ): ParseResult {
         val pack = VoiceLangPack.of(language) ?: return ParseResult.Unrecognized
-        return parse(text, dictionaries.getValue(pack).value, pack)
+        return parse(text, dictionaries.getValue(pack).value, pack, speaker)
     }
 
     /** [dict] is the loaded dictionary or null, exposed here so a failed load can be exercised
@@ -82,6 +87,7 @@ object NluParser {
         text: String,
         dict: VoiceDictionary?,
         pack: VoiceLangPack = VoiceLangPack.RU,
+        speaker: SpeakerSeat = SpeakerSeat.DRIVER,
     ): ParseResult {
         if (dict == null) {
             // Logged per call on purpose: the load itself may have happened before a log
@@ -91,18 +97,23 @@ object NluParser {
         }
         val words = pack.words(text)
         if (words.isEmpty()) return ParseResult.Unrecognized
-        val result = dict.match(words) ?: compound(words, dict, pack) ?: ParseResult.Unrecognized
+        val result = dict.match(words, speaker = speaker) ?: compound(words, dict, pack, speaker) ?: ParseResult.Unrecognized
         if (result is ParseResult.Unrecognized) Log.i(TAG, "no match: words=${words.joinToString(" ").take(80)}")
         return result
     }
 
     /** Every part between the pack's compound joiners as its commands, or null when some part is
      *  not a command of its own (a step, the volume, a question and a verbless phrase never are). */
-    private fun compound(words: List<String>, dictionary: VoiceDictionary, pack: VoiceLangPack): ParseResult? {
+    private fun compound(
+        words: List<String>,
+        dictionary: VoiceDictionary,
+        pack: VoiceLangPack,
+        speaker: SpeakerSeat,
+    ): ParseResult? {
         val parts = pack.split(words)
         if (parts.size < 2) return null
         val commands = parts.map { part ->
-            (dictionary.match(part, inCompound = true) as? ParseResult.Command)?.commands ?: return null
+            (dictionary.match(part, inCompound = true, speaker) as? ParseResult.Command)?.commands ?: return null
         }
         return ParseResult.Command(commands.flatten())
     }

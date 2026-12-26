@@ -19,6 +19,8 @@ import com.bydmate.app.assistant.cards.InfoCardButton
 import com.bydmate.app.assistant.testkit.FakeVoiceSessionPort
 import com.bydmate.app.assistant.testkit.P2Harness
 import com.bydmate.app.assistant.testkit.ScriptedResponse
+import com.bydmate.app.voice.SpeakerSeat
+import com.bydmate.app.assistant.llm.LlmMessage
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -56,6 +58,28 @@ class AssistantVoiceBridgeTest {
         harness.llm.enqueueText(reply)
         harness.port.say(text)
         P2Harness.awaitTrue { harness.speech.allTexts().contains(reply) }
+    }
+
+    @Test
+    fun `the model and its commands know which seat the phrase came from`() {
+        harness.port.speaker = SpeakerSeat.PASSENGER
+        harness.llm.enqueue { toolCall("vehicle_control", """{"command":"window_own_close"}""") }
+        harness.llm.enqueueText("Your window is closing.")
+        harness.port.say("Close my window.")
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("Your window is closing.") }
+
+        val messages = harness.llm.lastRequest().messages
+        val turn = messages.filterIsInstance<LlmMessage.User>().last().content
+        assertTrue(turn, turn.contains(" speaker=\"passenger\""))
+        val result = messages.filterIsInstance<LlmMessage.Tool>().last().content
+        assertTrue(result, result.contains("window_passenger_close"))
+
+        harness.port.speaker = null
+        harness.llm.enqueueText("Hello.")
+        harness.port.say("Hi there.")
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("Hello.") }
+        val next = harness.llm.lastRequest().messages.filterIsInstance<LlmMessage.User>().last().content
+        assertFalse(next, next.contains("speaker="))
     }
 
     /**

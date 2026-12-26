@@ -175,6 +175,7 @@ class TurnRunner(
             tappedCard = input.tappedCard(),
             answer = answerEvidence(input, startedAt),
             screenCards = turnCardCloser(stager),
+            speaker = input.speaker,
         )
         val state = TurnState(
             turnId = turnId,
@@ -236,7 +237,7 @@ class TurnRunner(
         events.forEach { event -> turnOrigin = turnOrigin.merge(event.origin) }
         val message = assembler.turnMessage(
             input = input.driverInput(),
-            live = liveContext.current(),
+            live = liveContext.current().copy(speaker = input.speaker),
             events = events,
             entities = conversation.entityStore,
             callNowMs = wallClock(),

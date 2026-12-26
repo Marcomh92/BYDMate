@@ -6,6 +6,42 @@ import org.junit.Test
 
 class NluParserLanguageTest {
 
+    /** Unnamed and "my" are the speaker's; a named seat, both seats and the rear ones never move. */
+    @Test fun an_unnamed_window_or_seat_follows_the_speaker() {
+        fun commands(text: String, language: VoiceLanguage, speaker: SpeakerSeat) =
+            (NluParser.parse(text, language, speaker) as ParseResult.Command).commands
+
+        val own = listOf(
+            "close the window" to VoiceLanguage.EN to "打开0",
+            "close my window" to VoiceLanguage.EN to "打开0",
+            "turn on my seat heating" to VoiceLanguage.EN to "座椅加热1档",
+            "cierra mi ventana" to VoiceLanguage.ES to "打开0",
+            "закрой окно" to VoiceLanguage.RU to "打开0",
+            "открой пол окна" to VoiceLanguage.RU to "半开",
+            "включи подогрев моего сиденья" to VoiceLanguage.RU to "座椅加热1档",
+        )
+        for ((phrase, action) in own) {
+            val (text, language) = phrase
+            assertEquals(text, listOf("主驾$action"), commands(text, language, SpeakerSeat.DRIVER))
+            assertEquals(text, listOf("副驾$action"), commands(text, language, SpeakerSeat.PASSENGER))
+        }
+        assertEquals(
+            listOf("主驾打开0", "后左打开0", "后右打开0"),
+            commands("close all windows except mine", VoiceLanguage.EN, SpeakerSeat.PASSENGER),
+        )
+        val named = listOf(
+            "close the driver window", "close the passenger window", "close the left window", "heat both seats",
+            "close all windows except the driver window",
+        )
+        for (text in named) {
+            assertEquals(
+                text,
+                commands(text, VoiceLanguage.EN, SpeakerSeat.DRIVER),
+                commands(text, VoiceLanguage.EN, SpeakerSeat.PASSENGER),
+            )
+        }
+    }
+
     @Test fun ru_and_en_are_isolated_from_each_other() {
         assertEquals(ParseResult.Command("天窗打开0"), NluParser.parse("закрой люк", VoiceLanguage.RU))
         assertEquals(NluParser.parse("закрой люк"), NluParser.parse("закрой люк", VoiceLanguage.RU))

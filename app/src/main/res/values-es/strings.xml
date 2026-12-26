@@ -1248,6 +1248,8 @@
     <string name="settings_section_voice_agent">Asistente</string>
     <string name="settings_voice_model_downloading">Descargando… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Descomprimiendo… %1$d%%</string>
+    <string name="voice_listening_driver">Escuchando al conductor</string>
+    <string name="voice_listening_passenger">Escuchando al pasajero</string>
     <string name="voice_listening">Escuchando</string>
     <string name="voice_thinking">Pensando</string>
     <string name="voice_error_model_missing">El modelo de voz no está descargado. Descárgalo en Ajustes → Asistente.</string>

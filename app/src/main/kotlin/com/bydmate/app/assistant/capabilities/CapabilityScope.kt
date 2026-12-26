@@ -9,6 +9,7 @@ import com.bydmate.app.assistant.safety.SensitiveActionGate
 import com.bydmate.app.assistant.safety.TappedCardAction
 import com.bydmate.app.assistant.tools.ToolContext
 import com.bydmate.app.assistant.tools.ToolOrigin
+import com.bydmate.app.voice.SpeakerSeat
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** How the harness places a claimed [DialRequest] (Section 4.9). */
@@ -68,6 +69,7 @@ data class DialRequest(
  *   turns that cannot confirm or whose answer time is unknown.
  * @property screenCards closes the card on screen while the tool runs (`close_card`, a route start,
  *   a claimed call).
+ * @property speaker the front seat the turn was spoken from; null when unknown or not spoken.
  */
 @Suppress("LongParameterList") // the scope deliberately exposes every turn fact a tool may read
 class CapabilityScope(
@@ -80,6 +82,7 @@ class CapabilityScope(
     val tappedCard: TappedCardAction? = null,
     val answer: AnswerEvidence? = null,
     val screenCards: VisibleCardCloser = VisibleCardCloser.None,
+    val speaker: SpeakerSeat? = null,
 ) {
     private val dialClaimed = AtomicBoolean(false)
 

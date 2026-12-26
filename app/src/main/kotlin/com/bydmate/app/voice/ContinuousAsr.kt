@@ -20,6 +20,8 @@ sealed interface ContinuousAsrEvent {
     data class Partial(val text: String) : ContinuousAsrEvent
     object PartialCleared : ContinuousAsrEvent
     data class DecodeFailed(val reason: String) : ContinuousAsrEvent
+    /** A phrase the [PhraseGate] refused: it was never recognised. */
+    object PhraseIgnored : ContinuousAsrEvent
 }
 
 /**
@@ -28,6 +30,35 @@ sealed interface ContinuousAsrEvent {
  * closed), [closedAtNs] is the [System.nanoTime] at which the segment closed.
  */
 class PhraseTiming(val firstFrame: Int, val lastFrame: Int, val closedAtNs: Long)
+
+/**
+ * Decides, phrase by phrase, whether the recognizer listens to what it hears. Frame indexes are
+ * those of [PhraseTiming]. Called from the frame loop, [onRecognised] possibly from another thread.
+ */
+interface PhraseGate {
+    /**
+     * Whether the phrase heard so far, from [firstFrame] to [lastFrame], counts as speech to the
+     * assistant. While it does not, it is reported as silence.
+     */
+    fun isHeard(firstFrame: Int, lastFrame: Int): Boolean
+
+    /** Whether the closed [phrase] is recognised; false drops it before any recognition. */
+    fun accepts(phrase: PhraseTiming): Boolean
+
+    /** The sound to recognise the accepted [phrase] from; [segment] is what the recognizer heard. */
+    fun audio(phrase: PhraseTiming, segment: FloatArray): FloatArray = segment
+
+    /** The outcome of an accepted [phrase]: whether it held any words. Not called when the
+     *  recognition failed. */
+    fun onRecognised(phrase: PhraseTiming, hasText: Boolean)
+
+    /** Listens to everything. */
+    object Open : PhraseGate {
+        override fun isHeard(firstFrame: Int, lastFrame: Int) = true
+        override fun accepts(phrase: PhraseTiming) = true
+        override fun onRecognised(phrase: PhraseTiming, hasText: Boolean) = Unit
+    }
+}
 
 interface ContinuousAsr {
     fun isReady(): Boolean
@@ -45,6 +76,13 @@ interface ContinuousAsr {
         pcm: Flow<ShortArray>,
         onSpeechActivity: (Boolean) -> Unit,
     ): Flow<ContinuousAsrEvent> = transcribe(pcm)
+    /** [transcribe] that listens only to the phrases [gate] lets through. A recognizer that cannot
+     *  tell phrases apart ignores the gate, which is what the default does. */
+    fun transcribe(
+        pcm: Flow<ShortArray>,
+        gate: PhraseGate,
+        onSpeechActivity: (Boolean) -> Unit,
+    ): Flow<ContinuousAsrEvent> = transcribe(pcm, onSpeechActivity)
     /** Pre-build the recognizer ahead of the first PTT so its cold model load doesn't
      *  delay transcribe(). Default no-op so fakes/tests don't need to implement it. */
     fun warmUp() {}

@@ -1395,6 +1395,8 @@
     <string name="settings_section_voice_agent">Asystent</string>
     <string name="settings_voice_model_downloading">Pobieranie… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Rozpakowywanie… %1$d%%</string>
+    <string name="voice_listening_driver">Słucham kierowcy</string>
+    <string name="voice_listening_passenger">Słucham pasażera</string>
     <string name="voice_listening">Słucham</string>
     <string name="voice_thinking">Myślę</string>
     <string name="voice_error_model_missing">Model głosowy nie jest pobrany. Pobierz go w Ustawieniach, sekcja Asystent.</string>

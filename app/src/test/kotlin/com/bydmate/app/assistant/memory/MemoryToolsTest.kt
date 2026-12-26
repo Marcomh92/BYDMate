@@ -33,6 +33,7 @@ import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.tools.ToolOrigin
 import com.bydmate.app.assistant.tools.ToolResult
+import com.bydmate.app.voice.SpeakerSeat
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -87,6 +88,26 @@ class MemoryToolsTest {
         )
         assertEquals("updated", updated.status)
         assertEquals("Wife: Anna de Vries", ports.memory.fact("m1")!!.text)
+    }
+
+    @Test
+    fun `the passenger cannot replace the driver's comfort preference but can save a fact`() = runTest {
+        val ports = FakePorts()
+        val scope = ScopeFixture(driverSource = "Remember seat heating 3 for me", speaker = SpeakerSeat.PASSENGER)
+        val tool = RememberTool(ports.memory)
+
+        val refused = tool.execute(
+            validatedArgs(tool, """{"text":"Seat heating 3","applies_to":"seat"}"""),
+            scope.context(),
+        )
+        assertEquals("not_the_driver", refused.status)
+        assertNull(ports.memory.comfortText(ComfortPreference.SEAT))
+
+        val fact = tool.execute(
+            validatedArgs(tool, """{"text":"Passenger likes seat heating 3"}"""),
+            scope.context(),
+        )
+        assertEquals("saved", fact.status)
     }
 
     @Test

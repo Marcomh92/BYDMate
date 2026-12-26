@@ -446,6 +446,7 @@ data class SettingsUiState(
     val sttLockedSpecIds: Set<String> = emptySet(),
     val assistantWaitCue: Boolean = true,
     val assistantQuestionLongWait: Boolean = AssistantSettings.DEFAULT_QUESTION_LONG_WAIT,
+    val assistantSpeakerSeats: Boolean = AssistantSettings.DEFAULT_SPEAKER_SEATS,
     /** Brief or normal replies; model-facing, applies from the next conversation. */
     val assistantReplyStyle: ReplyStyle = ReplyStyle.BRIEF,
     val assistantEarlierToday: Boolean = true,
@@ -960,6 +961,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             val sttLockedSpecIds = lockedSttSpecIds(voiceModelDownloads.state.value.asrReady)
             val assistantWaitCue = assistantSettings.waitCueEnabled()
             val assistantQuestionLongWait = assistantSettings.questionLongWait()
+            val assistantSpeakerSeats = assistantSettings.speakerSeatsEnabled()
             val captureNavigatorText = loadCaptureNavigatorText()
             val assistantReplyStyle = assistantSettings.replyStyle()
             val assistantEarlierToday = assistantSettings.earlierTodayEnabled()
@@ -1038,6 +1040,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     sttLockedSpecIds = sttLockedSpecIds,
                     assistantWaitCue = assistantWaitCue,
                     assistantQuestionLongWait = assistantQuestionLongWait,
+                    assistantSpeakerSeats = assistantSpeakerSeats,
                     captureNavigatorText = captureNavigatorText,
                     assistantReplyStyle = assistantReplyStyle,
                     assistantEarlierToday = assistantEarlierToday,
@@ -2139,6 +2142,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun setAssistantQuestionLongWait(enabled: Boolean) {
         assistantSettings.setQuestionLongWait(enabled)
         _uiState.update { it.copy(assistantQuestionLongWait = enabled) }
+    }
+
+    /** Stores `assistant_speaker_seats`. */
+    fun setAssistantSpeakerSeats(enabled: Boolean) {
+        assistantSettings.setSpeakerSeatsEnabled(enabled)
+        _uiState.update { it.copy(assistantSpeakerSeats = enabled) }
     }
 
     /**

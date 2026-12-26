@@ -93,11 +93,17 @@ class LanguageRoutedAsr(
     override fun transcribe(
         pcm: Flow<ShortArray>,
         onSpeechActivity: (Boolean) -> Unit,
+    ): Flow<ContinuousAsrEvent> = transcribe(pcm, PhraseGate.Open, onSpeechActivity)
+
+    override fun transcribe(
+        pcm: Flow<ShortArray>,
+        gate: PhraseGate,
+        onSpeechActivity: (Boolean) -> Unit,
     ): Flow<ContinuousAsrEvent> = flow {
         val (bound, engine) = acquireCurrent(retainSession = true)
         try {
             val gatedPcm = pcm.takeWhile { boundKey(language()) == bound }
-            emitAll(engine.transcribe(gatedPcm, onSpeechActivity))
+            emitAll(engine.transcribe(gatedPcm, gate, onSpeechActivity))
         } finally {
             finishSession(engine)
         }

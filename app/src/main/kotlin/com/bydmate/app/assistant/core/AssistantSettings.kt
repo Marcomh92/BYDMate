@@ -261,6 +261,17 @@ class AssistantSettings(
         putBoolean(KEY_LIVE_TRANSCRIPTION, enabled)
     }
 
+    /**
+     * `assistant_speaker_seats`: tell the driver from the front passenger with the two cabin
+     * microphones (default on). Read when a session starts, so a change applies from the next one.
+     */
+    fun speakerSeatsEnabled(): Boolean = speakerSeatsEnabledFromPrefs(prefs)
+
+    /** Stores the driver and passenger recognition toggle. */
+    fun setSpeakerSeatsEnabled(enabled: Boolean) {
+        putBoolean(KEY_SPEAKER_SEATS, enabled)
+    }
+
     // --- Speech-to-text model selection ---
 
     /** `stt_offline_model_<lang>`: offline choice for [language] (`auto`, `cloud` or a model id). */
@@ -1388,6 +1399,7 @@ class AssistantSettings(
         const val KEY_SILENCE_THRESHOLD_MS = "assistant_silence_threshold_ms"
         const val KEY_QUESTION_LONG_WAIT = "assistant_question_long_wait"
         const val KEY_LIVE_TRANSCRIPTION = "assistant_live_transcription"
+        const val KEY_SPEAKER_SEATS = "assistant_speaker_seats"
         const val KEY_WAIT_CUE = "assistant_wait_cue"
         const val KEY_REPLY_STYLE = "assistant_reply_style"
         const val KEY_EARLIER_TODAY = "assistant_earlier_today"
@@ -1780,6 +1792,7 @@ class AssistantSettings(
         const val MIN_SILENCE_THRESHOLD_MS = 300
         const val MAX_SILENCE_THRESHOLD_MS = 10_000
         const val DEFAULT_LIVE_TRANSCRIPTION = true
+        const val DEFAULT_SPEAKER_SEATS = true
         const val DEFAULT_STT_LOCAL_FALLBACK = true
         const val DEFAULT_CARD_SECONDS = 15
         const val DEFAULT_MEMORY_MAX_FACTS = 30
@@ -1882,18 +1895,17 @@ class AssistantSettings(
          * ([DEFAULT_LIVE_TRANSCRIPTION]), matching [liveTranscriptionEnabled].
          */
         fun liveTranscriptionEnabledFromPrefs(prefs: SharedPreferences): Boolean =
-            liveTranscriptionFrom(snapshot(prefs))
+            toggleFrom(snapshot(prefs)[KEY_LIVE_TRANSCRIPTION], DEFAULT_LIVE_TRANSCRIPTION)
 
-        private fun liveTranscriptionFrom(all: Map<String, *>): Boolean =
-            when (val raw = all[KEY_LIVE_TRANSCRIPTION]) {
-                is Boolean -> raw
-                is String -> when (raw.trim().lowercase(Locale.ROOT)) {
-                    "true" -> true
-                    "false" -> false
-                    else -> DEFAULT_LIVE_TRANSCRIPTION
-                }
-                else -> DEFAULT_LIVE_TRANSCRIPTION
-            }
+        /** Reads the driver and passenger recognition toggle from [prefs], like [speakerSeatsEnabled]. */
+        fun speakerSeatsEnabledFromPrefs(prefs: SharedPreferences): Boolean =
+            toggleFrom(snapshot(prefs)[KEY_SPEAKER_SEATS], DEFAULT_SPEAKER_SEATS)
+
+        private fun toggleFrom(raw: Any?, default: Boolean): Boolean = when (raw) {
+            is Boolean -> raw
+            is String -> raw.trim().lowercase(Locale.ROOT).toBooleanStrictOrNull() ?: default
+            else -> default
+        }
 
         private fun snapshot(prefs: SharedPreferences): Map<String, *> =
             runCatching { prefs.all }.getOrNull().orEmpty()
@@ -1970,7 +1982,7 @@ class AssistantSettings(
             source = SttProviderCatalog.resolveSource(all[KEY_STT_SOURCE] as? String),
             modelForProvider = { providerId -> sttModelFrom(all, providerId) },
             localFallback = sttLocalFallbackFrom(all),
-            liveTranscription = liveTranscriptionFrom(all),
+            liveTranscription = toggleFrom(all[KEY_LIVE_TRANSCRIPTION], DEFAULT_LIVE_TRANSCRIPTION),
         )
 
         /**

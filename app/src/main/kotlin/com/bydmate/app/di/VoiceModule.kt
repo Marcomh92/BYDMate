@@ -429,12 +429,19 @@ object VoiceModule {
         AutoVoiceDuck(helper::setAutoVoiceActive, ctx.getSharedPreferences("voice", Context.MODE_PRIVATE))
 
     @Provides @Singleton
-    fun provideAudioCapture(@ApplicationContext ctx: Context, autoVoiceDuck: AutoVoiceDuck) =
-        AudioCapture(
-            ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager,
-            ctx.getSharedPreferences("voice", Context.MODE_PRIVATE),
+    fun provideAudioCapture(@ApplicationContext ctx: Context, autoVoiceDuck: AutoVoiceDuck): AudioCapture {
+        val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val prefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+        return AudioCapture(
+            audioManager,
+            prefs,
             autoVoiceDuck,
+            useCabinMicrophones = {
+                AssistantSettings.speakerSeatsEnabledFromPrefs(prefs) &&
+                    audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED).toBoolean()
+            },
         )
+    }
 
     @Provides @Singleton
     fun provideVoiceEarcon(@ApplicationContext ctx: Context): VoiceEarcon {

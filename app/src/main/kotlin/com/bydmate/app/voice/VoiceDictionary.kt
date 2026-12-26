@@ -18,14 +18,19 @@ class VoiceDictionary internal constructor(
     /**
      * What [words] (already normalized by [words]) runs, or null when no phrase equals them or two
      * phrases disagree. [inCompound]: the words are one part of an "A and B" utterance, where a `solo` template
-     * (a phrase without its own verb) never matches.
+     * (a phrase without its own verb) never matches. [speaker] is whose window and seat a phrase
+     * means that names none.
      */
-    fun match(words: List<String>, inCompound: Boolean = false): ParseResult? {
+    fun match(
+        words: List<String>,
+        inCompound: Boolean = false,
+        speaker: SpeakerSeat = SpeakerSeat.DRIVER,
+    ): ParseResult? {
         val numbers = words.mapNotNull { VoiceNormalizer.number(it) }
         val key = words.joinToString(" ") { if (VoiceNormalizer.number(it) != null) NUM else it }
         return byKey[key].orEmpty()
             .filter { !inCompound || !it.template.solo }
-            .mapNotNull { it.resolve(numbers) }
+            .mapNotNull { it.resolve(numbers, speaker) }
             .distinct()
             .singleOrNull()
     }
@@ -43,10 +48,11 @@ class VoiceDictionary internal constructor(
         list.flatMapIndexed { i, a -> list.drop(i + 1).mapNotNull { b -> conflict(key, a, b) } }
     }
 
-    private fun conflict(key: String, a: DictPhrase, b: DictPhrase): String? {
+    private fun conflict(key: String, a: DictPhrase, b: DictPhrase): String? = SpeakerSeat.entries.firstNotNullOfOrNull { s ->
         val shared = b.tuples().toSet()
-        val t = a.tuples().firstOrNull { it in shared && a.resolve(it) != b.resolve(it) } ?: return null
-        return "\"${spell(key, t)}\": line ${a.template.line} => ${a.resolve(t)}, line ${b.template.line} => ${b.resolve(t)}"
+        a.tuples().firstOrNull { it in shared && a.resolve(it, s) != b.resolve(it, s) }?.let { t ->
+            "\"${spell(key, t)}\": line ${a.template.line} => ${a.resolve(t, s)}, line ${b.template.line} => ${b.resolve(t, s)}"
+        }
     }
 
     private fun spell(key: String, numbers: List<Int>): String {
@@ -87,15 +93,32 @@ internal class DictTemplate(val line: Int, val solo: Boolean, val output: Comman
 /** One expanded phrase: the numbers it accepts, the slot values its words chose, its template. */
 internal class DictPhrase(val nums: List<Num>, val values: Map<String, String>, val template: DictTemplate) {
 
-    fun resolve(numbers: List<Int>): ParseResult? {
+    fun resolve(numbers: List<Int>, speaker: SpeakerSeat = SpeakerSeat.DRIVER): ParseResult? {
         if (numbers.size != nums.size || nums.indices.any { numbers[it] !in nums[it].range }) return null
         val ranged = nums.indices.mapNotNull { i -> nums[i].slot?.let { it to numbers[i].toString() } }
-        return template.output.resolve(values + ranged)
+        val result = template.output.resolve(values + ranged)
+        return if (result is ParseResult.Command) result.spokenFrom(speaker) else result
     }
 
     /** Every number combination the phrase accepts (one empty list when it holds no number). */
     fun tuples(): List<List<Int>> =
         nums.fold(listOf(emptyList())) { acc, n -> acc.flatMap { t -> n.range.map { t + it } } }
+}
+
+/** The dictionary's names for the speaker's own front seat and for the one beside it. */
+private const val OWN_SEAT = "@own"
+private const val NEXT_SEAT = "@next"
+
+private val SpeakerSeat.symbol: String
+    get() = when (this) {
+        SpeakerSeat.DRIVER -> "主驾"
+        SpeakerSeat.PASSENGER -> "副驾"
+    }
+
+/** These commands with [OWN_SEAT] and [NEXT_SEAT] filled in for a phrase said by [speaker]. */
+private fun ParseResult.Command.spokenFrom(speaker: SpeakerSeat): ParseResult.Command {
+    val next = SpeakerSeat.entries.first { it != speaker }
+    return ParseResult.Command(commands.map { it.replace(OWN_SEAT, speaker.symbol).replace(NEXT_SEAT, next.symbol) })
 }
 
 /** The command side of a template line. */

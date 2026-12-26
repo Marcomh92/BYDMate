@@ -11,6 +11,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 @Suppress("TooManyFunctions") // one capture/duck stack under one lock: capture, duck, restore, level and focus
@@ -19,6 +20,8 @@ class AudioCapture(
     private val prefs: SharedPreferences,
     // Owns the media duck while a firmware voice duck lease is live (#353).
     private val autoVoiceDuck: AutoVoiceDuck = AutoVoiceDuck.OFF,
+    // Asked at every session start: whether to record both cabin microphones to place the speaker.
+    private val useCabinMicrophones: () -> Boolean = { false },
 ) {
 
     companion object {
@@ -39,6 +42,7 @@ class AudioCapture(
             MediaRecorder.AudioSource.UNPROCESSED,          // 9
             MediaRecorder.AudioSource.DEFAULT,              // 0
         )
+        private const val MAX_CABIN_MICROPHONE_FAILURES = 3
         internal const val DUCK_VOLUME_INDEX = 1
         private const val TAG = "AudioCapture"
         // Pre-duck media volume survives process death here; restoreStuckDuck() reads it
@@ -75,6 +79,11 @@ class AudioCapture(
     // Last denied focus result already logged; keeps a denial streak to one log line.
     private var lastDeniedFocusResult: Int? = null
 
+    // Attempts in a row that did not get the cabin microphone pair. Each one delays the start of a
+    // session, so a car without the pair stops being asked; a microphone that was only busy is not
+    // written off after one try.
+    private val cabinMicrophoneFailures = AtomicInteger(0)
+
     // Serializes duckMusic / restoreMusic / applyExplicitVolume / pendingRestoreVolume.
     // Without it, a session teardown racing an explicit volume command can interleave
     // between the command's setStreamVolume and its restore-target registration and
@@ -108,20 +117,20 @@ class AudioCapture(
 
         // If the mic cannot open, restore the volume we just ducked before bailing — otherwise
         // media would stay stuck at the duck level with no listen window to justify it.
-        val record = openRecord(minBuf) ?: run {
+        val input = openCabinInput() ?: openRecord(minBuf)?.let { MonoMicInput(it, READ_CHUNK) } ?: run {
             restoreDuck()
             close(IllegalStateException("mic unavailable"))
             return@callbackFlow
         }
 
-        // Fix C — release the already-initialized AudioRecord and abandon focus if
+        // Fix C — release the already-initialized recording and abandon focus if
         // requestAudioFocus or startRecording throw (otherwise both resources leak
         // because awaitClose has not been registered yet at this point).
         try {
             audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            record.startRecording()
+            input.start()
         } catch (t: Throwable) {
-            runCatching { record.release() }
+            runCatching { input.release() }
             runCatching { audioManager.abandonAudioFocus(null) }
             restoreDuck()
             close(t)
@@ -131,12 +140,10 @@ class AudioCapture(
         val worker = thread(name = "voice-capture") {
             // A busy head unit must not starve the mic reads, or audio is lost.
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-            val buf = ShortArray(READ_CHUNK)
             val start = System.nanoTime()
             try {
                 while (!isClosedForSend) {
-                    val n = record.read(buf, 0, buf.size)
-                    if (n > 0) buf.copyOf(n).let { pcm -> trySend(MicFrame(pcm, mark(pcm))) }
+                    input.read()?.let { trySend(MicFrame(it.pcm, mark(it.pcm), it.cabin)) }
                     if ((System.nanoTime() - start) / 1_000_000 >= maxMs) break
                 }
             } finally {
@@ -145,8 +152,8 @@ class AudioCapture(
         }
 
         awaitClose {
-            runCatching { record.stop() }
-            runCatching { record.release() }
+            runCatching { input.stop() }
+            runCatching { input.release() }
             // Each cleanup step is independent: a throw in one must not skip the
             // volume restore below (otherwise media stays ducked at 15%).
             runCatching { audioManager.abandonAudioFocus(null) }
@@ -395,6 +402,14 @@ class AudioCapture(
         prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
     }
 
+    private fun openCabinInput(): MicInput? {
+        if (cabinMicrophoneFailures.get() >= MAX_CABIN_MICROPHONE_FAILURES) return null
+        if (!runCatching { useCabinMicrophones() }.getOrDefault(false)) return null
+        val input = CabinMicInput.open(READ_CHUNK)
+        if (input == null) cabinMicrophoneFailures.incrementAndGet() else cabinMicrophoneFailures.set(0)
+        return input
+    }
+
     private fun openRecord(minBuf: Int): AudioRecord? {
         for (src in SOURCES) {
             val r = runCatching {
@@ -407,5 +422,6 @@ class AudioCapture(
     }
 }
 
-/** One mic read and the caller's [AudioCapture.captureSession] mark taken when it was captured. */
-class MicFrame<T>(val pcm: ShortArray, val mark: T)
+/** One mic read and the caller's [AudioCapture.captureSession] mark taken when it was captured.
+ *  [cabin] holds both cabin microphones; null when only one microphone is recorded. */
+class MicFrame<T>(val pcm: ShortArray, val mark: T, val cabin: CabinFrame? = null)

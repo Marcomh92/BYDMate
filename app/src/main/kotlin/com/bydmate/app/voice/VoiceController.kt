@@ -325,6 +325,19 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
 
     override fun utteranceStartedAtElapsedMs(): Long? = utteranceStartedAtMs
 
+    /** Who spoke the utterance being routed; set together with [utteranceStartedAtMs]. */
+    @Volatile
+    private var utteranceSpeakerSeat: SpeakerSeat? = null
+
+    override fun utteranceSpeaker(): SpeakerSeat? = utteranceSpeakerSeat
+
+    /** How both front seats sound in this car; what it learns serves the next sessions too. */
+    private val seatAcoustics = SeatAcoustics()
+
+    /** Who may talk to the assistant in the running session; replaced at every session start. */
+    @Volatile
+    private var speakerClaim = SpeakerClaim()
+
     // Session auto-close waiting for the reply to end (play_music, the close-after-command toggle,
     // the driver's own request); a new phrase cancels all but play_music.
     // One pending close at a time: reason and job live in one holder.
@@ -401,6 +414,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         scheduleClear(overlay, didSpeak)
         if (done) followUpAfterCommand(overlay, didSpeak)
     }
+
+    /** The listening pill's text: it names whom the session listens to once somebody claimed it. */
+    private fun listeningText(): String = appStrings.get(
+        when (speakerClaim.owner) {
+            SpeakerSeat.DRIVER -> R.string.voice_listening_driver
+            SpeakerSeat.PASSENGER -> R.string.voice_listening_passenger
+            null -> R.string.voice_listening
+        },
+    )
 
     /** The controller's own announcements speak through this: the echo filter's memory and the
      *  playback-window stamp (see [lastSpeakingSeenMs]). Stage speech primes the same filter when
@@ -578,7 +600,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             Trace.event(TraceArea.VOICE, "warm-wait", "ms" to waitedMs, "warm" to warm, by = cause)
             if (!isActive) return@launch
             if (gate.isEnabled()) {
-                runCatching { updateListeningOverlay(appStrings.get(R.string.voice_listening)) }
+                runCatching { updateListeningOverlay(listeningText()) }
                 if (isActive) startContinuousSession(cause, openingWindow, stopSpeech)
             } else {
                 runCatching { hideListeningOverlay() }
@@ -624,6 +646,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         if (stopSpeech) runCatching { ttsEngine.stop() }
         lastSpeakingSeenMs = 0L
         utteranceStartedAtMs = null
+        utteranceSpeakerSeat = null
+        val claim = SpeakerClaim(seatAcoustics, isOpenToAll = ::ringingCallOpen)
+        speakerClaim = claim
         processingUtterance = false
         routingJob = null
         stopRequested.set(false)
@@ -678,6 +703,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             var heardSpeech = false
             var utterances = 0
             var decodeFailures = 0
+            var ignoredPhrases = 0
             val captureTimes = CaptureTimes()
             // The latest speech start, for a recognizer that does not say where its phrase sat.
             var speechStartCapturedAtMs: Long? = null
@@ -760,13 +786,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             startListeningWindow(it.mode, it.windowMs)
                         }
                         captureTimes.add(frame.mark.capturedAtMs)
-                        frame.pcm
+                        claim.onFrame(frame.cabin) ?: frame.pcm
                     }
                 val onSpeechActivity: (Boolean) -> Unit = { isHeard ->
                     speech.onHeard(isHeard)
                     if (isHeard) suspendListeningWindow()
                 }
-                continuousAsr.transcribe(pcm, onSpeechActivity).collect { ev ->
+                continuousAsr.transcribe(pcm, claim, onSpeechActivity).collect { ev ->
                     when (ev) {
                         is ContinuousAsrEvent.SpeechStart -> {
                             heardSpeech = true
@@ -794,6 +820,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         // or empty phrase) clears it.
                         is ContinuousAsrEvent.Partial -> runCatching { showPartialHook(ev.text) }
                         is ContinuousAsrEvent.PartialCleared -> runCatching { showPartialHook(null) }
+                        // The other front seat spoke in a claimed session: nothing starts, stops
+                        // or waits for it. The first one is journaled, so the voice history shows
+                        // why a phrase had no effect.
+                        is ContinuousAsrEvent.PhraseIgnored -> if (ignoredPhrases++ == 0) recordIgnoredPhrase()
                         is ContinuousAsrEvent.SilenceTick -> {
                             lastEventMs = System.currentTimeMillis()
                             speech.onPhraseEvent()
@@ -857,6 +887,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             val startedElapsedMs = ownStartMs?.let { elapsedClock() - (clock() - it) }
                                 ?: speechStartElapsedMs
                             speechStartCapturedAtMs = null
+                            val speaker = timing?.let { claim.speakerOf(it.firstFrame) }
                             val previous = previousRouting
                             val job = launch(routing, start = CoroutineStart.LAZY) {
                                 try {
@@ -864,8 +895,12 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                                     // first. Bounded, so a slow local dispatch does not hold this one.
                                     withTimeoutOrNull(ROUTING_ORDER_WAIT_MS) { previous?.join() }
                                     utteranceStartedAtMs = startedElapsedMs
+                                    utteranceSpeakerSeat = speaker
                                     runCatching { updateListeningOverlay(appStrings.get(R.string.voice_thinking)) }
-                                    routeUtterance(ev.text, decodeMs, capturedAtMs, speechStartedAtMs)
+                                    val isAddressed = routeUtterance(
+                                        ev.text, decodeMs, capturedAtMs, speechStartedAtMs, speaker,
+                                    )
+                                    if (!isAddressed && timing != null) claim.dismiss(timing.firstFrame)
                                 } catch (t: Throwable) {
                                     // A single utterance's routing crashed. Only capture/ASR failures
                                     // (caught below) tear the session down -- this one just gets
@@ -894,7 +929,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                                         }
                                     }
                                     if (isLast) {
-                                        runCatching { updateListeningOverlay(appStrings.get(R.string.voice_listening)) }
+                                        runCatching { updateListeningOverlay(listeningText()) }
                                     }
                                     if (stopRequested.get()) session?.cancel()
                                 }
@@ -952,7 +987,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 runCatching { hideListeningOverlay() }
                 sessionJob = null
                 // Before busy is released: a new session resets the reason.
-                val noDecodedPhrase = utterances == 0 && decodeFailures == 0
+                val noDecodedPhrase = utterances == 0 && decodeFailures == 0 && ignoredPhrases == 0
                 if (heardSpeech && noDecodedPhrase && stopReason?.startsWith("error") != true) {
                     record(VoiceJournalEntry(transcript = "", route = VoiceJournalEntry.Route.REFUSED, detail = "",
                         outcome = VoiceJournalEntry.Outcome.NOT_UNDERSTOOD,
@@ -961,6 +996,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 }
                 Trace.event(TraceArea.VOICE, "session-stop", "reason" to (stopReason ?: "cancel"), by = traceId)
                 emitSessionEndedOnce()
+                speakerClaim = SpeakerClaim()
                 busy.set(false)
             }
         }
@@ -989,6 +1025,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         return true
     }
 
+    private fun recordIgnoredPhrase() = record(
+        VoiceJournalEntry(transcript = "", route = VoiceJournalEntry.Route.REFUSED, detail = "",
+            outcome = VoiceJournalEntry.Outcome.NOT_UNDERSTOOD,
+            reason = appStrings.get(R.string.voice_journal_reason_other_speaker), refusal = VoiceRefusal.OTHER_SPEAKER),
+        "Phrase of the other front seat ignored",
+    )
+
     /** Cancels the routing in flight and every phrase still waiting behind it. */
     private fun cancelRouting() {
         routingParent?.cancelChildren()
@@ -1010,7 +1053,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         processingUtterance = false
         _state.value = VoiceUiState.Listening
         earcon.start()
-        runCatching { updateListeningOverlay(appStrings.get(R.string.voice_listening)) }
+        runCatching { updateListeningOverlay(listeningText()) }
     }
 
     /** User contract: orb button is a hard OFF switch, and the Stage's listening close arrives
@@ -1269,13 +1312,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  utterance. The utterance replaces the listening window it answers: after the echo and
      *  pending-close checks the window's mode is sampled for the routing decision and the window
      *  is cleared, so its scheduled close cannot end the session while the answer is routed or
-     *  spoken. */
+     *  spoken. [speaker] is who said it, when known: "my window" is that person's. Returns false
+     *  when the phrase was the assistant's own voice, so nobody addressed it. */
     private suspend fun routeUtterance(
         transcript: String,
         decodeMs: Long,
         capturedAtMs: Long?,
         speechStartedAtMs: Long?,
-    ) {
+        speaker: SpeakerSeat?,
+    ): Boolean {
         // A fresh turn: cancel a pending orb-dialog clear so the block stays visible (a v2 turn
         // shows "You: <phrase>" through the Stage transcript, a local command through showHeardHook
         // below). The pill has already flipped to "Thinking" at the call site.
@@ -1305,7 +1350,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 reason = appStrings.get(R.string.voice_journal_reason_echo), refusal = VoiceRefusal.ECHO, asrMs = decodeMs,
                 held = true),
                 "Echo filtered: len=${transcript.length}")
-            return
+            return false
         }
         // The driver goes on talking: a pending close stays off. After the echo check, or our own
         // voice heard back would cancel it; the play_music close is left as it always was.
@@ -1324,7 +1369,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         val res = when {
             ringing -> Resolution.None(VoiceRefusal.RINGING_CALL)
             questionOpen -> Resolution.None(VoiceRefusal.AGENT_FOLLOWUP_WINDOW)
-            else -> resolve(command)
+            else -> resolve(command, speaker)
         }
         if (res !is Resolution.None) _localUtterances.tryEmit(Unit)
         heard(decodeMs, res.route, (res as? Resolution.None)?.reason)
@@ -1335,6 +1380,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             showHeardHook(transcript)
             apply(res, command, decodeMs)
         }
+        return true
     }
 
     /**
@@ -1389,14 +1435,14 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  An automation phrase goes first so the user can take over a phrase the parser gets wrong;
      *  it never fires from inside a longer utterance, so "open the window" never swallows
      *  "open the window halfway", "do not open the window" or "open the window a crack". */
-    private suspend fun resolve(text: String): Resolution {
+    private suspend fun resolve(text: String, speaker: SpeakerSeat?): Resolution {
         automationResolver.match(text)?.let { return Resolution.Auto(it) }
-        return parse(text)
+        return parse(text, speaker ?: SpeakerSeat.DRIVER)
     }
 
-    private fun parse(text: String): Resolution {
+    private fun parse(text: String, speaker: SpeakerSeat): Resolution {
         val language = agentIdentity().language
-        return when (val o = NluOutcome.of(NluParser.parse(text, language))) {
+        return when (val o = NluOutcome.of(NluParser.parse(text, language, speaker))) {
             is NluOutcome.Refused -> Resolution.None(o.reason)
             is NluOutcome.Understood -> when (val r = o.result) {
                 is ParseResult.Command -> Resolution.Cmd(r.commands, VoiceCommandLabels.of(r.commands))

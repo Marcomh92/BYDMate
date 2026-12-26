@@ -198,10 +198,12 @@ class AssistantSettingsV3Test {
         val signature = s.modelFacingSignature()
 
         s.setQuestionLongWait(false)
+        s.setSpeakerSeatsEnabled(false)
         s.setMessagesOfferAloud(false)
 
         val reread = AssistantSettings(prefs)
         assertFalse(reread.questionLongWait())
+        assertFalse(reread.speakerSeatsEnabled())
         assertFalse(reread.messagesOfferAloud())
         assertEquals(false, prefs.all["assistant_question_long_wait"])
         assertEquals(false, prefs.all["assistant_messages_offer_aloud"])

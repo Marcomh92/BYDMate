@@ -8,6 +8,19 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+## [5.0.0-fork.7] - 2026-12-26
+
+Checked with automated tests; not yet in the car.
+
+### Added
+- Voice assistant: on cars with two usable cabin microphones it can tell the driver from the front passenger. "Open the window" or "heat the seat" then works for whoever asked; a named window or seat works as before.
+- Voice assistant: whoever speaks first has the assistant until it closes. The listening bubble names that person, and what the other front seat says is ignored without being sent for recognition. If it is not clear who spoke, the assistant listens.
+- Voice assistant: it listens to the microphone nearest to whoever has the assistant and filters the other front seat out, also when both talk at once. This works best when the other voice is not much louder.
+- New setting "Tell driver and passenger apart" (Settings, Assistant), on by default. When it is off, or when the car does not offer both microphones, listening works as before.
+
+### Changed
+- The battery level and odometer used to detect a charge made while the app was off are saved only when they change, or once a minute, instead of on every reading. This means less background work, most of all while driving.
+
 ## [5.0.0-fork.6] - 2026-12-26
 
 Checked with automated tests and, for the split screen, on an emulator; not yet in the car.

@@ -1395,6 +1395,8 @@
     <string name="settings_section_voice_agent">Памочнік</string>
     <string name="settings_voice_model_downloading">Загрузка… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Распакоўка… %1$d%%</string>
+    <string name="voice_listening_driver">Слухаю кіроўцу</string>
+    <string name="voice_listening_passenger">Слухаю пасажыра</string>
     <string name="voice_listening">Слухаю</string>
     <string name="voice_thinking">Думаю</string>
     <string name="voice_error_model_missing">Галасавая мадэль не загружана. Спампуйце яе ў Наладах, раздзел Памочнік.</string>

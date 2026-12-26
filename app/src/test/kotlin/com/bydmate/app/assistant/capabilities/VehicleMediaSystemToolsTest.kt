@@ -30,6 +30,7 @@ import com.bydmate.app.assistant.tools.ToolOrigin
 import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolValidator
 import com.bydmate.app.assistant.tools.ValidationResult
+import com.bydmate.app.voice.SpeakerSeat
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -110,6 +111,28 @@ class VehicleMediaSystemToolsTest {
 
         assertEquals("done", result.status)
         assertEquals(listOf("ac_set_temp" to "21"), ports.vehicle.executedCommands)
+    }
+
+    @Test
+    fun `vehicle_control applies the own window and seat commands to whoever spoke`() = runTest {
+        suspend fun ran(speaker: SpeakerSeat?, command: String): String {
+            val ports = FakePorts()
+            val tool = VehicleControlTool(ports.vehicle)
+            val result = tool.execute(
+                validatedArgs(tool, """{"command":"$command"}"""),
+                ScopeFixture(speaker = speaker).context(),
+            )
+            assertEquals("done", result.status)
+            val executed = ports.vehicle.executedCommands.single().first
+            assertEquals("the model learns which one moved", executed, json(result).getString("command"))
+            return executed
+        }
+
+        assertEquals("window_passenger_open", ran(SpeakerSeat.PASSENGER, "window_own_open"))
+        assertEquals("seat_heat_passenger_3", ran(SpeakerSeat.PASSENGER, "seat_heat_own_3"))
+        assertEquals("seat_vent_driver_off", ran(SpeakerSeat.DRIVER, "seat_vent_own_off"))
+        assertEquals("unknown speaker", "window_driver_close", ran(null, "window_own_close"))
+        assertEquals("a named seat wins", "seat_heat_driver_2", ran(SpeakerSeat.PASSENGER, "seat_heat_driver_2"))
     }
 
     @Test

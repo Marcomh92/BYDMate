@@ -30,7 +30,10 @@ list roof_frac: un tercio|un cuarto => 天窗通风 ; tres cuartos => 天窗打�
 # ---- Windows -------------------------------------------------------------------------------
 
 rule okno: ventana|ventanilla|vidrio|cristal
-list win: [la] <okno>|[el] <okno>|mi <okno>|[la|el] <okno> del conductor|[la|el] <okno> del piloto
+# A bare window or seat and "mi ..." are the speaker's own (the driver's when the car cannot tell
+# who spoke).
+list win: [la] <okno>|[el] <okno>|mi <okno> => @own ;
+    [la|el] <okno> del conductor|[la|el] <okno> del piloto
         |[la|el] <okno> delantero izquierdo|[la|el] <okno> delantera izquierda => 主驾 ;
     [la|el] <okno> del pasajero|[la|el] <okno> del copiloto
         |[la|el] <okno> delantero derecho|[la|el] <okno> delantera derecha => 副驾 ;
@@ -66,7 +69,8 @@ solo <off> modo ventilacion => 车窗关闭 + 天窗打开0
 <open> {wins} [a] {frac} => {wins}{frac}
 
 rule all_wins: [todas] [las] ventanas|[todos] [los] vidrios
-list kept: [la] del conductor|mi ventana|[la] delantera izquierda => 副驾,后左,后右 ;
+list kept: mi ventana => @next,后左,后右 ;
+    [la] del conductor|[la] delantera izquierda => 副驾,后左,后右 ;
     [la] del pasajero|[la] del copiloto|[la] delantera derecha => 主驾,后左,后右 ;
     [la] trasera izquierda => 主驾,副驾,后右 ;
     [la] trasera derecha => 主驾,副驾,后左 ;
@@ -102,7 +106,8 @@ rule heat: calefaccion [de|del]
 rule blow: ventilacion [de|del]
 rule seat1: asiento
 rule seats: asientos
-list seat: [el] <seat1>|[el] <seat1> del conductor|mi <seat1>|[el] <seat1> izquierdo => 主驾 ;
+list seat: [el] <seat1>|mi <seat1> => @own ;
+    [el] <seat1> del conductor|[el] <seat1> izquierdo => 主驾 ;
     [el] <seat1> del pasajero|[el] <seat1> del copiloto|[el] <seat1> derecho => 副驾 ;
     [los] [dos] <seats>|[todos] [los] <seats>|[los] <seats> delanteros => 主驾,副驾
 list lvl: [al|en] [nivel] 1|[al|en] minimo => 1 ;

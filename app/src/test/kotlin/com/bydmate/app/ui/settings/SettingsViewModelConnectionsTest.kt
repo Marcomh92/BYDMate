@@ -1406,18 +1406,23 @@ class SettingsViewModelConnectionsTest {
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
         assertTrue(vm.uiState.value.assistantQuestionLongWait)
+        assertTrue(vm.uiState.value.assistantSpeakerSeats)
         assertTrue(vm.uiState.value.messagesOfferAloud)
 
         vm.setAssistantQuestionLongWait(false)
+        vm.setAssistantSpeakerSeats(false)
         vm.setMessagesOfferAloud(false)
 
         assertFalse(vm.uiState.value.assistantQuestionLongWait)
         assertFalse(vm.uiState.value.messagesOfferAloud)
+        assertFalse(vm.uiState.value.assistantSpeakerSeats)
+        assertFalse(AssistantSettings.speakerSeatsEnabledFromPrefs(voicePrefs))
         assertFalse(AssistantSettings(voicePrefs).questionLongWait())
         assertFalse(AssistantSettings(voicePrefs).messagesOfferAloud())
         val reloaded = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()
         assertFalse(reloaded.uiState.value.assistantQuestionLongWait)
+        assertFalse(reloaded.uiState.value.assistantSpeakerSeats)
         assertFalse(reloaded.uiState.value.messagesOfferAloud)
     }
 

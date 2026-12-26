@@ -1403,6 +1403,8 @@
     <string name="settings_section_voice_agent">Помощник</string>
     <string name="settings_voice_model_downloading">Загрузка… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Распаковка… %1$d%%</string>
+    <string name="voice_listening_driver">Слушаю водителя</string>
+    <string name="voice_listening_passenger">Слушаю пассажира</string>
     <string name="voice_listening">Слушаю</string>
     <string name="voice_thinking">Думаю</string>
     <string name="voice_local_command_music" tools:ignore="MissingTranslation">Музыка</string>
@@ -1482,6 +1484,7 @@
     <string name="voice_journal_title" tools:ignore="MissingTranslation">Журнал голоса</string>
     <string name="voice_journal_clear" tools:ignore="MissingTranslation">Очистить</string>
     <string name="voice_journal_reason_no_speech" tools:ignore="MissingTranslation">речь не выделена из шума</string>
+    <string name="voice_journal_reason_other_speaker" tools:ignore="MissingTranslation">Говорил другой человек: ассистент слушает того, кто начал</string>
     <string name="voice_journal_reason_echo" tools:ignore="MissingTranslation">Эхо своей речи</string>
 
     <!-- Session transcripts debug screen (item 1): last 10 assistant conversation chains -->
@@ -1746,6 +1749,8 @@
     <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">Сколько секунд микрофон остаётся открыт после вашей фразы, чтобы можно было продолжить без кнопки. «Выкл.» — закрывать сразу.</string>
     <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Выкл.</string>
     <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_assistant_speaker_seats_label" tools:ignore="MissingTranslation">Различать водителя и пассажира</string>
+    <string name="settings_assistant_speaker_seats_hint" tools:ignore="MissingTranslation">«Открой окно» или «подогрей сиденье» выполняется для того, кто попросил. Кто заговорил первым, того ассистент и слушает, пока открыт; второго он пропускает. Нужны два микрофона в салоне, иначе всё работает как раньше.</string>
     <string name="settings_assistant_question_long_wait_label" tools:ignore="MissingTranslation">Дольше ждать ответа на вопрос</string>
     <string name="settings_assistant_question_long_wait_hint" tools:ignore="MissingTranslation">Когда ассистент задаёт вопрос или объявляет звонок, он ждёт ответа вдвое дольше.</string>
     <string name="settings_assistant_silence_threshold_label" tools:ignore="MissingTranslation">Порог тишины</string>

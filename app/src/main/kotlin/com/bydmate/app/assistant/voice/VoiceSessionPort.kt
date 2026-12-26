@@ -2,6 +2,7 @@ package com.bydmate.app.assistant.voice
 
 import com.bydmate.app.assistant.stage.ListeningMode
 import com.bydmate.app.assistant.stage.ListeningOutput
+import com.bydmate.app.voice.SpeakerSeat
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -104,6 +105,12 @@ interface VoiceSessionPort {
      * from it. Null when the port does not know; the default reports null.
      */
     fun utteranceStartedAtElapsedMs(): Long? = null
+
+    /**
+     * Which front seat the latest final utterance was spoken from, told by the cabin microphones.
+     * Null when the port does not know; the default reports null.
+     */
+    fun utteranceSpeaker(): SpeakerSeat? = null
 
     /**
      * True when this port can really open the microphone now: voice on, microphone permission

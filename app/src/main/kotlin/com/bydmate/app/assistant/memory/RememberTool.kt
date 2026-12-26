@@ -16,6 +16,7 @@ import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
 import com.bydmate.app.assistant.tools.ToolSchema
 import com.bydmate.app.assistant.tools.ValidatedArgs
+import com.bydmate.app.voice.SpeakerSeat
 import javax.inject.Inject
 
 /** Wire statuses of `remember` (Section 4.7, Section 4.12, Appendix A). */
@@ -27,6 +28,7 @@ enum class RememberStatus {
     MEMORY_FULL,
     NOT_FOUND,
     NOT_IN_AUTOMATION,
+    NOT_THE_DRIVER,
     UNAVAILABLE,
     FAILED,
 }
@@ -40,6 +42,9 @@ enum class RememberStatus {
  * or the turn after it, fails with `blocked_untrusted`, and automation turns are denied. The
  * fact's source is the driver's utterance from the turn's [com.bydmate.app.assistant.capabilities.CapabilityScope];
  * the model supplies no quote (AV-09).
+ *
+ * Comfort preferences are the driver's: offline commands apply them without asking who is meant. So
+ * one told by the passenger is refused and can only be saved as an ordinary fact.
  */
 class RememberTool @Inject constructor(
     private val memory: MemoryPort,
@@ -82,6 +87,9 @@ class RememberTool @Inject constructor(
         if (comfort != null && id != null) {
             return ToolResult.invalidArgs("Use either \"id\" or \"applies_to\", not both.")
         }
+        if (comfort != null && scope.speaker == SpeakerSeat.PASSENGER) {
+            return ToolResult.fail(RememberStatus.NOT_THE_DRIVER, hint = NOT_THE_DRIVER_HINT)
+        }
         val source = scope.driverSource.take(MAX_SOURCE_LENGTH).trim()
         val topicArg = args.enumValue("topic")
         val outcome = when {
@@ -122,6 +130,9 @@ class RememberTool @Inject constructor(
         const val BLOCKED_UNTRUSTED_HINT =
             "Nothing was saved: memory can't be changed in this turn or the next after web results."
         const val NOT_IN_AUTOMATION_HINT = "Memory tools are not available in automation turns."
+        const val NOT_THE_DRIVER_HINT =
+            "applies_to is for the driver's own preference and the passenger is speaking. Save it without " +
+                "applies_to, as a fact that says it is the passenger's."
         const val FACT_NOT_FOUND_HINT = "No fact has this id. Use an id from the memory block or save it as a new fact."
     }
 }

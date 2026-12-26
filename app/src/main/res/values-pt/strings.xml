@@ -1393,6 +1393,8 @@
     <!-- Voice agent settings -->
     <string name="settings_voice_model_downloading">Baixando… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Descompactando… %1$d%%</string>
+    <string name="voice_listening_driver">Ouvindo o motorista</string>
+    <string name="voice_listening_passenger">Ouvindo o passageiro</string>
     <string name="voice_listening">Ouvindo</string>
     <string name="voice_thinking">Pensando</string>
     <string name="voice_error_model_missing">O modelo de voz não está baixado. Baixe-o em Configurações, seção Assistente.</string>

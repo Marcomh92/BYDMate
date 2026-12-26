@@ -4,6 +4,7 @@ import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.safety.ActionOrigin
 import com.bydmate.app.assistant.safety.TappedCardAction
 import com.bydmate.app.assistant.tools.ToolOrigin
+import com.bydmate.app.voice.SpeakerSeat
 
 /** Where a turn comes from (Section 4.3). */
 enum class TurnOrigin {
@@ -69,15 +70,20 @@ sealed interface TurnInput {
      */
     fun tappedCard(): TappedCardAction? = null
 
+    /** The front seat this turn was spoken from; null when unknown or not spoken. */
+    val speaker: SpeakerSeat? get() = null
+
     /**
      * A spoken (`VOICE`) or typed (`TYPED`) utterance. [startedAtElapsedMs] is when the spoken
      * utterance started on the voice layer's monotonic clock (D-5: the answer window is judged
-     * against when the driver's answer started); null when unknown or typed.
+     * against when the driver's answer started); null when unknown or typed. [speaker] is the
+     * front seat it was spoken from.
      */
     data class Utterance(
         override val origin: TurnOrigin,
         val text: String,
         val startedAtElapsedMs: Long? = null,
+        override val speaker: SpeakerSeat? = null,
     ) : TurnInput {
         init {
             require(origin == TurnOrigin.VOICE || origin == TurnOrigin.TYPED) {
@@ -175,10 +181,11 @@ sealed interface TurnInput {
     companion object {
         /**
          * A spoken utterance; [startedAtElapsedMs] is when the speech started on the voice
-         * layer's monotonic clock, or null when unknown (D-5).
+         * layer's monotonic clock, or null when unknown (D-5); [speaker] is the front seat it was
+         * spoken from, or null when unknown.
          */
-        fun voice(text: String, startedAtElapsedMs: Long? = null): TurnInput =
-            Utterance(TurnOrigin.VOICE, text, startedAtElapsedMs)
+        fun voice(text: String, startedAtElapsedMs: Long? = null, speaker: SpeakerSeat? = null): TurnInput =
+            Utterance(TurnOrigin.VOICE, text, startedAtElapsedMs, speaker)
 
         /** A typed utterance. */
         fun typed(text: String): TurnInput = Utterance(TurnOrigin.TYPED, text)

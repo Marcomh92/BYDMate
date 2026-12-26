@@ -410,6 +410,12 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     override fun transcribe(
         pcm: Flow<ShortArray>,
         onSpeechActivity: (Boolean) -> Unit,
+    ): Flow<ContinuousAsrEvent> = transcribe(pcm, PhraseGate.Open, onSpeechActivity)
+
+    override fun transcribe(
+        pcm: Flow<ShortArray>,
+        gate: PhraseGate,
+        onSpeechActivity: (Boolean) -> Unit,
     ): Flow<ContinuousAsrEvent> = flow {
         if (!isReady()) return@flow
         val cloud = cloudDecode
@@ -440,7 +446,7 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
             val preRoll = if (preRollMs > 0) SpeechPreRoll(preRollMs * SAMPLE_RATE / 1000) else null
             // Local recognition hands its events over directly, so only cloud reports activity.
             val activity: (Boolean) -> Unit = if (cloud != null) onSpeechActivity else { _ -> }
-            val frames = FrameInput(pcm, vad, preRoll, noise, activity)
+            val frames = FrameInput(pcm, vad, preRoll, noise, gate, activity)
             if (cloud == null) {
                 val decoders = SegmentDecoders(partialDecode) { segment, phrase ->
                     CompletableDeferred(recognise(segment, phrase, recognizer, null))
@@ -485,6 +491,10 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
                 "reused=${stats.isConnectionReused}",
         )
         if (event is ContinuousAsrEvent.Utterance) event.timing = phrase.timing
+        // A failed request says nothing about what was spoken.
+        if (event !is ContinuousAsrEvent.DecodeFailed) {
+            phrase.gate.onRecognised(phrase.timing, hasText = event is ContinuousAsrEvent.Utterance)
+        }
         return event
     }
 
@@ -525,8 +535,9 @@ private class SegmentDecoders(
     val final: suspend CoroutineScope.(FloatArray, ClosedPhrase) -> Deferred<ContinuousAsrEvent?>,
 )
 
-/** A segment the VAD closed: how it ended, the quiet measured before that, and where it sat. */
-private class ClosedPhrase(val end: String, val silenceMs: Long, val timing: PhraseTiming)
+/** A segment the VAD closed: how it ended, the quiet measured before that, where it sat and the
+ *  gate that accepted it. */
+private class ClosedPhrase(val end: String, val silenceMs: Long, val timing: PhraseTiming, val gate: PhraseGate)
 
 /** Takes the events of a frame loop in audio order; a phrase may still be in recognition. */
 private typealias EventSink = suspend (Deferred<ContinuousAsrEvent?>) -> Unit
@@ -558,6 +569,7 @@ private class FrameInput(
     val vad: VadHandle,
     val preRoll: SpeechPreRoll?,
     val noise: NoiseGate,
+    val gate: PhraseGate,
     val onSpeechActivity: (Boolean) -> Unit,
 )
 
@@ -584,11 +596,16 @@ private class PhraseSegmenter(
     private val partials: LivePartialDecoder?,
     private val sink: EventSink,
 ) {
+    /** The VAD hears a phrase, whoever speaks it. */
+    private var inPhrase = false
+    /** The phrase was reported with a speech start: the gate counts it as speech to the assistant. */
     private var speaking = false
     private var isSpeechHeard = false
     private var silentMs = 0L
     private var frameIndex = -1
     private var speechStartFrame = 0
+    /** Frames of the phrase so far, for interim text that starts after the gate opened late. */
+    private val phraseFrames = ArrayList<FloatArray>()
 
     suspend fun onFrame(shorts: ShortArray) {
         frameIndex++
@@ -598,15 +615,43 @@ private class PhraseSegmenter(
         val inSpeech = input.vad.isSpeechDetected()
         val flushed = input.noise.endsPhrase(shorts, inSpeech)
         if (flushed) input.vad.flush()
-        reportSpeechActivity(inSpeech && !flushed)
-        if (inSpeech) onSpeechFrame(frame) else onSilentFrame(shorts.size)
+        val isHeard = inSpeech && isPhraseHeard(frame)
+        reportSpeechActivity(isHeard && !flushed)
+        if (isHeard) onSpeechFrame(frame) else onSilentFrame(shorts.size)
         while (!input.vad.empty()) closePhrase(flushed)
         if (flushed) {
             input.vad.reset()
             input.preRoll?.reset()
             partials?.reset()
-            speaking = false
+            endPhrase()
         }
+    }
+
+    /** Follows the phrase the VAD hears and asks the gate about it as it grows. */
+    private suspend fun isPhraseHeard(frame: FloatArray): Boolean {
+        if (!inPhrase) {
+            inPhrase = true
+            input.preRoll?.speechStart()
+            speechStartFrame = frameIndex
+        }
+        if (partials != null) phraseFrames.add(frame)
+        val isHeard = input.gate.isHeard(speechStartFrame, frameIndex)
+        if (!isHeard && speaking) {
+            // Taken for speech to the assistant at first: take back what was reported.
+            speaking = false
+            silentMs = 0L
+            partials?.let {
+                it.reset()
+                send(ContinuousAsrEvent.PartialCleared)
+            }
+        }
+        return isHeard
+    }
+
+    private fun endPhrase() {
+        inPhrase = false
+        speaking = false
+        phraseFrames.clear()
     }
 
     private fun reportSpeechActivity(isHeard: Boolean) {
@@ -617,12 +662,10 @@ private class PhraseSegmenter(
 
     private suspend fun onSpeechFrame(frame: FloatArray) {
         if (!speaking) {
-            input.preRoll?.speechStart()
             speaking = true
             silentMs = 0L
-            speechStartFrame = frameIndex
             send(ContinuousAsrEvent.SpeechStart)
-            partials?.start(frame)
+            partials?.let { live -> phraseFrames.forEachIndexed { i, f -> if (i == 0) live.start(f) else live.add(f) } }
         } else {
             partials?.add(frame)
         }
@@ -637,16 +680,20 @@ private class PhraseSegmenter(
 
     private suspend fun closePhrase(flushed: Boolean) {
         val segment = popSegment(input.vad, input.preRoll)
-        val firstFrame = if (speaking) speechStartFrame else frameIndex
-        speaking = false
+        val timing = PhraseTiming(if (inPhrase) speechStartFrame else frameIndex, frameIndex, System.nanoTime())
+        endPhrase()
         partials?.reset()
         val pending = if (segment.isEmpty()) {
             CompletableDeferred<ContinuousAsrEvent?>(value = null)
         } else {
             input.noise.onSegment()
-            val timing = PhraseTiming(firstFrame, frameIndex, System.nanoTime())
-            val phrase = ClosedPhrase(phraseEnd(flushed, segment.size), input.noise.silenceMs, timing)
-            decoders.final(scope, segment, phrase)
+            if (!input.gate.accepts(timing)) {
+                if (partials != null) send(ContinuousAsrEvent.PartialCleared)
+                send(ContinuousAsrEvent.PhraseIgnored)
+                return
+            }
+            val phrase = ClosedPhrase(phraseEnd(flushed, segment.size), input.noise.silenceMs, timing, input.gate)
+            decoders.final(scope, input.gate.audio(timing, segment), phrase)
         }
         // Interim text exists only for the local recognizer, whose result is complete here.
         if (partials == null) sink(pending) else send(pending.await() ?: ContinuousAsrEvent.PartialCleared)

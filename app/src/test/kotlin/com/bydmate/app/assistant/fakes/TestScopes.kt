@@ -28,6 +28,7 @@ import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolContext
 import com.bydmate.app.assistant.tools.ToolOrigin
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
+import com.bydmate.app.voice.SpeakerSeat
 import dagger.Lazy
 import io.mockk.mockk
 import java.util.TimeZone
@@ -52,6 +53,7 @@ class ScopeFixture(
     val presentationLog: PresentationLog = PresentationLog(clock::nowMs),
     val gate: SensitiveActionGate = SensitiveActionGate(presentationLog, clock::nowMs),
     val memoryGuard: MemoryWriteGuard = MemoryWriteGuard(),
+    val speaker: SpeakerSeat? = null,
 ) {
     val scope: CapabilityScope = CapabilityScope(
         turnId = turnId,
@@ -61,6 +63,7 @@ class ScopeFixture(
         driverSource = driverSource,
         confirmAllCalls = confirmAllCalls,
         tappedCard = tappedCard,
+        speaker = speaker,
     )
 
     /** A [ToolContext] carrying this fixture's scope (and optionally a card stager). */

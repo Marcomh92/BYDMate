@@ -447,6 +447,7 @@ class SettingsSearchIndexTest {
     @Test
     fun `the longer wait and spoken offer rows are findable and open the page that holds them`() {
         assertSearchFinds("Wait longer for an answer", "assistant_question_long_wait")
+        assertSearchFinds("Tell driver and passenger apart", "assistant_speaker_seats")
         assertSearchFinds("Ask aloud whether to read a message", "assistant_messages_offer_aloud")
         assertEquals(
             SettingsDestination(SettingsSection.ASSISTANT),

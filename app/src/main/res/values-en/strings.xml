@@ -1256,6 +1256,8 @@
     <string name="settings_section_voice_agent">Assistant</string>
     <string name="settings_voice_model_downloading">Downloading… %1$d%%</string>
     <string name="settings_voice_model_unpacking">Unpacking… %1$d%%</string>
+    <string name="voice_listening_driver">Listening to driver</string>
+    <string name="voice_listening_passenger">Listening to passenger</string>
     <string name="voice_listening">Listening</string>
     <string name="voice_thinking">Thinking</string>
     <string name="voice_local_command_music" tools:ignore="MissingTranslation">Music</string>
@@ -1335,6 +1337,7 @@
     <string name="voice_journal_title" tools:ignore="MissingTranslation">Voice journal</string>
     <string name="voice_journal_clear" tools:ignore="MissingTranslation">Clear</string>
     <string name="voice_journal_reason_no_speech" tools:ignore="MissingTranslation">speech could not be isolated from noise</string>
+    <string name="voice_journal_reason_other_speaker" tools:ignore="MissingTranslation">someone else spoke: the assistant listens to whoever started</string>
     <string name="voice_journal_reason_echo" tools:ignore="MissingTranslation">echo of own speech</string>
 
     <!-- Session transcripts debug screen (item 1): last 10 assistant conversation chains -->
@@ -1599,6 +1602,8 @@
     <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">How many seconds the microphone stays open after you speak so you can continue without pressing the button. Off closes it right away.</string>
     <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Off</string>
     <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_assistant_speaker_seats_label" tools:ignore="MissingTranslation">Tell driver and passenger apart</string>
+    <string name="settings_assistant_speaker_seats_hint" tools:ignore="MissingTranslation">\"Open the window\" or \"heat the seat\" works for whoever asked. While the assistant is open it listens to the person who spoke first and ignores the other. Needs two cabin microphones; without them everything works as before.</string>
     <string name="settings_assistant_question_long_wait_label" tools:ignore="MissingTranslation">Wait longer for an answer</string>
     <string name="settings_assistant_question_long_wait_hint" tools:ignore="MissingTranslation">After the assistant asks a question or announces a call, it waits twice as long for your answer.</string>
     <string name="settings_assistant_silence_threshold_label" tools:ignore="MissingTranslation">Silence threshold</string>

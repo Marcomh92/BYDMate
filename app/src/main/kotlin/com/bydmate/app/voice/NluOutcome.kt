@@ -20,6 +20,8 @@ object VoiceRefusal {
     const val INTERNAL_ERROR = "internal_error"
     /** The VAD heard speech but no phrase ever reached the recognizer (road noise, 2026-11-15). */
     const val NO_SEGMENT = "no_segment"
+    /** The other front seat spoke while somebody else had claimed the session. */
+    const val OTHER_SPEAKER = "other_speaker"
 
     /** A safety gate held the command back, e.g. `gate:speed_unknown`. */
     fun gate(name: String): String = "gate:$name"

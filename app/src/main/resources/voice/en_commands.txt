@@ -66,10 +66,12 @@ list roof_pct: 7..49 => 天窗通风 ; 50..99 => 天窗打开50 ; 100 => 天窗�
 list roof_frac: [to] [1] quarter|[to] [1] third => 天窗通风 ; [to] 3 quarters => 天窗打开50
 
 # ---- Windows -------------------------------------------------------------------------------
-# A bare singular "window" and "my window" are the driver's; "left"/"right" alone are the rear
-# ones (the front ones are the driver's and the passenger's).
+# A bare singular "window" and "my window" are the speaker's own (the driver's when the car cannot
+# tell who spoke); "left"/"right" alone are the rear ones (the front ones are the driver's and the
+# passenger's).
 
-list win: window|my window|driver window|drivers window|front left window => 主驾 ;
+list win: window|my window => @own ;
+    driver window|drivers window|front left window => 主驾 ;
     passenger window|passengers window|front right window => 副驾 ;
     left window|rear left window|back left window => 后左 ;
     right window|rear right window|back right window => 后右
@@ -115,7 +117,8 @@ solo {wins} {frac} => {wins}{frac}
 
 # Every window but some: each door that is left gets its own command.
 rule all_wins: windows|all windows
-list kept: driver [window]|drivers [window]|my window|mine|front left [window] => 副驾,后左,后右 ;
+list kept: my window|mine => @next,后左,后右 ;
+    driver [window]|drivers [window]|front left [window] => 副驾,后左,后右 ;
     passenger [window]|passengers [window]|front right [window] => 主驾,后左,后右 ;
     rear left [window]|back left [window] => 主驾,副驾,后右 ;
     rear right [window]|back right [window] => 主驾,副驾,后左 ;
@@ -152,13 +155,14 @@ rule shade: sunshade|sunroof shade|shade
 <close_lid> <roof> (and|and also) <shade> => 天窗打开0 + 遮阳帘关闭
 
 # ---- Seats ---------------------------------------------------------------------------------
-# A seat without a side is the driver's; left-hand drive means left is driver and right is
+# A seat without a side is the speaker's own, as with windows; left-hand drive means left is driver and right is
 # passenger. Levels 1..3; "max"/"maximum" is 3. Verbless seat phrases are solo so "turn off
 # X and seat heat" never turns seat heating on.
 
 rule heat_noun: heating|heat|heater
 rule cool_noun: ventilation|cooling
-list seat_pre: seat|my seat|driver seat|drivers seat|front left seat|left seat|front seat => 主驾 ;
+list seat_pre: seat|my seat|front seat => @own ;
+    driver seat|drivers seat|front left seat|left seat => 主驾 ;
     passenger seat|passengers seat|front right seat|right seat => 副驾 ;
     front seats|both seats|all seats => 主驾,副驾
 list seat_for: driver seat|drivers seat|front left seat|left seat => 主驾 ;
@@ -193,7 +197,7 @@ solo {seat_pre} <cool_noun> {seat_lvl} => {seat_pre}座椅通风{seat_lvl}档
 rule wheel_heat: steering wheel (heating|heat|heater)|heated steering wheel
 <on> <wheel_heat> => 方向盘加热
 heat steering wheel => 方向盘加热
-<on> steering wheel and seat <heat_noun> => 方向盘加热 + 主驾座椅加热1档
+<on> steering wheel and seat <heat_noun> => 方向盘加热 + @own座椅加热1档
 heat steering wheel and seats => 方向盘加热 + 主驾座椅加热1档 + 副驾座椅加热1档
 <off> <wheel_heat> => 关闭方向盘加热
 
