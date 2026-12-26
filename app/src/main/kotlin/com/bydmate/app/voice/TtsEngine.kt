@@ -52,6 +52,11 @@ interface TtsEngine {
      *  the model load; no-op when not ready or already created. */
     fun warmUp() {}
 
+    /** Starts the idle period after which a local model that need not stay loaded is released,
+     *  unless it is already running; a later use of the model restarts it. No-op for engines
+     *  without a local model. */
+    fun releaseModelWhenIdle() {}
+
     /** Opens the network connection to an online voice ahead of the reply (push-to-talk);
      *  no-op for engines that synthesize locally. */
     fun prewarmNetwork() {}

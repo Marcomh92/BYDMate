@@ -8,6 +8,24 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+## [5.0.0-fork.6] - 2026-12-26
+
+Checked with automated tests and, for the split screen, on an emulator; not yet in the car.
+
+### Changed
+- Voice assistant: your words should appear sooner with online speech recognition. Background noise no longer holds up your sentence, a single bump no longer restarts the wait for silence, and the connection is opened when the session starts.
+- Voice assistant: when the online speech service does not answer within 4 seconds, the app asks again over a new connection. On a slow connection a sentence can therefore be sent, and billed, twice.
+- With an online voice or online speech recognition selected, offline models are loaded only when they are needed and are unloaded after a minute without use.
+- Split screen: the split key brings the split back when another app, BYDMate itself or a maximised pane covers it. A second press right after the split appears is ignored for half a second instead of one and a half.
+- The app reads its database and settings less often while idle.
+
+### Fixed
+- Split screen: hiding the split no longer leaves the panes on screen when the app used before it was one of the panes or has been closed.
+- Split screen: a pane that shrinks to picture-in-picture is put back in its place.
+- Split screen: one slow first start no longer makes the panes open centered and then jump into place until the next restart.
+- Voice assistant: two sentences said shortly after each other are handled in the order spoken.
+- Spoken replies: when playback stutters, the app builds up a larger buffer.
+
 ## [5.0.0-fork.5] - 2026-12-26
 
 Voice messages and pictures need the new version of BYDMate Link on the phone. An older phone app keeps working without them. Checked on an emulator, not yet in the car.

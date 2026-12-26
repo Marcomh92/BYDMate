@@ -210,14 +210,23 @@ class TtsRouterTest {
     }
 
     @Test
-    fun `warmUp warms the delegate and precaches the phrases for later cache hits`() {
+    fun `warmUp on the offline source loads the local model`() {
+        val delegate = RecordingTtsEngine()
+        router(delegate).warmUp()
+        assertEquals(1, delegate.warmUpCalls.get())
+        assertEquals(0, delegate.releaseWhenIdleCalls.get())
+    }
+
+    @Test
+    fun `warmUp on an online source precaches the phrases without loading the local model`() {
         val delegate = RecordingTtsEngine()
         val backend = FakeOnlineTtsBackend(capabilities = null)
         val phrases = listOf("Ready phrase one.", "Ready phrase two.")
         val router = router(delegate, backend, phrases = { phrases })
         router.warmUp()
         awaitTrue { backend.synthTexts.size == 2 }
-        assertEquals(1, delegate.warmUpCalls.get())
+        assertEquals(0, delegate.warmUpCalls.get())
+        assertEquals("a model left from an offline choice is due for release", 1, delegate.releaseWhenIdleCalls.get())
         awaitPlayed(queueOf(router, phrases.first()))
         assertEquals("precached phrase replayed without a new synthesis", 2, backend.synthesizeCalls)
         assertEquals(1, delegate.playPcmCalls.size)
@@ -279,6 +288,7 @@ class TtsRouterTest {
             scope = scope,
         )
         router.prewarmNetwork()
+        assertEquals("switching to online releases the idle local model", 1, delegate.releaseWhenIdleCalls.get())
         awaitTrue { backend.prewarmCalls >= 1 }
         val before = backend.prewarmCalls
         router.prewarmNetwork("elevenlabs")

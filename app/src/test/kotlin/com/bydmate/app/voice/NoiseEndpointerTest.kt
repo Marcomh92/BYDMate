@@ -62,12 +62,54 @@ class NoiseEndpointerTest {
         assertTrue(e.feed(700.0, 300).all { it == Decision.NONE })  // 30 s of talking
     }
 
-    @Test fun `a quiet cabin keeps the VAD's own end-pointing`() {
-        val e = NoiseEndpointer()
+    @Test fun `a quiet cabin flushes only after the full configured silence`() {
+        val e = NoiseEndpointer(quietTailMs = 800, quietCabinTailMs = 1_500)
         e.feed(60.0, 20)
         assertFalse(e.noisy)
         e.feed(400.0, 10)
-        assertTrue(e.feed(60.0, 20).all { it == Decision.NONE })
+        assertTrue(e.feed(60.0, 14).all { it == Decision.NONE })    // past the noisy tail, not yet 1.5 s
+        assertEquals(Decision.FLUSH, e.onFrame(60.0, frame, true))
+    }
+
+    @Test fun `one isolated bump does not restart the quiet tail`() {
+        val e = NoiseEndpointer()
+        e.feed(420.0, 20)
+        e.feed(700.0, 12)
+        e.feed(420.0, 4)
+        e.feed(700.0, 1)
+        // Eight quiet frames in all; the bump neither counts nor restarts.
+        assertEquals(List(3) { Decision.NONE } + Decision.FLUSH, e.feed(420.0, 4))
+    }
+
+    @Test fun `a second bump restarts the quiet tail after the first`() {
+        val e = NoiseEndpointer()
+        e.feed(420.0, 20)
+        e.feed(700.0, 12)
+        e.feed(420.0, 4)
+        e.feed(700.0, 1)
+        e.feed(420.0, 2)
+        e.feed(700.0, 1)
+        assertEquals(List(5) { Decision.NONE } + Decision.FLUSH, e.feed(420.0, 6))
+    }
+
+    @Test fun `loud words over uneven road noise flush when the tail is complete`() {
+        val e = NoiseEndpointer()
+        val road = listOf(420.0, 390.0, 460.0, 410.0, 440.0)
+        repeat(20) { e.onFrame(road[it % road.size], frame, true) }
+        e.feed(1500.0, 12)
+        val tail = (0 until 8).map { e.onFrame(road[it % road.size], frame, true) }
+        assertEquals(List(7) { Decision.NONE } + Decision.FLUSH, tail)
+    }
+
+    // No noise-only frame was ever heard, so the floor is estimated from the speech itself.
+    @Test fun `speech from the first frame is not flushed mid-sentence`() {
+        val e = NoiseEndpointer()
+        val sentence = listOf(
+            2000, 1800, 900, 2500, 1500, 1200, 2200, 800, 1900,
+            1600, 1100, 1000, 1150, 900, 1200, 1050, 950, 1100,
+        )
+        val decisions = sentence.map { e.onFrame(it.toDouble(), frame, true) }
+        assertEquals(List(sentence.size) { Decision.NONE }, decisions)
     }
 
     @Test fun `nothing happens while the VAD itself hears no speech`() {

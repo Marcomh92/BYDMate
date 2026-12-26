@@ -15,8 +15,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
-import okhttp3.Call
-import okhttp3.EventListener
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -34,7 +32,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.util.Base64
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class OpenRouterSttClientTest {
@@ -261,14 +258,8 @@ class OpenRouterSttClientTest {
                     .setBodyDelay(5, TimeUnit.SECONDS),
             )
             stubConnection(baseUrl = server.url("/api/v1").toString().trimEnd('/'))
-            val callCanceled = CountDownLatch(1)
-            val http = OkHttpClient.Builder()
-                .eventListener(object : EventListener() {
-                    override fun canceled(call: Call) {
-                        callCanceled.countDown()
-                    }
-                })
-                .build()
+            // The client's dispatcher is shared by the calls derived from it.
+            val http = OkHttpClient()
             val client = OpenRouterSttClient(http, connections)
 
             val startNs = System.nanoTime()
@@ -277,12 +268,16 @@ class OpenRouterSttClientTest {
             }
             assertNotNull("server never received request", server.takeRequest(2, TimeUnit.SECONDS))
             delay(200)
+            assertEquals(1, http.dispatcher.runningCallsCount())
             job.cancel()
             job.join()
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
 
             assertTrue("expected job to finish in under 1.5s, took ${elapsedMs}ms", elapsedMs < 1_500L)
-            assertTrue("expected OkHttp call to be cancelled", callCanceled.await(1, TimeUnit.SECONDS))
+            // Left alone the call would run for the whole 5 s body delay.
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+            while (http.dispatcher.runningCallsCount() > 0 && System.nanoTime() < deadlineNs) delay(10)
+            assertEquals("expected OkHttp call to be cancelled", 0, http.dispatcher.runningCallsCount())
         } finally {
             server.shutdown()
         }

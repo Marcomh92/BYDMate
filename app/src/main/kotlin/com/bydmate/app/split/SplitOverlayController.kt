@@ -86,9 +86,13 @@ class SplitOverlayController @Inject constructor(
     // of our own targetSdkVersion. A future targetSdk bump does not affect delivery.
     private var closeSystemDialogsReceiver: BroadcastReceiver? = null
 
-    // True while a user-visible activity of OUR app is in the foreground. Main thread only
-    // (activity lifecycle callbacks and the state observer both run there).
+    // True while a user-visible activity of OUR app is in the foreground. Written on the main thread
+    // (activity lifecycle callbacks); the session manager reads it from its own dispatcher.
+    @Volatile
     private var ownAppForegrounded = false
+
+    /** True while a BYDMate screen other than the split backdrop is resumed. Any thread. */
+    fun isOwnAppForegrounded(): Boolean = ownAppForegrounded
 
     // ── SplitBackdrop ─────────────────────────────────────────────────────────
 

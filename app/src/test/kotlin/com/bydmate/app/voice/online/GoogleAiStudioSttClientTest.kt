@@ -141,6 +141,88 @@ class GoogleAiStudioSttClientTest {
         assertEquals("gemini-3.5-flash-lite", GoogleAiStudioSttClient.resolvedModel("", "chat"))
     }
 
+    private fun sentBodies(count: Int): List<JSONObject> =
+        (1..count).map { JSONObject(server.takeRequest().body.readUtf8()) }
+
+    private fun transcript(text: String) =
+        MockResponse().setBody("""{"choices":[{"message":{"content":"$text"}}]}""")
+
+    private fun refusal(message: String) =
+        MockResponse().setResponseCode(400).setBody("""{"error":{"message":"$message"}}""")
+
+    @Test
+    fun `a model refusing reasoning_effort is retried once without it and remembered`() = runTest {
+        stubConnection()
+        server.enqueue(refusal("Unsupported parameter: reasoning_effort"))
+        server.enqueue(transcript("a"))
+        server.enqueue(transcript("b"))
+        server.enqueue(refusal("Thinking level MINIMAL is not supported for this model"))
+        server.enqueue(transcript("c"))
+
+        val first = client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "model-a")
+        val second = client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "model-a")
+        val other = client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL, model = "model-b")
+
+        assertEquals(listOf("a", "b", "c"), listOf(first, second, other).map { it.getOrNull() })
+        assertEquals(5, server.requestCount)
+        val bodies = sentBodies(5)
+        assertEquals(
+            listOf("minimal", "", "", "minimal", ""),
+            bodies.map { it.optString("reasoning_effort") },
+        )
+        assertEquals(
+            listOf("model-a", "model-a", "model-a", "model-b", "model-b"),
+            bodies.map { it.getString("model") },
+        )
+    }
+
+    @Test
+    fun `a 400 about something else is not retried and keeps reasoning_effort`() = runTest {
+        stubConnection()
+        server.enqueue(refusal("Invalid audio payload"))
+        server.enqueue(transcript("ok"))
+
+        val refused = client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL)
+        assertTrue(refused.isFailure)
+        assertEquals(1, server.requestCount)
+        client.transcribe(sampleUtterance, 16_000, VoiceLanguage.NL)
+
+        assertEquals(listOf("minimal", "minimal"), sentBodies(2).map { it.optString("reasoning_effort") })
+    }
+
+    // A fired prewarm is queued on the dispatcher before prewarm() returns.
+    @Test
+    fun `prewarm sends nothing without a key or when the LLM prewarm covers the host`() = runTest {
+        val http = OkHttpClient()
+        val stt = GoogleAiStudioSttClient(http, connections)
+        fun pendingCalls() = http.dispatcher.runningCallsCount() + http.dispatcher.queuedCallsCount()
+
+        coEvery { connections.get(LlmConnectionResolver.ID_GOOGLE) } returns null
+        stt.prewarm()
+        assertEquals(0, pendingCalls())
+
+        stubConnection()
+        coEvery { connections.primary() } returns LlmConnection(
+            LlmConnectionResolver.ID_GOOGLE, "Google", server.url("/other/path").toString(), "k", "m",
+        )
+        stt.prewarm()
+        assertEquals(0, pendingCalls())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `prewarm opens the connection when the primary LLM is on another host`() = runTest {
+        stubConnection()
+        coEvery { connections.primary() } returns LlmConnection(
+            LlmConnectionResolver.ID_OPENROUTER, "OpenRouter", "https://example.test/api/v1", "k", "m",
+        )
+        server.enqueue(MockResponse())
+
+        client.prewarm()
+
+        assertEquals("HEAD", server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS)?.method)
+    }
+
     @Test
     fun `configured reflects the Google connection and updates the cached flag`() = runTest {
         stubConnection()

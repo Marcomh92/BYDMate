@@ -45,7 +45,8 @@ import java.util.concurrent.atomic.AtomicReference
  * Every reply (or single `speak` / preview) calls [OnlineTtsBackend.bind] once; the bound speech
  * fixes the phrase-cache identity, the TTFA identity and the synthesis transport. A message that
  * fails before any audio of it was heard is retried once on the same provider (unless the failure
- * is a Google project-setup error) and then handed, whole, to the warm local voice. A failure
+ * is a Google project-setup error) and then handed, whole, to the local voice, whose model is
+ * loaded on demand while an online source is selected. A failure
  * after audio was heard aborts the remainder silently, drops buffered chunks, reports
  * [OnlineTtsFailureOutcome.PARTIAL] once and continues with the next message independently. A
  * playback refusal (the engine wrote audio but ended the pump/refused the write) silences the
@@ -251,12 +252,16 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         report?.invoke()
     }
 
-    /** Loads the offline model ahead of time always: the online voice may drop mid-reply and the
-     *  local engine must be warm then, not start loading while the driver waits. When an online
-     *  source is selected its short phrases are also precached in the background. */
+    /** Loads the offline model ahead of time only when the offline voice is selected. With an
+     *  online source the model is left to the first fallback that needs it, and the source's
+     *  short phrases are precached in the background. */
     override fun warmUp() {
-        delegate.warmUp()
-        val backend = onlineBackend() ?: return
+        val backend = onlineBackend()
+        if (backend == null) {
+            delegate.warmUp()
+            return
+        }
+        delegate.releaseModelWhenIdle()
         scope.launch { precache(backend) }
     }
 
@@ -301,11 +306,18 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
 
     override fun prewarmNetwork() {
         val backend = onlineBackend() ?: return
-        scope.launch { catchingCancellationAware { backend.prewarm() } }
+        prewarm(backend)
     }
 
     override fun prewarmNetwork(sourceId: String) {
         val backend = backends.find { it.id == sourceId } ?: return
+        prewarm(backend)
+    }
+
+    // Also the hook for a switch from the offline voice to an online one (Settings prewarms the
+    // new source): the local model loaded for the old choice is then due for release.
+    private fun prewarm(backend: OnlineTtsBackend) {
+        delegate.releaseModelWhenIdle()
         scope.launch { catchingCancellationAware { backend.prewarm() } }
     }
 

@@ -3,7 +3,7 @@ package com.bydmate.app.helper
 // Budget for the placement part of a TX_LAUNCH_FREEFORM, measured from before the launch retry
 // loop. The client starts its FORCE_TIMEOUT_MS = 15s only once it holds the channel, so the whole
 // TX has 15s of daemon time. Resolution is capped separately at RESOLUTION_DEADLINE_MS (atomic
-// probe 1.5s + plain poll 7.5s), leaving the core >=2s of its 11.5s deadline (one 500ms poll tick
+// probe 3s + plain poll 6s), leaving the core >=2s of its 11.5s deadline (one 500ms poll tick
 // of slack) for the pin loop and the grace poll (cut off here). The unbudgeted tail is the
 // failure-path fullscreen restore, which runs outside the deadline and costs ~2.5-3s on the shell
 // compat path: 11.5s + 3s = ~14.5s leaves ~0.5s for the binder return and for the last grace poll's
@@ -11,8 +11,8 @@ package com.bydmate.app.helper
 private const val GRACE_DEADLINE_MS = 11_500L
 
 // Hard cap on the resolution stage (find-or-launch + task-id polling) so a firmware that silently
-// ignores the atomic options cannot spend the core's share of the TX budget. 1.5s atomic window +
-// 7.5s plain window = 9s worst case, matching the pre-atomic resolve loop (15 x 500ms + 1.5s).
+// ignores the atomic options cannot spend the core's share of the TX budget. 9s worst case: a 3s
+// atomic window leaves the plain window 6s of its 7.5s.
 private const val RESOLUTION_DEADLINE_MS = 9_000L
 
 // One mid-relaunch grace poll: sleep, re-resolve, re-read. The deadline check reserves the sleep,
@@ -245,13 +245,13 @@ internal fun ensureTypedFreeform(
 }
 
 // Launch-resolution poll cadence and windows. The plain `am start` path keeps the pre-existing
-// ~7.5 s budget (the old loop was 15 x 500 ms); the atomic attempt gets a short window because
-// startActivityAsUser creates the task within a few hundred ms, and a longer dead wait would be
-// paid on every launch by a ROM that silently ignores the options.
+// ~7.5 s budget (the old loop was 15 x 500 ms); the atomic attempt gets a shorter window because
+// startActivityAsUser normally creates the task within a few hundred ms (more than 1.5 s on a busy
+// first boot), and a ROM that silently ignores the options pays it until the path is latched off.
 private const val LAUNCH_POLL_EARLY_MS = 50L
 private const val LAUNCH_POLL_LATE_MS = 500L
 private const val LAUNCH_POLL_EARLY_WINDOW_MS = 2_000L
-private const val LAUNCH_POLL_ATOMIC_WINDOW_MS = 1_500L
+private const val LAUNCH_POLL_ATOMIC_WINDOW_MS = 3_000L
 private const val LAUNCH_POLL_PLAIN_WINDOW_MS = 7_500L
 
 /**
@@ -276,8 +276,9 @@ private fun pollForTask(packageName: String, windowMs: Long, deadlineMs: Long): 
  * The launch is placed as early as possible: when [bounds] is given (freeform split path) the task
  * is started through [startActivityAtBounds] so it is BORN at its final geometry, and the first
  * polled id is pinned (move/bounds/focus) before the app can draw — the platform default is a
- * centered window, and every frame drawn there is a visible jump the user pays for. A firmware that
- * ignores the launch options is latched off and falls back to `am start` inside the same budget.
+ * centered window, and every frame drawn there is a visible jump the user pays for. An atomic start
+ * that places no task falls back to `am start` inside the same budget; repeated misses latch the
+ * atomic path off ([noteAtomicLaunchMissed]).
  *
  * [windowingMode] non-null (freeform path only) passes the mode and [activityType] to the launch
  * command so the task is born freeform with the right type; null (plain path, launchAndForce)
@@ -310,12 +311,9 @@ private fun resolveOrLaunchTask(
             )
         if (atomic) {
             taskId = pollForTask(packageName, LAUNCH_POLL_ATOMIC_WINDOW_MS, deadlineMs)
-            if (taskId <= 0) {
-                // The call completed without throwing but placed nothing: the ROM accepted the
-                // request and ignored the options. Latch it off so the next launch does not pay
-                // this window again, then continue through the plain path.
-                markAtomicLaunchUnusable("reported success but placed no task")
-            }
+            // The call completed without throwing: either it placed the task, or the ROM ignored
+            // the options (or is just slow). A miss continues through the plain path.
+            if (taskId > 0) noteAtomicLaunchPlaced() else noteAtomicLaunchMissed()
         }
         if (taskId <= 0) {
             launchAppCore(packageName, windowingMode, displayId, activityType, ::resolveLaunchComponent, amShell)
@@ -475,6 +473,8 @@ internal object FreeformResultCodes {
 
 // WindowConfiguration windowing modes (android.app; hidden constants, stable since API 28).
 internal const val WINDOWING_MODE_FULLSCREEN = 1
+/** Picture-in-picture. */
+internal const val WINDOWING_MODE_PINNED = 2
 internal const val WINDOWING_MODE_FREEFORM = 5
 // Native split panes (SPLIT_SCREEN_PRIMARY / SECONDARY).
 internal val SPLIT_WINDOWING_MODES = setOf(3, 4)
@@ -694,7 +694,8 @@ internal fun setWindowingModeCompat(
  * call outcomes are trusted (legacy behavior). On failure after the switch, restore FULLSCREEN
  * (best-effort) so the task is not stranded as a tiny freeform window on its ORIGINAL display.
  * [bounds] and [focus] remain best-effort (mirroring launchAndForce), two passes with a settle
- * pause.
+ * pause. [pinSettled] is asked after the first pass: true (the task already stands freeform on the
+ * target display at the requested bounds) skips the second pass. The default never skips.
  *
  * Task identity: [setMode] may RECREATE the task instead of flipping it (a live task cannot be
  * re-typed in place — see [ensureTypedFreeform]), which gives it a NEW id and leaves
@@ -713,6 +714,7 @@ internal fun setWindowingModeCompat(
  * backwards mid-launch would stretch the poll past the client's budget. Default: no deadline
  * (tests and callers that do not care).
  */
+@Suppress("LongParameterList", "LongMethod", "CyclomaticComplexMethod") // every system touch is injected
 internal fun launchFreeformCore(
     taskId: Int,
     displayId: Int,
@@ -728,6 +730,7 @@ internal fun launchFreeformCore(
     resolveCurrentTaskId: () -> Int = { taskId },
     deadlineMs: Long = Long.MAX_VALUE,
     now: () -> Long = { monotonicMs() },
+    pinSettled: (Int) -> Boolean = { false },
     sleep: (Long) -> Unit,
 ): Int {
     if (taskId <= 0) return FreeformResultCodes.FAILED
@@ -795,7 +798,9 @@ internal fun launchFreeformCore(
         runCatching { bounds(t, left, top, right, bottom) }
         runCatching { focus(t) }
     }
-    repeat(2) {
+    pin(liveTaskId)
+    sleep(200L)
+    if (!pinSettled(liveTaskId)) {
         pin(liveTaskId)
         sleep(200L)
     }
@@ -883,6 +888,14 @@ internal fun launchFreeformCore(
     return FreeformResultCodes.OK
 }
 
+/** True when [state] shows [taskId] freeform on [displayId] exactly at [bounds]. */
+private fun isPlacedAt(state: TaskWindowState?, taskId: Int, displayId: Int, bounds: LaunchBounds): Boolean =
+    state != null &&
+        state.taskId == taskId &&
+        state.windowingMode == WINDOWING_MODE_FREEFORM &&
+        state.displayId == displayId &&
+        LaunchBounds(state.left, state.top, state.right, state.bottom) == bounds
+
 /**
  * Direct freeform launch used by cluster projection and split panes: find-or-launch [packageName],
  * switch its task to freeform, move it to [displayId], apply the window bounds and focus it.
@@ -946,6 +959,10 @@ internal fun launchFreeform(
         resolveCurrentTaskId = { findTaskState(packageName)?.taskId ?: -1 },
         deadlineMs = startMs + GRACE_DEADLINE_MS,
         now = { monotonicMs() },
+        // Split panes (atomic path) only: cluster projection keeps both pin passes.
+        pinSettled = { t ->
+            atomic && isPlacedAt(findTaskState(packageName), t, displayId, LaunchBounds(left, top, right, bottom))
+        },
     ) { Thread.sleep(it) }
     // The placement may have RECREATED the task (setMode's retype path removes and relaunches it),
     // so the resolve-time id is not authoritative. Re-resolve with the same query the core uses,

@@ -639,7 +639,7 @@ class MediaKeyRerouterIntegrationTest {
         assertEquals(2, mediaSource.dispatched.size)
 
         // End the session and start a fresh one. Advance fakeNow past the double-tap guard
-        // window (DOUBLE_TAP_WINDOW_MS = 1500ms from lastStartMs=1000) so start() is not
+        // window (DOUBLE_TAP_WINDOW_MS = 500ms from lastStartMs=1000) so start() is not
         // swallowed by the same-pair guard.
         fakeNow = 3_000L
         mgr.exit(); runCurrent()

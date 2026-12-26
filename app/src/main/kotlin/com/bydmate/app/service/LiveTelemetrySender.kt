@@ -43,6 +43,9 @@ class LiveTelemetrySender(
     // Flat 60 s after any failure — a dead URL then costs one request per minute
     // instead of one per second while driving.
     @Volatile private var webhookCooldownUntilMs: Long = 0L
+    // SettingsRepository.telemetrySwitchRevision at which both sinks read as off; while it still
+    // matches, a tick has nothing to do and leaves the database alone.
+    @Volatile private var offAtSwitchRevision: Long? = null
     // The service's location bus: the same flow TrackingService.lastLocation exposes.
     private val _lastLocation: StateFlow<Location?> = TrackingService.lastLocation
 
@@ -66,6 +69,9 @@ class LiveTelemetrySender(
      * и тихо пропускаем тики пока не остынет.
      */
     fun maybeSendIternioTelemetry(data: DiParsData, nowMs: Long) {
+        // Taken before the settings reads, so a switch flipped during them is read again next tick.
+        val switchRevision = settingsRepository.telemetrySwitchRevision
+        if (switchRevision == offAtSwitchRevision) return
         if (!iternioInFlight.compareAndSet(false, true)) return
         // Capture the snapshot timestamp BEFORE the network round-trip so the
         // `utc` field upstream matches the moment of sampling, not delivery.
@@ -96,7 +102,10 @@ class LiveTelemetrySender(
                     "false"
                 ) == "true" && webhookUrl.isNotEmpty()
 
-                if (!abrpOn && !webhookOn) return@launch
+                if (!abrpOn && !webhookOn) {
+                    offAtSwitchRevision = switchRevision
+                    return@launch
+                }
 
                 val state = IternioIntervalPolicy.classifyFromDiPars(data)
                 val intervalSec = IternioIntervalPolicy.intervalSec(state)

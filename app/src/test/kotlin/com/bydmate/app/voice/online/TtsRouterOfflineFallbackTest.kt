@@ -194,6 +194,6 @@ class TtsRouterOfflineFallbackTest {
         assertTrue(failures.isEmpty())
         assertTrue(delegate.speakTexts.isEmpty())
         assertTrue(delegate.playPcmCalls.isEmpty())
-        assertEquals(1, delegate.warmUpCalls.get())
+        assertEquals(0, delegate.warmUpCalls.get())
     }
 }

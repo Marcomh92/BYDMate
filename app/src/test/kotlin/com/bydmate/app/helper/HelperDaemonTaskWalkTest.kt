@@ -240,7 +240,25 @@ class HelperDaemonTaskWalkTest {
         assertEquals(-1, topTaskInfo { listOf(FakeBareTask(cn("a"), 1, 0, win())) }?.visible)
     }
 
+    @Test
+    fun `topTaskInfo skips a pinned task listed first`() {
+        val tasks = listOf(
+            FakeTask(cn("maps"), taskId = 1, configuration = cfg(FakeWin(2, 1, RECT))),
+            FakeTask(cn("launcher"), taskId = 2, configuration = cfg(FakeWin(1, 2, RECT))),
+        )
+        assertEquals("launcher", topTaskInfo { tasks }?.pkg)
+        assertNull(topTaskInfo { tasks.take(1) })
+    }
+
     // ---- findTaskState ----
+
+    @Test
+    fun `findTaskState prefers a non-pinned task and reports a pinned one only when alone`() {
+        val pinned = FakeTask(cn("a"), taskId = 1, configuration = cfg(FakeWin(2, 1, RECT)))
+        val normal = FakeTask(cn("a"), taskId = 2, configuration = cfg(FakeWin(1, 1, RECT)))
+        assertEquals(2, findTaskState("a") { listOf(pinned, normal) }?.taskId)
+        assertEquals(TaskWindowState(1, 2, 1, 2, 3, 4, 0), findTaskState("a") { listOf(pinned) })
+    }
 
     @Test
     fun `findTaskState returns all seven fields with bounds from getBounds`() {

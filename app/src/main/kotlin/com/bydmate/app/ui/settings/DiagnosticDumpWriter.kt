@@ -368,6 +368,9 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 appendLine(cloudOverWifiManager.dumpLine())
                 appendLine("adb_verdict: ${adbVerdictMonitor.verdict.value ?: "(none)"}")
                 appendLine("daemon_ever_alive: ${helperBootstrap.daemonEverAlive()}")
+                // Anything but "active" costs one shell call per field on every poll tick.
+                appendLine("batch_read_state: " + settingsRepository.getString(
+                    com.bydmate.app.data.nativestack.BatchReadGate.KEY_STATE, "(none)"))
                 appendLine(com.bydmate.app.data.backup.PostRestoreCheck.dumpLine(appContext))
                 appendLine(
                     "widget_home_only=${com.bydmate.app.ui.widget.WidgetPreferences(appContext).isHomeOnly()} " +

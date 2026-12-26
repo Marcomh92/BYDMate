@@ -2828,7 +2828,8 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
      * (VoiceModule.provideTtsEngine) reads it directly with no Room round-trip and no reload,
      * since it re-checks the source on every speak() call. Selecting "minimax" or "elevenlabs"
      * while its key is unset is rejected here too, mirroring the disabled row in the UI, and a
-     * hidden provider (currently "chirp") is always rejected.
+     * hidden provider (currently "chirp") is always rejected. Selecting "offline" loads the local
+     * model in the background, which the start with an online voice skipped.
      */
     fun setTtsSource(source: String) {
         if (visibleTtsSource(source) != source) return
@@ -2837,6 +2838,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         appContext.getSharedPreferences("voice", Context.MODE_PRIVATE)
             .edit().putString("tts_source", source).apply()
         prewarmSelectedOnlineSource()
+        if (source == TtsRouter.OFFLINE) ttsEngine.warmUp()
     }
 
     /**

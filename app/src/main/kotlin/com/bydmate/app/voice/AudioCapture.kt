@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Process
 import android.util.Log
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -128,6 +129,8 @@ class AudioCapture(
         }
 
         val worker = thread(name = "voice-capture") {
+            // A busy head unit must not starve the mic reads, or audio is lost.
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val buf = ShortArray(READ_CHUNK)
             val start = System.nanoTime()
             try {

@@ -1069,8 +1069,8 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
         }
 
     // Two-stage budget instead of the single transactParsed timeout: the daemon plans its own work
-    // against FORCE_TIMEOUT_MS — resolution capped at RESOLUTION_DEADLINE_MS (atomic probe 1.5s +
-    // plain poll 7.5s, LaunchFreeform.kt), then >=2s of core work (one poll tick of slack) inside
+    // against FORCE_TIMEOUT_MS — resolution capped at RESOLUTION_DEADLINE_MS 9s (atomic probe 3s +
+    // plain poll of the remaining 6s, LaunchFreeform.kt), then >=2s of core work (one poll tick of slack) inside
     // GRACE_DEADLINE_MS 11.5s for the pin loop, the grace poll and a failure-path fullscreen
     // restore — so the queue wait behind another slow call must not eat into it. Waiting for the
     // channel gets MUTEX_WAIT_MS, the transact gets the full FORCE_TIMEOUT_MS from the moment the

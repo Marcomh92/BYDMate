@@ -869,6 +869,7 @@ object AppModule {
 
     @Provides
     @Singleton
+    @Suppress("LongParameterList") // DI wiring
     fun provideSplitSessionManager(
         helper: com.bydmate.app.data.vehicle.HelperClient,
         prefs: com.bydmate.app.split.SplitPreferences,
@@ -877,6 +878,7 @@ object AppModule {
         @ApplicationContext ctx: Context,
         bootstrap: com.bydmate.app.data.vehicle.HelperBootstrap,
         journal: com.bydmate.app.split.SplitJournal,
+        overlayController: com.bydmate.app.split.SplitOverlayController,
     ): com.bydmate.app.split.SplitSessionManager = com.bydmate.app.split.SplitSessionManager(
         helper = helper,
         prefs = prefs,
@@ -904,6 +906,7 @@ object AppModule {
         platformSdk = android.os.Build.VERSION.SDK_INT,
         // Pre-split restore: a launcher target is re-entered with the HOME key, not by task id.
         isHomePackage = homePackageMatcher(ctx),
+        ownUiInFront = overlayController::isOwnAppForegrounded,
         // The firmware's own 3:7 split (OTA V1.6). isApplicable() is false on every other
         // firmware, so this is inert for the rest of the fleet.
         split37 = com.bydmate.app.split.Split37Engine(

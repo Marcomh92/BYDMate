@@ -401,6 +401,36 @@ class SttDecodePolicyTest {
         assertEquals(1, successes.size)
     }
 
+    @Test
+    fun `local fallback loads on the first decode and only the latest idle release closes it`() {
+        val handles = mutableListOf<FakeHandle>()
+        val delays = mutableListOf<Long>()
+        val releases = mutableListOf<() -> Unit>()
+        val decoder = LocalFallbackDecoder(
+            managerFor = { managerReady(it) { true } },
+            loadGuard = null,
+            idleReleaseMs = 5_000L,
+            scheduleLater = { delayMs, task ->
+                delays += delayMs
+                releases += task
+            },
+            recognizerFactory = { FakeHandle().also { handles += it } },
+        )
+        assertTrue("nothing is loaded before the fallback is needed", handles.isEmpty())
+
+        decoder.decode(AsrModelSpec.GIGAAM_V4_RU_EN, samples)
+        decoder.decode(AsrModelSpec.GIGAAM_V4_RU_EN, samples)
+        assertEquals(listOf(5_000L, 5_000L), delays)
+
+        releases[0]()
+        assertEquals("a newer decode voids the older release", 0, handles.single().closeCount)
+        releases[1]()
+        assertEquals(1, handles.single().closeCount)
+
+        assertTrue(decoder.decode(AsrModelSpec.GIGAAM_V4_RU_EN, samples).isSuccess)
+        assertEquals(2, handles.size)
+    }
+
     private companion object {
         const val NO_CLOUD_KEY = "NO_CLOUD_KEY"
     }

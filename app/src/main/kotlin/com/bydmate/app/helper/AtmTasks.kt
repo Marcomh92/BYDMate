@@ -200,6 +200,9 @@ internal data class TopTaskInfo(
  * Returns null when windowConfiguration is unavailable. A partial reflection failure must NOT be
  * converted to WINDOWING_FULLSCREEN+displayId=0, which would falsely satisfy foreignFullscreen
  * and tear down the split session.
+ *
+ * Picture-in-picture tasks are skipped: they float over whatever is in front and are never the
+ * app in front themselves, yet the MRU order can list one first (Maps shrinking on HOME).
  */
 internal fun topTaskInfo(atm: (Int) -> List<*>? = ::atmTasks): TopTaskInfo? = runCatching {
     val tasks = atm(10) ?: return@runCatching null
@@ -208,7 +211,8 @@ internal fun topTaskInfo(atm: (Int) -> List<*>? = ::atmTasks): TopTaskInfo? = ru
     // to 0 (which would synthesise main-display presence and falsely trigger COVERED teardown).
     val task = tasks.firstOrNull { rawTask ->
         rawTask != null &&
-        runCatching { taskDisplayId(rawTask, fallback = -1) == 0 }.getOrDefault(false)
+        runCatching { taskDisplayId(rawTask, fallback = -1) == 0 }.getOrDefault(false) &&
+        !isPinnedTask(rawTask)
     } ?: return@runCatching null
     val pkg = taskPackage(task) ?: return@runCatching null
     val taskId = taskIdOf(task) ?: -1
@@ -231,6 +235,12 @@ internal fun topTaskInfo(atm: (Int) -> List<*>? = ::atmTasks): TopTaskInfo? = ru
     TopTaskInfo(pkg, taskId, windowingMode, activityType, displayId, visible)
 }.getOrNull()
 
+/** True when [task] is readably in picture-in-picture; an unreadable mode is not a guess at one. */
+private fun isPinnedTask(task: Any): Boolean = runCatching {
+    val winConfig = taskWindowConfiguration(task) ?: return@runCatching false
+    winConfig.javaClass.getMethod("getWindowingMode").invoke(winConfig) as Int == WINDOWING_MODE_PINNED
+}.getOrDefault(false)
+
 /**
  * Windowing state (taskId, mode, bounds, displayId) for a running task; null when not found
  * or reflection fails. [displayId] is the Android display the task lives on: 0 = main screen,
@@ -247,35 +257,45 @@ internal data class TaskWindowState(
 /**
  * Finds [packageName]'s running task and reads its windowing mode + bounds from
  * task.configuration.windowConfiguration (hidden API, same access pattern as taskModeState).
+ * A package can own a picture-in-picture task next to a normal one: the first task that is not
+ * pinned wins, and a pinned task is reported only when the package has no other.
  * Returns null when no matching task is running or reflection fails.
  * The caller interprets null as "no running task" (status 0, taskId -1).
  */
 internal fun findTaskState(packageName: String, atm: (Int) -> List<*>? = ::atmTasks): TaskWindowState? = runCatching {
     val tasks = atm(100) ?: return@runCatching null
+    var pinned: TaskWindowState? = null
     for (task in tasks) {
         if (task == null) continue
         if (taskPackage(task) != packageName) continue
         val taskId = taskIdOf(task) ?: continue
-        val winConfig = taskWindowConfiguration(task) ?: return@runCatching null
-        val mode = winConfig.javaClass.getMethod("getWindowingMode").invoke(winConfig) as Int
-        // getBounds() returns a live Rect; fall back to the backing field on ROMs that hide the getter.
-        val bounds: android.graphics.Rect = runCatching {
-            winConfig.javaClass.getMethod("getBounds").invoke(winConfig) as android.graphics.Rect
-        }.getOrElse {
-            fieldByName(winConfig, "mBounds")?.let { f -> f.isAccessible = true; f.get(winConfig) as? android.graphics.Rect }
-                ?: android.graphics.Rect()
-        }
-        // displayId: TaskInfo.displayId (present since API 29); fall back to 0 (main display)
-        // when absent or inaccessible so existing consumers behave identically on ROMs without it.
-        // Wrapped in its own runCatching (like the bounds read above): an AccessibleObject or
-        // IllegalAccessException from isAccessible/getInt must not propagate to the outer
-        // runCatching, which would make findTaskState return null and trigger a spurious
-        // PaneClosed storm on every watchdog tick.
-        val displayId = runCatching { taskDisplayId(task, fallback = 0) }.getOrDefault(0)
-        return@runCatching TaskWindowState(taskId, mode, bounds.left, bounds.top, bounds.right, bounds.bottom, displayId)
+        val state = taskWindowState(task, taskId) ?: return@runCatching null
+        if (state.windowingMode != WINDOWING_MODE_PINNED) return@runCatching state
+        if (pinned == null) pinned = state
     }
-    null
+    pinned
 }.getOrNull()
+
+/** Window state of one listed [task]; null when it carries no windowConfiguration. */
+private fun taskWindowState(task: Any, taskId: Int): TaskWindowState? {
+    val winConfig = taskWindowConfiguration(task) ?: return null
+    val mode = winConfig.javaClass.getMethod("getWindowingMode").invoke(winConfig) as Int
+    // getBounds() returns a live Rect; fall back to the backing field on ROMs that hide the getter.
+    val bounds: android.graphics.Rect = runCatching {
+        winConfig.javaClass.getMethod("getBounds").invoke(winConfig) as android.graphics.Rect
+    }.getOrElse {
+        fieldByName(winConfig, "mBounds")?.let { f -> f.isAccessible = true; f.get(winConfig) as? android.graphics.Rect }
+            ?: android.graphics.Rect()
+    }
+    // displayId: TaskInfo.displayId (present since API 29); fall back to 0 (main display)
+    // when absent or inaccessible so existing consumers behave identically on ROMs without it.
+    // Wrapped in its own runCatching (like the bounds read above): an AccessibleObject or
+    // IllegalAccessException from isAccessible/getInt must not propagate to the caller's
+    // runCatching, which would make findTaskState return null and trigger a spurious
+    // PaneClosed storm on every watchdog tick.
+    val displayId = runCatching { taskDisplayId(task, fallback = 0) }.getOrDefault(0)
+    return TaskWindowState(taskId, mode, bounds.left, bounds.top, bounds.right, bounds.bottom, displayId)
+}
 
 /**
  * Reads [taskId]'s live windowing mode + display id via the same getTasks reflection as
@@ -510,17 +530,35 @@ internal fun setFocusedTaskReflect(taskId: Int) {
 // and only a later resize moves it — the visible jump a split start pays for. This path builds the
 // ActivityOptions the platform's own freeform launcher uses (launch bounds + windowing mode +
 // display) and hands them to IActivityManager.startActivityAsUser, which is what `am` itself calls.
-// Reflection-only and capability-probed: any failure latches the path off for the daemon's lifetime
-// and the caller falls back to `am start` plus an immediate resize.
+// Reflection-only and capability-probed: a throw, or [ATOMIC_MISS_LIMIT] starts in a row that place
+// no task, latches the path off for the daemon's lifetime and the caller falls back to `am start`
+// plus an immediate resize.
+
+/** Consecutive task-less atomic starts that latch the path off; one can be a slow first boot. */
+private const val ATOMIC_MISS_LIMIT = 2
 
 @Volatile private var atmStartActivityMethod: java.lang.reflect.Method? = null
 @Volatile private var atmStartActivityUnavailable = false
 
+private val atomicLaunchMisses = java.util.concurrent.atomic.AtomicInteger()
+
+/** An atomic start produced its task: earlier misses no longer count towards the latch. */
+internal fun noteAtomicLaunchPlaced() {
+    atomicLaunchMisses.set(0)
+}
+
 /**
- * Latches the atomic launch path off for the daemon's lifetime. Called when the path throws AND
- * when it completes without throwing but places no task: a ROM that accepts the call and ignores
- * the options would otherwise pay the atomic poll window on every launch, forever.
+ * An atomic start completed without throwing but placed no task. A ROM that accepts the call and
+ * ignores the options would otherwise pay the atomic poll window on every launch, forever, so the
+ * [ATOMIC_MISS_LIMIT]th miss in a row latches the path off.
  */
+internal fun noteAtomicLaunchMissed() {
+    if (atomicLaunchMisses.incrementAndGet() >= ATOMIC_MISS_LIMIT) {
+        markAtomicLaunchUnusable("reported success but placed no task $ATOMIC_MISS_LIMIT times in a row")
+    }
+}
+
+/** Latches the atomic launch path off for the daemon's lifetime. */
 internal fun markAtomicLaunchUnusable(reason: String) {
     if (atmStartActivityUnavailable) return
     atmStartActivityUnavailable = true
@@ -530,7 +568,8 @@ internal fun markAtomicLaunchUnusable(reason: String) {
 /**
  * Starts [packageName]'s launcher activity in freeform at the given bounds on [displayId], as
  * [userId]. Returns true only when the binder call completed without throwing; the caller still
- * polls for the task, and latches this path off via [markAtomicLaunchUnusable] when none appears.
+ * polls for the task and reports the result through [noteAtomicLaunchPlaced] or
+ * [noteAtomicLaunchMissed].
  */
 @Suppress("LongParameterList") // the launch rect is four ints on the wire, like the protocol
 internal fun startActivityAtBounds(

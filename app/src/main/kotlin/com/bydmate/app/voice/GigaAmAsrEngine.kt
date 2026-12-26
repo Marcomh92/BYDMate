@@ -4,6 +4,7 @@ import android.util.Log
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
+import com.bydmate.app.voice.online.SttRequestStats
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineCanaryModelConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
@@ -15,11 +16,20 @@ import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -173,8 +183,12 @@ private class RealVadHandle(modelManager: GigaAmModelManager, private val silenc
  * counters of one collection for its `vad-summary` line: whether the VAD heard speech, how much,
  * and whether the noise floor had to end phrases. Speech and no segment is the road-noise case.
  */
-private class NoiseGate(quietTailMs: Long) {
-    private val endpointer = NoiseEndpointer(quietTailMs = quietTailMs)
+private class NoiseGate(quietTailMs: Long, quietCabinTailMs: Long) {
+    private val endpointer = NoiseEndpointer(quietTailMs = quietTailMs, quietCabinTailMs = quietCabinTailMs)
+
+    /** Quiet measured at the end of the latest speech run. */
+    val silenceMs: Long get() = endpointer.lastSilenceMs
+
     private var heardMs = 0L
     private var speechMs = 0L
     private var segments = 0
@@ -209,6 +223,7 @@ private class NoiseGate(quietTailMs: Long) {
  *  released in transcribe()'s finally block, so neither cancellation nor a second collect can
  *  leak or clobber a VAD handle. With [warmVad] (Android 10 head units) that per-collection VAD
  *  is built ahead of the session instead of on its path, see spareVad. */
+@Suppress("TooManyFunctions") // ContinuousAsr's surface plus the recognizer and VAD lifecycle
 internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     private val modelManager: GigaAmModelManager,
     private val recognizerFactory: () -> RecognizerHandle = { RealRecognizerHandle(modelManager) },
@@ -240,6 +255,8 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     private val partialsEnabled: () -> Boolean = { false },
     /** Extra teardown run by [release] (the cloud engine releases its local fallback decoder). */
     private val onRelease: () -> Unit = {},
+    /** Opens the connection [cloudDecode] will use; see [ContinuousAsr.prewarmConnection]. */
+    private val cloudPrewarm: suspend () -> Unit = {},
 ) : ContinuousAsr {
 
     // A tripped guard means the last loads aborted the whole process from native code
@@ -276,6 +293,8 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     }
 
     override fun requiresWarmBeforeListening(): Boolean = warmVad
+
+    override suspend fun prewarmConnection() = cloudPrewarm()
 
     /** Pre-builds the cached recognizer (about a second cold load on the head unit; historically
      *  ~1.3 s for v3) so the first PTT's transcribe() starts the mic immediately instead of after
@@ -386,7 +405,12 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     // (even concurrent) collect can never clobber or double-release another collection's VAD.
     // The recognizer is shared (cachedRecognizer above) and deliberately outlives every
     // collection's finally block.
-    override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
+    override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = transcribe(pcm) {}
+
+    override fun transcribe(
+        pcm: Flow<ShortArray>,
+        onSpeechActivity: (Boolean) -> Unit,
+    ): Flow<ContinuousAsrEvent> = flow {
         if (!isReady()) return@flow
         val cloud = cloudDecode
         // All offline builds go through the synchronized obtainRecognizer(): warmUp() (fired from
@@ -402,7 +426,7 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
         val reusable = spare?.takeIf { it.minSilenceMs == thresholdMs }
         if (spare != null && reusable == null) runCatching { spare.close() }
         val vad = reusable ?: buildVad(thresholdMs)   // recognizer is cached -- no paired close needed on this throw path
-        val noise = NoiseGate(noiseQuietTailMs(thresholdMs))
+        val noise = NoiseGate(noiseQuietTailMs(thresholdMs), thresholdMs.toLong())
         // Interim decodes re-run the local recognizer over the phrase so far; only local CTC
         // models support that shape (the offline recognizer has no partial API).
         val partialDecode = partialDecodeFor(recognizer, modelManager, cloud == null, partialsEnabled)
@@ -414,12 +438,54 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
             Trace.event(TraceArea.VOICE, "vad-ready", "ms" to vadMs, "prebuilt" to (reusable != null))
             if (warmVad) prewarmNextVad()
             val preRoll = if (preRollMs > 0) SpeechPreRoll(preRollMs * SAMPLE_RATE / 1000) else null
-            val decoders = SegmentDecoders(partialDecode) { segment -> decodeSegment(segment, recognizer, cloud) }
-            collectFrames(pcm, vad, preRoll, noise, decoders)
+            // Local recognition hands its events over directly, so only cloud reports activity.
+            val activity: (Boolean) -> Unit = if (cloud != null) onSpeechActivity else { _ -> }
+            val frames = FrameInput(pcm, vad, preRoll, noise, activity)
+            if (cloud == null) {
+                val decoders = SegmentDecoders(partialDecode) { segment, phrase ->
+                    CompletableDeferred(recognise(segment, phrase, recognizer, null))
+                }
+                collectFrames(frames, decoders) { pending -> pending.await()?.let { emit(it) } }
+            } else {
+                // Requests run beside the frame loop, so a slow one never stops the VAD from
+                // hearing and closing the next phrase.
+                val permits = Semaphore(MAX_REQUESTS_IN_FLIGHT)
+                val decoders = SegmentDecoders(partial = null) { segment, phrase ->
+                    async { permits.withPermit { recognise(segment, phrase, null, cloud) } }
+                }
+                emitInOrder { send -> collectFrames(frames, decoders, send) }
+            }
         } finally {
             noise.summary()
             vad.close()   // recognizer intentionally NOT closed: cached for the next session
         }
+    }
+
+    /** Recognises one closed segment and writes the phrase's delay figures to the log. */
+    private suspend fun recognise(
+        segment: FloatArray,
+        phrase: ClosedPhrase,
+        recognizer: RecognizerHandle?,
+        cloud: (suspend (FloatArray) -> Result<String>)?,
+    ): ContinuousAsrEvent? {
+        val stats = SttRequestStats()
+        if (cloud == null) {
+            stats.provider = "local"
+            stats.model = runCatching { modelManager.spec.id }.getOrDefault("")
+            stats.attempts = 1
+        }
+        val startNs = System.nanoTime()
+        val event = withContext(stats) { decodeSegment(segment, recognizer, cloud) }
+        val requestMs = (System.nanoTime() - startNs) / NANOS_PER_MS
+        Log.i(
+            TAG,
+            "phrase: end=${phrase.end} silence_ms=${phrase.silenceMs} " +
+                "audio_ms=${segment.size * 1000L / SAMPLE_RATE} request_ms=$requestMs " +
+                "provider=${stats.provider} model=${stats.model} attempts=${stats.attempts} " +
+                "reused=${stats.isConnectionReused}",
+        )
+        if (event is ContinuousAsrEvent.Utterance) event.timing = phrase.timing
+        return event
     }
 
     companion object {
@@ -427,6 +493,7 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
         // Recorded by LogRecorder: the VAD line belongs to the voice session's story.
         private const val TAG = "VoiceController"
         private const val NANOS_PER_MS = 1_000_000L
+        private const val MAX_REQUESTS_IN_FLIGHT = 3
 
         // Silero VAD tuning against field defect APK 335: default threshold=0.5 clipped soft
         // speech onsets (a softly started phrase like "do you hear me"); default
@@ -451,76 +518,150 @@ internal class GigaAmAsrEngine @Suppress("LongParameterList") constructor(
     }
 }
 
-/** Decoders a [collectFrames] session uses: the optional interim re-decode and the final decode. */
+/** Decoders a [collectFrames] session uses: the optional interim re-decode and the final decode,
+ *  which may still be running when it returns (its coroutine is a child of the receiver). */
 private class SegmentDecoders(
     val partial: (suspend (FloatArray) -> String)?,
-    val final: suspend (FloatArray) -> ContinuousAsrEvent?,
+    val final: suspend CoroutineScope.(FloatArray, ClosedPhrase) -> Deferred<ContinuousAsrEvent?>,
+)
+
+/** A segment the VAD closed: how it ended, the quiet measured before that, and where it sat. */
+private class ClosedPhrase(val end: String, val silenceMs: Long, val timing: PhraseTiming)
+
+/** Takes the events of a frame loop in audio order; a phrase may still be in recognition. */
+private typealias EventSink = suspend (Deferred<ContinuousAsrEvent?>) -> Unit
+
+/**
+ * Runs [produce] in a child coroutine and emits what it sends, in the order sent: a phrase still in
+ * recognition holds back the events behind it, but never [produce] itself. Emits from the
+ * collector's own coroutine, also while [produce] is idle (FlowCollector is not safe for
+ * concurrent use).
+ */
+private suspend fun FlowCollector<ContinuousAsrEvent>.emitInOrder(
+    produce: suspend (EventSink) -> Unit,
+) = coroutineScope {
+    val queue = Channel<Deferred<ContinuousAsrEvent?>>(Channel.UNLIMITED)
+    launch {
+        // A cancellation thrown by the pcm flow ends only this child, so the queue must still close.
+        try {
+            produce { queue.send(it) }
+        } finally {
+            queue.close()
+        }
+    }
+    for (pending in queue) pending.await()?.let { emit(it) }
+}
+
+/** What one session's frame loop reads and segments with. */
+private class FrameInput(
+    val pcm: Flow<ShortArray>,
+    val vad: VadHandle,
+    val preRoll: SpeechPreRoll?,
+    val noise: NoiseGate,
+    val onSpeechActivity: (Boolean) -> Unit,
 )
 
 /** Drives per-frame VAD segmentation, road-noise flushing, live partials, and pre-roll alignment for one session. */
-private suspend fun FlowCollector<ContinuousAsrEvent>.collectFrames(
-    pcm: Flow<ShortArray>,
-    vad: VadHandle,
-    preRoll: SpeechPreRoll?,
-    noise: NoiseGate,
+private suspend fun collectFrames(
+    input: FrameInput,
     decoders: SegmentDecoders,
+    sink: EventSink,
 ) = coroutineScope {
     val partials = decoders.partial?.let { LivePartialDecoder(this, GigaAmAsrEngine.SAMPLE_RATE, it) }
-    var speaking = false
-    var silentMs = 0L
+    val segmenter = PhraseSegmenter(this, input, decoders, partials, sink)
     try {
-        pcm.collect { shorts ->
-            val frame = FloatArray(shorts.size) { i -> shorts[i] / 32768f }
-            vad.acceptWaveform(frame)
-            preRoll?.append(frame)
-            val inSpeech = vad.isSpeechDetected()
-            val flushed = noise.endsPhrase(shorts, inSpeech)
-            if (flushed) vad.flush()
-            if (inSpeech) {
-                if (!speaking) {
-                    preRoll?.speechStart()
-                    speaking = true
-                    silentMs = 0L
-                    emit(ContinuousAsrEvent.SpeechStart)
-                    partials?.start(frame)
-                } else {
-                    partials?.add(frame)
-                }
-                // Emitted from the collector coroutine: FlowCollector is not safe for concurrent
-                // sends, the decoder only hands finished text over through its own channel.
-                partials?.drain()?.let { emit(ContinuousAsrEvent.Partial(it)) }
-            } else {
-                silentMs += (shorts.size * 1000L) / GigaAmAsrEngine.SAMPLE_RATE
-                emit(ContinuousAsrEvent.SilenceTick(silentMs))
-            }
-            while (!vad.empty()) {
-                val segment = popSegment(vad, preRoll)
-                speaking = false
-                partials?.reset()
-                val event = if (segment.isEmpty()) null else decoders.final(segment)
-                if (segment.isNotEmpty()) noise.onSegment()
-                emitSegment(event, hasPartialDecoder = partials != null)
-            }
-            if (flushed) {
-                vad.reset()
-                preRoll?.reset()
-                partials?.reset()
-                speaking = false
-            }
-        }
+        input.pcm.collect { segmenter.onFrame(it) }
     } finally {
         partials?.reset()
     }
 }
 
-/** Emits a popped segment's final event, or clears interim text when the segment gave none. */
-private suspend fun FlowCollector<ContinuousAsrEvent>.emitSegment(
-    event: ContinuousAsrEvent?,
-    hasPartialDecoder: Boolean,
+/** The per-session state of [collectFrames]; all calls come from the coroutine collecting the pcm. */
+private class PhraseSegmenter(
+    private val scope: CoroutineScope,
+    private val input: FrameInput,
+    private val decoders: SegmentDecoders,
+    private val partials: LivePartialDecoder?,
+    private val sink: EventSink,
 ) {
-    when {
-        event != null -> emit(event)
-        hasPartialDecoder -> emit(ContinuousAsrEvent.PartialCleared)
+    private var speaking = false
+    private var isSpeechHeard = false
+    private var silentMs = 0L
+    private var frameIndex = -1
+    private var speechStartFrame = 0
+
+    suspend fun onFrame(shorts: ShortArray) {
+        frameIndex++
+        val frame = FloatArray(shorts.size) { i -> shorts[i] / 32768f }
+        input.vad.acceptWaveform(frame)
+        input.preRoll?.append(frame)
+        val inSpeech = input.vad.isSpeechDetected()
+        val flushed = input.noise.endsPhrase(shorts, inSpeech)
+        if (flushed) input.vad.flush()
+        reportSpeechActivity(inSpeech && !flushed)
+        if (inSpeech) onSpeechFrame(frame) else onSilentFrame(shorts.size)
+        while (!input.vad.empty()) closePhrase(flushed)
+        if (flushed) {
+            input.vad.reset()
+            input.preRoll?.reset()
+            partials?.reset()
+            speaking = false
+        }
+    }
+
+    private fun reportSpeechActivity(isHeard: Boolean) {
+        if (isHeard == isSpeechHeard) return
+        isSpeechHeard = isHeard
+        input.onSpeechActivity(isHeard)
+    }
+
+    private suspend fun onSpeechFrame(frame: FloatArray) {
+        if (!speaking) {
+            input.preRoll?.speechStart()
+            speaking = true
+            silentMs = 0L
+            speechStartFrame = frameIndex
+            send(ContinuousAsrEvent.SpeechStart)
+            partials?.start(frame)
+        } else {
+            partials?.add(frame)
+        }
+        // The decoder only hands finished text over through its own channel.
+        partials?.drain()?.let { send(ContinuousAsrEvent.Partial(it)) }
+    }
+
+    private suspend fun onSilentFrame(samples: Int) {
+        silentMs += (samples * 1000L) / GigaAmAsrEngine.SAMPLE_RATE
+        send(ContinuousAsrEvent.SilenceTick(silentMs))
+    }
+
+    private suspend fun closePhrase(flushed: Boolean) {
+        val segment = popSegment(input.vad, input.preRoll)
+        val firstFrame = if (speaking) speechStartFrame else frameIndex
+        speaking = false
+        partials?.reset()
+        val pending = if (segment.isEmpty()) {
+            CompletableDeferred<ContinuousAsrEvent?>(value = null)
+        } else {
+            input.noise.onSegment()
+            val timing = PhraseTiming(firstFrame, frameIndex, System.nanoTime())
+            val phrase = ClosedPhrase(phraseEnd(flushed, segment.size), input.noise.silenceMs, timing)
+            decoders.final(scope, segment, phrase)
+        }
+        // Interim text exists only for the local recognizer, whose result is complete here.
+        if (partials == null) sink(pending) else send(pending.await() ?: ContinuousAsrEvent.PartialCleared)
+    }
+
+    private suspend fun send(event: ContinuousAsrEvent) = sink(CompletableDeferred(event))
+}
+
+/** Why a segment closed, as named in the log. */
+private fun phraseEnd(flushed: Boolean, samples: Int): String {
+    val maxSamples = GigaAmAsrEngine.VAD_MAX_SPEECH_SEC * GigaAmAsrEngine.SAMPLE_RATE
+    return when {
+        flushed -> "noise_floor"
+        samples >= maxSamples -> "max_length"
+        else -> "vad"
     }
 }
 

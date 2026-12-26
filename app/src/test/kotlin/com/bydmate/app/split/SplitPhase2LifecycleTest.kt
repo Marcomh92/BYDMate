@@ -159,6 +159,7 @@ class SplitPhase2LifecycleTest {
         val helper = mockk<HelperClient>(relaxed = true)
         helper.phase2HealthyStartStubs()
         coEvery { helper.getTopTask() } returns TopTaskInfo("com.pre.app", 77, 1, 1, 0)
+        coEvery { helper.getTaskState("com.pre.app") } returns SplitTaskState(77, 1, 0, 0, 1920, 1080)
         coEvery { helper.setFocusedTask(77) } returns true
         val mgr = SplitSessionManager(
             helper, Phase2FakePrefs(), Phase2FakeBackdrop(), backgroundScope,

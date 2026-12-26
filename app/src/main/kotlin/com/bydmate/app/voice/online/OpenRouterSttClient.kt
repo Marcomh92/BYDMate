@@ -4,6 +4,7 @@ import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.voice.VoiceLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -13,7 +14,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.util.Base64
-import java.util.concurrent.TimeUnit
 
 /**
  * OpenRouter speech-to-text client (`POST <baseUrl>/audio/transcriptions`) for online voice
@@ -23,9 +23,7 @@ class OpenRouterSttClient(
     http: OkHttpClient,
     private val connections: LlmConnectionResolver,
 ) : OnlineSttClient {
-    // Dedicated client with a per-utterance wall-clock cap so one slow/stalled upload never
-    // hangs the continuous voice session.
-    private val sttHttp = http.newBuilder().callTimeout(CALL_TIMEOUT_SEC, TimeUnit.SECONDS).build()
+    private val transport = SttTransport(http)
 
     override val providerId: String = SttProviderCatalog.ID_OPENROUTER
 
@@ -44,6 +42,11 @@ class OpenRouterSttClient(
         changes.collect {
             runCatching { configured() }.onFailure { if (it is CancellationException) throw it }
         }
+    }
+
+    override suspend fun prewarm() {
+        val connection = connections.get(LlmConnectionResolver.ID_OPENROUTER) ?: return
+        transport.prewarm(connection.baseUrl, alreadyWarmedUrl = connections.primary()?.baseUrl)
     }
 
     /**
@@ -85,7 +88,11 @@ class OpenRouterSttClient(
                 .addHeader("Authorization", "Bearer ${connection.apiKey}")
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .build()
-            val rawBody = sttHttp.awaitCall(request) { "OpenRouter STT HTTP ${it.code}" }
+            currentCoroutineContext()[SttRequestStats]?.let {
+                it.provider = providerId
+                it.model = selected
+            }
+            val rawBody = transport.post(request, "OpenRouter STT")
             val json = JSONObject(rawBody)
             if (json.isNull("text")) "" else json.optString("text", "").trim()
         }.onFailure { if (it is CancellationException) throw it }
@@ -94,7 +101,7 @@ class OpenRouterSttClient(
     companion object {
         const val STT_MODEL = SttProviderCatalog.OR_GEMINI_TRANSCRIBE_MODEL
         internal const val FAST_STT_MODEL = SttProviderCatalog.OR_GPT4O_MINI_MODEL
-        internal const val CALL_TIMEOUT_SEC = 10L
+        internal const val CALL_TIMEOUT_SEC = SttTransport.CALL_TIMEOUT_SEC
 
         // Live check 2026-11-29: the fast model answers in ~1.6 s against ~3 s and is as exact on
         // these languages; on uk it garbles words, on kk it is far worse, and it rejects "uz".

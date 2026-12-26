@@ -482,6 +482,20 @@ class SettingsViewModelConnectionsTest {
         io.mockk.verify(exactly = 0) { engine.prewarmNetwork(any<String>()) }
     }
 
+    @Test fun `selecting the offline voice warms the local model, an online source does not`() = runTest {
+        val engine: com.bydmate.app.voice.TtsEngine = mockk(relaxed = true)
+        val vm = buildViewModel(liveSettings = true, ttsEngine = engine)
+        settingsRepo.setString(SettingsRepository.KEY_ELEVENLABS_API_KEY, "el-key")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        vm.setTtsSource("elevenlabs")
+        assertEquals("elevenlabs", vm.uiState.value.ttsSource)
+        io.mockk.verify(exactly = 0) { engine.warmUp() }
+
+        vm.setTtsSource("offline")
+        io.mockk.verify(exactly = 1) { engine.warmUp() }
+    }
+
     @Test fun `applyCustomPreset fills name url and model but not the key`() = runTest {
         val vm = buildViewModel()
         testDispatcher.scheduler.advanceUntilIdle()

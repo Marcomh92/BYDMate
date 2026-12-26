@@ -17,6 +17,7 @@ import java.util.IdentityHashMap
  * PCM flow is cut when it changes mid-session so the next press uses the new selection, while a
  * model download finishing never interrupts an active session.
  */
+@Suppress("TooManyFunctions") // forwards ContinuousAsr's whole surface
 class LanguageRoutedAsr(
     private val language: () -> VoiceLanguage,
     private val runnable: (VoiceLanguage) -> SttEngineKey,
@@ -85,11 +86,18 @@ class LanguageRoutedAsr(
 
     override fun warmUp() = current().warmUp()
 
-    override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
+    override suspend fun prewarmConnection() = current().prewarmConnection()
+
+    override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = transcribe(pcm) {}
+
+    override fun transcribe(
+        pcm: Flow<ShortArray>,
+        onSpeechActivity: (Boolean) -> Unit,
+    ): Flow<ContinuousAsrEvent> = flow {
         val (bound, engine) = acquireCurrent(retainSession = true)
         try {
             val gatedPcm = pcm.takeWhile { boundKey(language()) == bound }
-            emitAll(engine.transcribe(gatedPcm))
+            emitAll(engine.transcribe(gatedPcm, onSpeechActivity))
         } finally {
             finishSession(engine)
         }

@@ -57,7 +57,7 @@ class SplitPhase2ContractTest {
         )
         mgr.start(pair)
 
-        // Past the 1500 ms double-tap window: the press is a genuine exit, not a double tap.
+        // Past the 500 ms double-tap window: the press is a genuine exit, not a double tap.
         fakeNow = 2_000L
         mgr.events.test {
             assertEquals(SplitToggleResult.Exited, mgr.toggleByUser())

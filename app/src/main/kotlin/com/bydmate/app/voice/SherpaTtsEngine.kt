@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.PlaybackParams
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import com.bydmate.app.platform.LegacyHeadUnit
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -273,7 +275,11 @@ internal class MessageAudioTimeline(
  *  Streaming: generateWithCallback feeds float PCM chunks into an
  *  AudioTrack (MODE_STREAM) so speech starts before synthesis finishes.
  *  Each speak() supersedes queued/playing speech via a generation counter;
- *  stop() invalidates all pending jobs. */
+ *  stop() invalidates all pending jobs.
+ *
+ *  The native model is loaded by the first use that needs it. While [keepModelLoaded] answers
+ *  false it is released again [MODEL_IDLE_RELEASE_MS] after its last use, never while a speech
+ *  queue is still open; while it answers true (the default) it stays until [reload]. */
 @Suppress("LongParameterList", "LargeClass") // injected config lambdas/test seams; one TtsEngine override per member plus JNI-confined playback/route helpers
 class SherpaTtsEngine(
     private val modelManager: TtsModelManager,
@@ -290,9 +296,21 @@ class SherpaTtsEngine(
     // Receives the stream of every track this engine opens (the media policy's source of truth).
     private val speechStream: SpeechStreamRecord? = null,
     private val recordingDecoder: RecordingDecoder = MediaCodecRecordingDecoder(),
+    // True while the local voice is the one selected: the model then stays loaded between uses.
+    private val keepModelLoaded: () -> Boolean = { true },
 ) : TtsEngine {
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "tts-worker") }
+    // Only counts down to a model release, which then runs on [worker] like all JNI.
+    private val idleTimer = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "tts-idle-release").apply { isDaemon = true }
+    }
+    // The pending idle release and the number that tells it apart from a cancelled one that
+    // already reached the worker queue. Worker-thread-confined.
+    private var pendingRelease: ScheduledFuture<*>? = null
+    private var releaseStamp = 0
+    // Initial pre-roll of the next online stream, see [nextStreamPrerollMs]. Worker-thread-confined.
+    private var streamPrerollMs = STREAM_PREROLL_MS
     @Volatile private var tts: OfflineTts? = null
     @Volatile private var track: AudioTrack? = null
     private val generation = AtomicInteger(0)
@@ -327,9 +345,9 @@ class SherpaTtsEngine(
     private var trackOwnerGen = 0
 
     init {
-        // First engine creation preloads the dictionary too, so the very first reply after app
-        // start doesn't pay the load latency (reload() covers voice switches afterwards).
-        marker.preload()
+        // With the local voice selected the very first reply after app start must not pay the
+        // dictionary load (reload() covers voice switches afterwards).
+        preloadStressDictionaryAhead()
     }
 
     // Frame position the currently written audio should reach once fully played, or -1 when
@@ -371,10 +389,10 @@ class SherpaTtsEngine(
         val report = openQueue?.takeIf { it.isCurrent() }?.claimInterruption()
         openQueue = null
         stop()
-        marker.preload()
+        preloadStressDictionaryAhead()
         worker.execute {
-            runCatching { tts?.release() }
-            tts = null
+            unloadModel("reload")
+            armIdleRelease() // nothing left to release: only drops a pending countdown
             runCatching { track?.release() }
             track = null
             pcmCache.clear()
@@ -383,7 +401,8 @@ class SherpaTtsEngine(
         report?.invoke()
     }
 
-    /** Pre-creates the engine so the first speak() does not pay the model load. Runs on the
+    /** Pre-creates the engine so the first speak() does not pay the model load; while the model
+     *  need not stay loaded it is released again after the idle period. Runs on the
      *  worker thread since tts is only ever touched there (see reload()); the generation counter
      *  is deliberately untouched -- warming is not speech and must not supersede anything. A
      *  reload() queued behind this task simply drops the warmed engine again and the next
@@ -392,12 +411,69 @@ class SherpaTtsEngine(
     override fun warmUp() {
         if (!isReady()) return
         worker.execute {
-            if (tts != null) return@execute
-            createTts()?.also {
-                tts = it
-                Log.i(TAG, "engine warmed: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
-            }
+            loadedModel()
+            armIdleRelease()
         }
+    }
+
+    override fun releaseModelWhenIdle() {
+        worker.execute { if (pendingRelease == null) armIdleRelease() }
+    }
+
+    /** The model, loaded first when needed; null when it cannot be created. Worker thread only. */
+    private fun loadedModel(): OfflineTts? {
+        tts?.let { return it }
+        // A cold use with the dictionary not preloaded: it loads alongside the model.
+        if (selectedVoice().engine == TtsVoiceEngine.VITS_MULTI) preloadStressDictionary()
+        return createTts()?.also {
+            tts = it
+            Log.i(TAG, "tts model loaded: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
+        }
+    }
+
+    private fun unloadModel(reason: String) {
+        val engine = tts ?: return
+        tts = null
+        runCatching { engine.release() }
+        Log.i(TAG, "tts model unloaded: $reason")
+    }
+
+    /** Restarts the idle countdown after a use of the model; no countdown runs while the model
+     *  may stay loaded or is not loaded. Worker thread only. */
+    private fun armIdleRelease() {
+        pendingRelease?.cancel(false)
+        pendingRelease = null
+        val stamp = ++releaseStamp
+        if (tts == null || keepModelLoaded()) return
+        pendingRelease = idleTimer.schedule(
+            Runnable { worker.execute { if (stamp == releaseStamp) releaseIdleModel() } },
+            MODEL_IDLE_RELEASE_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    // The countdown ran out. An open queue still needs the model between its sentences.
+    private fun releaseIdleModel() {
+        pendingRelease = null
+        if (keepModelLoaded()) return
+        if (openQueue?.needsModel() == true) armIdleRelease() else unloadModel("idle")
+    }
+
+    private fun preloadStressDictionaryAhead() {
+        if (keepModelLoaded()) preloadStressDictionary()
+    }
+
+    private fun preloadStressDictionary() {
+        if (voiceLanguage() == VoiceLanguage.RU) marker.preload()
+    }
+
+    /** Raises the calling thread to audio priority and returns the call that restores it. Only
+     *  for playback: native synthesis threads would inherit the raised priority. */
+    private fun raiseToAudioPriority(): () -> Unit {
+        // runCatching: android.os.Process is not available on the JVM unit test stub jar.
+        val previous = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull() ?: return {}
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+        return { runCatching { Process.setThreadPriority(previous) } }
     }
 
     override fun speak(text: String): Boolean = speak(text, null)
@@ -418,10 +494,7 @@ class SherpaTtsEngine(
             _speaking.value = true
             try {
                 runCatching {
-                    val engine = tts ?: createTts()?.also {
-                        Log.i(TAG, "engine created: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
-                        tts = it
-                    } ?: run {
+                    val engine = loadedModel() ?: run {
                         Log.w(TAG, "createTts returned null for voice=${selectedVoice().id}")
                         return@execute
                     }
@@ -497,6 +570,7 @@ class SherpaTtsEngine(
                     pendingTarget = null
                     _speaking.value = false
                 }
+                armIdleRelease()
             }
         }
         return true
@@ -565,6 +639,7 @@ class SherpaTtsEngine(
                 return@execute
             }
             _speaking.value = true
+            val restorePriority = raiseToAudioPriority()
             try {
                 runCatching {
                     val out = ensureTrackForRate(sampleRate)
@@ -607,6 +682,7 @@ class SherpaTtsEngine(
                     if (!writeOutcome.isDone) writeOutcome.complete(false)
                 }
             } finally {
+                restorePriority()
                 if (!writeOutcome.isDone) writeOutcome.complete(false) // safety net for unhandled paths
                 if (generation.get() == myGen) {
                     pendingTarget = null
@@ -622,14 +698,16 @@ class SherpaTtsEngine(
 
     /** Streaming twin of [playPcm] for online audio that arrives chunk by chunk: same generation,
      *  publish-before-write, wall-clock floor, drain and park. The DiLink rules of [pumpStream]
-     *  apply: play() only with a 300 ms pre-roll buffered, pause() before a starving track gets
-     *  disabled, never flush(). */
+     *  apply: play() only with a pre-roll buffered (at least [STREAM_PREROLL_MS], longer after
+     *  pauses), pause() before a starving track gets disabled, never flush(). */
     override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean =
         playPcmStream(chunks, sampleRate, null)
 
     /** Blocks until the stream drained and settled; [progress] callbacks run on the tts worker
      *  thread, and [StreamProgress.onPlaybackSettled] fires exactly once with stream-relative
-     *  rendered frames before this call returns. */
+     *  rendered frames before this call returns. Only a stream with a [progress] counts as one
+     *  synthesized online: it starts with the adapted pre-roll and adapts it for the next one.
+     *  Without it (locally generated audio such as silence) the base pre-roll applies. */
     override fun playPcmStream(
         chunks: BlockingQueue<FloatArray>,
         sampleRate: Int,
@@ -683,6 +761,7 @@ class SherpaTtsEngine(
         var headAtStart = 0L
         var writtenFrames = 0L
         var outcome = false
+        val restorePriority = raiseToAudioPriority()
         try {
             runCatching {
                 val trackOut = ensureTrackForRate(sampleRate)
@@ -691,16 +770,21 @@ class SherpaTtsEngine(
                 val effectiveSampleRate = applySpeechRate(trackOut, sampleRate, requestedRate)
                 val result = pumpStreamForTrack(
                     trackOut, myGen, chunks, sampleRate, effectiveSampleRate, calledNs,
+                    prerollMs = if (progress == null) STREAM_PREROLL_MS else streamPrerollMs,
                 ) { written ->
                     writtenFrames += written
                     runCatching { progress?.onFramesWritten(writtenFrames) }
                         .onFailure { Log.w(TAG, "playPcmStream progress callback failed", it) }
+                }
+                if (progress != null) {
+                    streamPrerollMs = nextStreamPrerollMs(streamPrerollMs, result.pauses, result.ended)
                 }
                 outcome = generation.get() != myGen || result.played
                 // Settle only after the drain so the reported frames are what was rendered.
                 drainAndPark(trackOut, myGen, effectiveSampleRate)
             }.onFailure { Log.w(TAG, "tts playPcmStream failed", it) }
         } finally {
+            restorePriority()
             settleProgress(progress, out, headAtStart, writtenFrames)
             writeOutcome.complete(outcome)
             if (generation.get() == myGen) {
@@ -730,6 +814,7 @@ class SherpaTtsEngine(
         worker.execute {
             if (generation.get() == myGen) _speaking.value = true
             var result = RecordingPlayback.FAILED // stays when something below throws
+            val restorePriority = raiseToAudioPriority()
             try {
                 val written = writeRecording(myGen, recording) { _, frames ->
                     if (framesWritten.getAndAdd(frames.toLong()) == 0L) notifyAudioStarted(onAudioStarted)
@@ -737,6 +822,7 @@ class SherpaTtsEngine(
                 track?.let { drainAndPark(it, myGen, it.sampleRate) }
                 result = if (generation.get() == myGen) written else RecordingPlayback.SUPERSEDED
             } finally {
+                restorePriority()
                 if (generation.get() == myGen) {
                     pendingTarget = null
                     _speaking.value = false
@@ -809,9 +895,7 @@ class SherpaTtsEngine(
         val effectiveSampleRate = applySpeechRate(out, stream.sampleRate, 1f)
         val result = pumpStreamForTrack(
             out, myGen, stream.chunks, stream.sampleRate, effectiveSampleRate, System.nanoTime(),
-            // Decoding runs far ahead of playback: with chunks waiting the track is not starving,
-            // however little its buffer holds.
-            audibleUntil = { if (stream.chunks.isEmpty()) audibleUntilMs else Long.MAX_VALUE },
+            prerollMs = STREAM_PREROLL_MS,
         ) { written -> onWritten(out, written.toInt()) }
         return when {
             generation.get() != myGen -> RecordingPlayback.SUPERSEDED
@@ -828,13 +912,14 @@ class SherpaTtsEngine(
         sampleRate: Int,
         effectiveSampleRate: Int,
         calledNs: Long,
-        audibleUntil: () -> Long = { audibleUntilMs },
+        prerollMs: Int,
         onWritten: (Long) -> Unit,
     ): StreamPumpResult {
         var firstWrite = true
         val result = pumpStream(
             next = { chunks.poll(it, TimeUnit.MILLISECONDS) },
-            prerollFrames = sampleRate * STREAM_PREROLL_MS / 1000,
+            prerollFrames = sampleRate * prerollMs / 1000,
+            maxPrerollFrames = sampleRate * STREAM_PREROLL_MAX_MS / 1000,
             initiallyPlaying = trackOut.playState == AudioTrack.PLAYSTATE_PLAYING,
             play = { trackOut.play() },
             pause = { trackOut.pause() },
@@ -847,16 +932,20 @@ class SherpaTtsEngine(
                 if (n > 0) onWritten(n.toLong())
                 n
             },
-            audibleUntil = audibleUntil,
+            // A waiting chunk means the track is not starving, however little its buffer holds.
+            audibleUntil = { if (chunks.isEmpty()) audibleUntilMs else Long.MAX_VALUE },
             stillCurrent = { generation.get() == myGen },
             now = SystemClock::elapsedRealtime,
             stallMs = STREAM_STALL_MS,
             pollMs = STREAM_POLL_MS,
         )
+        val bufferFrames = runCatching { trackOut.bufferSizeInFrames }.getOrNull()
         Log.i(
             TAG,
             "playPcmStream done: written=${result.framesWritten} received=${result.framesReceived} " +
-                "pauses=${result.pauses} stalled=${result.stalled}",
+                "pauses=${result.pauses} stalled=${result.stalled} prerollMs=$prerollMs " +
+                "lastPrerollMs=${result.prerollFrames * 1000L / sampleRate.coerceAtLeast(1)} " +
+                "bufferFrames=$bufferFrames rate=$sampleRate",
         )
         return result
     }
@@ -1083,10 +1172,15 @@ class SherpaTtsEngine(
             isCurrent = { generation.get() == myGen },
         )
         private val currentMessageId = AtomicInteger(0)
+        // Set once finish() ran on the worker. Worker-thread-confined.
+        private var finished = false
 
         override suspend fun awaitPlayed() = played.await()
 
         fun isCurrent(): Boolean = generation.get() == myGen
+
+        /** True while more sentences may still be synthesized. Worker thread only. */
+        fun needsModel(): Boolean = !finished && isCurrent()
 
         fun claimInterruption(): (() -> Unit)? = messageEvents.claimInterruption()
 
@@ -1140,6 +1234,7 @@ class SherpaTtsEngine(
                 return
             }
             var isFirstWrite = true
+            val restorePriority = raiseToAudioPriority()
             val result = writeRecording(myGen, recording) { out, written ->
                 totalFramesWritten += written
                 if (isFirstWrite) notifySpeechStart()
@@ -1156,6 +1251,7 @@ class SherpaTtsEngine(
                     ),
                 )
             }
+            restorePriority()
             if (result == RecordingPlayback.FAILED) {
                 messageEvents.messageFailed(messageId) { generation.get() == myGen }
             }
@@ -1165,10 +1261,7 @@ class SherpaTtsEngine(
         private fun synthesizeAndWrite(text: String, messageId: Int) {
             if (generation.get() != myGen) return
             runCatching {
-                val engine = tts ?: createTts()?.also {
-                    Log.i(TAG, "engine created: voice=${selectedVoice().id} engineRate=${it.sampleRate()}")
-                    tts = it
-                } ?: run {
+                val engine = loadedModel() ?: run {
                     Log.w(TAG, "createTts returned null for voice=${selectedVoice().id}")
                     return@runCatching
                 }
@@ -1193,6 +1286,8 @@ class SherpaTtsEngine(
                 }
                 // No drain and no speaking=false here: the queue stays hot for the next sentence.
             }.onFailure { Log.w(TAG, "tts enqueue failed", it) }
+            // Also here: a superseded queue may never be finished.
+            armIdleRelease()
         }
 
         /** Writes one synthesized sentence to the shared track and records its playback
@@ -1307,6 +1402,8 @@ class SherpaTtsEngine(
                         _speaking.value = false
                         timeline.finish()
                     }
+                    finished = true
+                    armIdleRelease()
                     played.complete(Unit)
                 }
             }
@@ -1760,9 +1857,15 @@ class SherpaTtsEngine(
             return written
         }
 
+        // How long a model that need not stay loaded survives its last use.
+        internal const val MODEL_IDLE_RELEASE_MS = 60_000L
+
         // playPcmStream tuning: pre-roll before play(), pause margin ahead of the wall-clock floor,
         // no-chunk stall limit, queue poll interval and a caller-side hang rescue.
         internal const val STREAM_PREROLL_MS = 300
+        // Longest pre-roll to resume a paused stream, and longest one a new stream starts with.
+        internal const val STREAM_PREROLL_MAX_MS = 1_500
+        internal const val STREAM_INITIAL_PREROLL_MAX_MS = 1_200
         internal const val STREAM_STARVE_MARGIN_MS = 150L
         private const val STREAM_POLL_MS = 40L
 
@@ -1787,8 +1890,20 @@ class SherpaTtsEngine(
             val pauses: Int,
             val stalled: Boolean,
             val ended: Boolean,
+            /** The pre-roll in force at the end, raised by every pause. */
+            val prerollFrames: Int,
         ) {
             val played: Boolean get() = ended && framesWritten > 0 && framesWritten >= framesReceived
+        }
+
+        /** The initial pre-roll of the online stream after one that started with [currentMs]: a
+         *  stream with [pauses] doubles it up to [STREAM_INITIAL_PREROLL_MAX_MS], one that
+         *  [ended] without any halves it down to [STREAM_PREROLL_MS]; a stream cut short without
+         *  pauses says nothing and leaves it. */
+        internal fun nextStreamPrerollMs(currentMs: Int, pauses: Int, ended: Boolean): Int = when {
+            pauses > 0 -> (currentMs * 2).coerceAtMost(STREAM_INITIAL_PREROLL_MAX_MS)
+            ended -> (currentMs / 2).coerceAtLeast(STREAM_PREROLL_MS)
+            else -> currentMs
         }
 
         /** Feeds chunks from [next] (null = nothing within [pollMs], EMPTY = end of stream) into
@@ -1796,9 +1911,11 @@ class SherpaTtsEngine(
          *  (or the stream ended shorter), since a playing track with nothing to play gets disabled
          *  by AudioFlinger and never recovers; for the same reason pause() when no chunk came and
          *  the written audio is about to run out ([audibleUntil] minus [STREAM_STARVE_MARGIN_MS]),
-         *  then play() again only after a fresh pre-roll. flush() is never called. Ends on
-         *  supersession, a short write, the end marker, or [stallMs] without a chunk. Pure so it
-         *  is unit-testable without AudioTrack/JNI (same seam pattern as [writeSentence]). */
+         *  then play() again only after a fresh pre-roll, doubled by every pause up to
+         *  [maxPrerollFrames] (not below [prerollFrames]; the default never grows). The end marker
+         *  flushes whatever the pre-roll. flush() is never called. Ends on supersession, a short
+         *  write, the end marker, or [stallMs] without a chunk. Pure so it is unit-testable
+         *  without AudioTrack/JNI (same seam pattern as [writeSentence]). */
         @Suppress("LongParameterList") // pure seam: track ops and clocks are injected for tests
         internal fun pumpStream(
             next: (pollMs: Long) -> FloatArray?,
@@ -1812,8 +1929,9 @@ class SherpaTtsEngine(
             now: () -> Long,
             stallMs: Long,
             pollMs: Long,
+            maxPrerollFrames: Int = prerollFrames,
         ): StreamPumpResult {
-            val pump = StreamPump(prerollFrames, initiallyPlaying, play, pause, write)
+            val pump = StreamPump(prerollFrames, maxPrerollFrames, initiallyPlaying, play, pause, write)
             var stalled = false
             var lastChunkAt = now()
             while (stillCurrent() && !pump.done && !stalled) {
@@ -1833,12 +1951,15 @@ class SherpaTtsEngine(
             // A stall while parked would leave the written tail stuck in a paused track, and the
             // drain wait after the pump would watch a head that never moves: resume it to play out.
             if (stalled && stillCurrent()) pump.resumeParked()
-            return StreamPumpResult(pump.written, pump.received, pump.pauses, stalled, pump.ended && !pump.shortWrite)
+            return StreamPumpResult(
+                pump.written, pump.received, pump.pauses, stalled, pump.ended && !pump.shortWrite, pump.prerollFrames,
+            )
         }
 
         /** Buffering and track state of one [pumpStream] run. */
         private class StreamPump(
-            private val prerollFrames: Int,
+            var prerollFrames: Int,
+            private val maxPrerollFrames: Int,
             var playing: Boolean,
             private val play: () -> Unit,
             private val pause: () -> Unit,
@@ -1868,6 +1989,7 @@ class SherpaTtsEngine(
                 pause()
                 playing = false
                 pauses++
+                prerollFrames = (prerollFrames * 2).coerceAtMost(maxOf(prerollFrames, maxPrerollFrames))
             }
 
             fun resumeParked() {

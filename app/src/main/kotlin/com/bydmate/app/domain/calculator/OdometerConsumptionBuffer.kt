@@ -31,6 +31,10 @@ class OdometerConsumptionBuffer(
 ) : ConsumptionAvgSource {
     private val mutex = Mutex()
 
+    // Averaging windows by their length. This buffer is the table's only writer, so a loaded
+    // window stays valid until the next write here; guarded by mutex.
+    private val loadedWindows = HashMap<Double, List<OdometerSampleEntity>>()
+
     suspend fun onSample(
         mileage: Double?,
         totalElec: Double?,
@@ -56,6 +60,7 @@ class OdometerConsumptionBuffer(
                 // Unrealistic jump: prev row is stale (corrupt baseline from a
                 // legacy startup-race or a DiPars hiccup). Wipe and re-anchor
                 // on the new reading instead of silently rejecting forever.
+                loadedWindows.clear()
                 dao.clear()
             } else {
                 val sameSession = prev.sessionId == sessionId
@@ -63,6 +68,7 @@ class OdometerConsumptionBuffer(
                 if (sameSession && tinyMove) return@withLock // spam suppression
             }
         }
+        loadedWindows.clear()
         dao.insert(
             OdometerSampleEntity(
                 mileageKm = mileage,
@@ -96,6 +102,7 @@ class OdometerConsumptionBuffer(
         val oldest = all.firstOrNull() ?: return@withLock 0
         if (oldest.mileageKm < MIN_VALID_ODOMETER_KM) {
             val n = all.size
+            loadedWindows.clear()
             dao.clear()
             n
         } else {
@@ -117,10 +124,14 @@ class OdometerConsumptionBuffer(
         )
     }
 
-    private suspend fun computeAvg(windowKm: Double, fallbackOnShort: Boolean): Double {
-        val newest = dao.last() ?: return if (fallbackOnShort) fallbackEmaProvider() else Double.NaN
-        val samples = dao.windowFrom(newest.mileageKm - windowKm)
-        return computeAvgUnlocked(samples, windowKm, fallbackOnShort)
+    // An empty buffer gives an empty window, which computeAvgUnlocked answers with the fallback.
+    private suspend fun computeAvg(windowKm: Double, fallbackOnShort: Boolean): Double =
+        computeAvgUnlocked(window(windowKm), windowKm, fallbackOnShort)
+
+    private suspend fun window(windowKm: Double): List<OdometerSampleEntity> {
+        loadedWindows[windowKm]?.let { return it }
+        val newest = dao.last() ?: return emptyList()
+        return dao.windowFrom(newest.mileageKm - windowKm).also { loadedWindows[windowKm] = it }
     }
 
     private suspend fun computeAvgUnlocked(

@@ -25,6 +25,7 @@ class SherpaTtsEnginePumpStreamTest {
         var onWrite: () -> Unit = {}
         var onNext: (call: Int) -> Unit = {}
         private var nextCalls = 0
+        var maxPreroll = PREROLL
 
         fun run(initiallyPlaying: Boolean = false) = SherpaTtsEngine.pumpStream(
             next = { pollMs ->
@@ -34,6 +35,7 @@ class SherpaTtsEnginePumpStreamTest {
                 chunk
             },
             prerollFrames = PREROLL,
+            maxPrerollFrames = maxPreroll,
             initiallyPlaying = initiallyPlaying,
             play = { events += "play" },
             pause = { events += "pause" },
@@ -208,6 +210,27 @@ class SherpaTtsEnginePumpStreamTest {
     @Test
     fun `the engine pre-roll is the documented 300 ms`() {
         assertEquals(300, SherpaTtsEngine.STREAM_PREROLL_MS)
+    }
+
+    @Test
+    fun `every pause doubles the pre-roll needed to resume, up to the maximum`() {
+        val h = Harness(chunk(300), *idle(8), chunk(300), chunk(300), *idle(16), end)
+        h.maxPreroll = 1_000
+        val result = h.run()
+        // After the first pause one 300-frame chunk is not enough to resume.
+        assertEquals(listOf("play", "write:300", "pause", "play", "write:600", "pause", "play"), h.events)
+        assertEquals(1_000, result.prerollFrames)
+    }
+
+    @Test
+    fun `the next online stream starts longer after pauses and shorter after a clean one`() {
+        fun next(current: Int, pauses: Int, ended: Boolean) =
+            SherpaTtsEngine.nextStreamPrerollMs(current, pauses, ended)
+        assertEquals(600, next(300, pauses = 1, ended = true))
+        assertEquals("capped", 1_200, next(900, pauses = 3, ended = true))
+        assertEquals(600, next(1_200, pauses = 0, ended = true))
+        assertEquals("never below the base", 300, next(300, pauses = 0, ended = true))
+        assertEquals("cut short without a pause says nothing", 600, next(600, pauses = 0, ended = false))
     }
 
     private companion object {

@@ -69,6 +69,15 @@ class VoiceControllerSessionTest {
         val recordedFrames: MutableList<ShortArray> = Collections.synchronizedList(mutableListOf())
         @Volatile var collecting = false
         override fun isReady(): Boolean = ready
+        /** The session's speech-activity callback, as a cloud recognizer would call it. */
+        @Volatile var speechActivity: ((Boolean) -> Unit)? = null
+        override fun transcribe(
+            pcm: Flow<ShortArray>,
+            onSpeechActivity: (Boolean) -> Unit,
+        ): Flow<ContinuousAsrEvent> {
+            speechActivity = onSpeechActivity
+            return transcribe(pcm)
+        }
         override fun transcribe(pcm: Flow<ShortArray>): Flow<ContinuousAsrEvent> = flow {
             coroutineScope {
                 val collectJob: Job = launch {
@@ -2345,5 +2354,96 @@ class VoiceControllerSessionTest {
             journal.entries.value.any { it.transcript == "hello" } && controller.routingJobForTest() == null
         }
         assertTrue("the session survived the decode gap and routed the utterance", controller.listening.value)
+    }
+
+    // --- Hand-off order of phrases whose results arrive together -----------------------------
+
+    /** Records each NLU dispatch as it starts and ends; a command in [hold] takes that long. */
+    private fun recordingDispatcher(log: MutableList<String>, hold: Map<String, Long>): ActionDispatcher {
+        val dispatcher = mockk<ActionDispatcher>(relaxed = true)
+        coEvery { dispatcher.dispatch(any<ActionDef>(), any()) } coAnswers {
+            val command = firstArg<ActionDef>().command
+            log.add("start $command")
+            try {
+                delay(hold[command] ?: 0L)
+                log.add("end $command")
+            } catch (e: CancellationException) {
+                log.add("cancelled $command")
+                throw e
+            }
+            DispatchResult(true)
+        }
+        return dispatcher
+    }
+
+    private fun emitTwoPhrases(asr: FakeContinuousAsr) {
+        asr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой окна"))
+        asr.events.tryEmit(ContinuousAsrEvent.Utterance("закрой люк"))
+        testScheduler.runCurrent()
+    }
+
+    @Test fun `two phrases arriving together are handed off in spoken order`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val log = Collections.synchronizedList(mutableListOf<String>())
+        val controller = makeController(fakeAsr, recordingDispatcher(log, mapOf("车窗关闭" to 500L)))
+        startSession(controller, fakeAsr)
+
+        emitTwoPhrases(fakeAsr)
+        awaitTrue { log.size == 4 }
+
+        assertEquals(listOf("start 车窗关闭", "end 车窗关闭", "start 天窗打开0", "end 天窗打开0"), log.toList())
+    }
+
+    @Test fun `a blocked first dispatch delays the next phrase by at most the order wait`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val log = Collections.synchronizedList(mutableListOf<String>())
+        val controller = makeController(fakeAsr, recordingDispatcher(log, mapOf("车窗关闭" to 60_000L)))
+        startSession(controller, fakeAsr)
+
+        emitTwoPhrases(fakeAsr)
+        advanceVirtualTime(1_400L)
+        assertEquals(listOf("start 车窗关闭"), log.toList())
+
+        advanceVirtualTime(200L)
+        assertEquals(listOf("start 车窗关闭", "start 天窗打开0", "end 天窗打开0"), log.toList())
+    }
+
+    @Test fun `barge-in cancels the dispatching phrase and the one waiting behind it`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val log = Collections.synchronizedList(mutableListOf<String>())
+        val ttsEngine = quietTtsEngine()
+        val controller = makeController(
+            fakeAsr,
+            recordingDispatcher(log, mapOf("车窗关闭" to 60_000L)),
+            ttsEngine = ttsEngine,
+        )
+        startSession(controller, fakeAsr)
+        emitTwoPhrases(fakeAsr)
+        assertEquals(listOf("start 车窗关闭"), log.toList())
+
+        every { ttsEngine.audible() } returns true
+        controller.onPttPressed()
+        advanceVirtualTime(5_000L)
+
+        assertEquals(listOf("start 车窗关闭", "cancelled 车窗关闭"), log.toList())
+        assertTrue(controller.listening.value)
+    }
+
+    @Test fun `an older silence tick does not clear driverSpeaking while new speech is heard`() {
+        val fakeAsr = FakeContinuousAsr(ready = true)
+        val controller = makeController(fakeAsr, mockk(relaxed = true))
+        startSession(controller, fakeAsr)
+        val speechActivity = fakeAsr.speechActivity!!
+
+        speechActivity(true)
+        assertTrue(controller.driverSpeaking.value)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SilenceTick(100L))
+        advanceVirtualTime(20L)
+        assertTrue(controller.driverSpeaking.value)
+
+        speechActivity(false)
+        fakeAsr.events.tryEmit(ContinuousAsrEvent.SilenceTick(200L))
+        advanceVirtualTime(20L)
+        assertFalse(controller.driverSpeaking.value)
     }
 }

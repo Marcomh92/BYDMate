@@ -208,7 +208,7 @@ class SplitPhase3ContractTest {
     // The teardown guarantee itself (no flips, no kills, raise last, journal order) lives in
     // SplitSessionManagerTest's freeform exit test; these two pin the snapshot branches around it.
 
-    @Test fun `exit with a stale pre-split snapshot restores nothing`() = runTest {
+    @Test fun `exit with a stale pre-split snapshot goes home`() = runTest {
         val helper = mockk<HelperClient>(relaxed = true)
         helper.phase2HealthyStartStubs()
         coEvery { helper.getTopTask() } returns TopTaskInfo("com.pre.app", 77, 1, 1, 0)
@@ -218,7 +218,7 @@ class SplitPhase3ContractTest {
         mgr.start(pair)
 
         // Nine hours later: the snapshot is older than the 8 h freshness window, so the exit
-        // must fail closed instead of raising an app the user left long ago.
+        // must show the launcher instead of raising an app the user left long ago.
         fakeNow = 9 * 60 * 60 * 1000L
         mgr.exit()
 
@@ -227,6 +227,7 @@ class SplitPhase3ContractTest {
             "journal was ${journal.lines}",
             journal.lines.any { it.contains("exit: pre-split snapshot too old — not restored") },
         )
+        coVerify(exactly = 1) { helper.pressHome() }
         coVerify(exactly = 0) { helper.setFocusedTask(any()) }
         coVerify(exactly = 0) { helper.launchApp(any()) }
     }

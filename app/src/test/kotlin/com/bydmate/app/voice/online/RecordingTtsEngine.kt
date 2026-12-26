@@ -61,6 +61,7 @@ class RecordingTtsEngine : TtsEngine {
     val stopCalls = AtomicInteger(0)
     val warmUpCalls = AtomicInteger(0)
     val reloadCalls = AtomicInteger(0)
+    val releaseWhenIdleCalls = AtomicInteger(0)
     val drainedCalls = AtomicInteger(0)
 
     override val speaking: StateFlow<Boolean> = MutableStateFlow(false)
@@ -82,6 +83,10 @@ class RecordingTtsEngine : TtsEngine {
 
     override fun warmUp() {
         warmUpCalls.incrementAndGet()
+    }
+
+    override fun releaseModelWhenIdle() {
+        releaseWhenIdleCalls.incrementAndGet()
     }
 
     override fun awaitPlaybackDrained() {

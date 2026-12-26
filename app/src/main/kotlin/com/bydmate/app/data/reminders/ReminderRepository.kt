@@ -20,24 +20,25 @@ import kotlinx.coroutines.sync.withLock
 class ReminderRepository @Inject constructor(private val dao: ReminderDao) {
     private val mutex = Mutex()
     private val timeIndex = ReminderTimeIndex()
-    @Volatile
-    private var carPlaceSnapshot: List<ReminderEntity>? = null
+
+    /** The DAO handed to locked blocks; every write to the table has to go through it. */
+    private val table = CarPlaceCachingDao(dao)
 
     /**
-     * Runs [block] with exclusive access to the table; never call it recursively. A mutating
-     * block invalidates the time-reminder snapshot ([invalidatesTime] false for blocks that only
-     * touch car and place rows, so time evaluation keeps its cached rows).
+     * Runs [block] with exclusive access to the table; never call it recursively. A write through
+     * the DAO passed to [block] drops the car and place snapshot. [invalidatesTime] drops the
+     * time-reminder snapshot too; pass false for blocks that only touch car and place rows, so
+     * time evaluation keeps its cached rows.
      */
     suspend fun <T> locked(invalidatesTime: Boolean = true, block: suspend (ReminderDao) -> T): T =
         mutex.withLock {
-            val result = block(dao)
-            carPlaceSnapshot = null
+            val result = block(table)
             if (invalidatesTime) timeIndex.invalidate()
             result
         }
 
-    /** Runs a read-only [block] under the lock without invalidating the in-memory snapshots. */
-    suspend fun <T> read(block: suspend (ReminderDao) -> T): T = mutex.withLock { block(dao) }
+    /** Runs a read-only [block] under the lock without invalidating the time-reminder snapshot. */
+    suspend fun <T> read(block: suspend (ReminderDao) -> T): T = mutex.withLock { block(table) }
 
     /**
      * Active time reminders from the in-memory [ReminderTimeIndex]; reloads them under the lock
@@ -51,15 +52,11 @@ class ReminderRepository @Inject constructor(private val dao: ReminderDao) {
     }
 
     /**
-     * Active car and place reminders from an in-memory snapshot, so the feed tick sees an empty
-     * set without taking the table lock or reloading from Room.
+     * Active car and place reminders from an in-memory snapshot, so feed ticks do no database
+     * work between writes to the table. A loaded snapshot is returned without the table lock.
      */
-    suspend fun activeCarAndPlaceIndexed(): List<ReminderEntity> {
-        carPlaceSnapshot?.let { return it }
-        return mutex.withLock {
-            carPlaceSnapshot ?: dao.activeCarAndPlace().also { carPlaceSnapshot = it }
-        }
-    }
+    suspend fun activeCarAndPlaceIndexed(): List<ReminderEntity> =
+        table.snapshot ?: mutex.withLock { table.activeCarAndPlace() }
 
     suspend fun byId(id: Long): ReminderEntity? = dao.byId(id)
 
@@ -88,4 +85,36 @@ class ReminderRepository @Inject constructor(private val dao: ReminderDao) {
     /** Purges done and cancelled rows last updated before [cutoffMs]; returns the deleted count. */
     suspend fun purgeFinishedBefore(cutoffMs: Long): Int =
         locked { table -> table.deleteFinishedBefore(cutoffMs) }
+
+    /**
+     * Remembers [activeCarAndPlace] until the next write made through this instance. Callers hold
+     * [mutex], so a load cannot overlap a write and keep rows from before it.
+     */
+    private class CarPlaceCachingDao(private val dao: ReminderDao) : ReminderDao by dao {
+        @Volatile
+        var snapshot: List<ReminderEntity>? = null
+            private set
+
+        override suspend fun activeCarAndPlace(): List<ReminderEntity> =
+            snapshot ?: dao.activeCarAndPlace().also { snapshot = it }
+
+        override suspend fun insert(row: ReminderEntity): Long = write { dao.insert(row) }
+
+        override suspend fun update(row: ReminderEntity) = write { dao.update(row) }
+
+        override suspend fun delete(row: ReminderEntity) = write { dao.delete(row) }
+
+        override suspend fun deleteById(id: Long) = write { dao.deleteById(id) }
+
+        override suspend fun deleteFinishedBefore(cutoffMs: Long): Int =
+            write { dao.deleteFinishedBefore(cutoffMs) }
+
+        // finally: a cancelled Room call may still have committed.
+        private inline fun <T> write(change: () -> T): T =
+            try {
+                change()
+            } finally {
+                snapshot = null
+            }
+    }
 }

@@ -543,6 +543,7 @@ class SplitSessionManagerTest {
         helper.stubTask("pkg.wide", 10, 5, wide)
         helper.stubTask("pkg.narrow", 11, 5, narrow)
         coEvery { helper.getTopTask() } returns TopTaskInfo("pkg.pre", 7, 1, 0, 0)
+        coEvery { helper.getTaskState("pkg.pre") } returns SplitTaskState(7, 1, 0, 0, 1920, 1080)
         coEvery { helper.setFocusedTask(7) } returns true
         val store = CountingJournalStore()
 
@@ -1574,16 +1575,13 @@ class SplitSessionManagerTest {
         val (wide, narrow) = boundsFor(SplitSide.RIGHT)
 
         // Both tasks exist in fullscreen (mode=1). Flip attempts don't land (re-query still mode=1).
-        coEvery { helper.getTaskState("pkg.wide") } returnsMany listOf(
-            SplitTaskState(taskId = 10, windowingMode = 1, 0, 0, 1920, 1080),   // initial check
-            SplitTaskState(taskId = 10, windowingMode = 1, 0, 0, 1920, 1080),   // re-query after flip: still fullscreen
-            SplitTaskState(taskId = 10, windowingMode = 5, wide.left, wide.top, wide.right, wide.bottom), // post-launch
-        )
-        coEvery { helper.getTaskState("pkg.narrow") } returnsMany listOf(
-            SplitTaskState(taskId = 11, windowingMode = 1, 0, 0, 1920, 1080),
-            SplitTaskState(taskId = 11, windowingMode = 1, 0, 0, 1920, 1080),
-            SplitTaskState(taskId = 11, windowingMode = 5, narrow.left, narrow.top, narrow.right, narrow.bottom),
-        )
+        // Initial check plus the whole settle poll after the flip (6 reads), all still fullscreen.
+        coEvery { helper.getTaskState("pkg.wide") } returnsMany
+            List(7) { SplitTaskState(taskId = 10, windowingMode = 1, 0, 0, 1920, 1080) } +
+            SplitTaskState(taskId = 10, windowingMode = 5, wide.left, wide.top, wide.right, wide.bottom)
+        coEvery { helper.getTaskState("pkg.narrow") } returnsMany
+            List(7) { SplitTaskState(taskId = 11, windowingMode = 1, 0, 0, 1920, 1080) } +
+            SplitTaskState(taskId = 11, windowingMode = 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
         helper.stubLaunch("pkg.wide", "pkg.narrow")
         coEvery { helper.forceStop(any()) } returns true
 
@@ -2086,11 +2084,10 @@ class SplitSessionManagerTest {
 
         // Now pick a replacement for the narrow pane. pkg.new has a stale fullscreen task.
         helper.stubLaunch("pkg.new")
-        coEvery { helper.getTaskState("pkg.new") } returnsMany listOf(
-            SplitTaskState(taskId = 20, windowingMode = 1, 0, 0, 1920, 1080),  // initial: fullscreen
-            SplitTaskState(taskId = 20, windowingMode = 1, 0, 0, 1920, 1080),  // re-query: flip did not land
-            SplitTaskState(taskId = 20, windowingMode = 5, narrow.left, narrow.top, narrow.right, narrow.bottom), // post-launch
-        )
+        // Initial check plus the whole settle poll after the flip (6 reads), all still fullscreen.
+        coEvery { helper.getTaskState("pkg.new") } returnsMany
+            List(7) { SplitTaskState(taskId = 20, windowingMode = 1, 0, 0, 1920, 1080) } +
+            SplitTaskState(taskId = 20, windowingMode = 5, narrow.left, narrow.top, narrow.right, narrow.bottom)
         coEvery { helper.forceStop("pkg.new") } returns true
 
         val result = mgr.changeApp(Pane.NARROW, "pkg.new")

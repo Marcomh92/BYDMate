@@ -11,6 +11,47 @@ class OdometerConsumptionBufferTest {
     private fun newBuffer(fallback: Double = 18.0, dao: FakeOdometerSampleDao = FakeOdometerSampleDao()) =
         OdometerConsumptionBuffer(dao = dao, fallbackEmaProvider = { fallback })
 
+    @Test fun `loaded windows are reused until the buffer writes`() = runBlocking {
+        val fake = FakeOdometerSampleDao()
+        var loads = 0
+        val dao = object : com.bydmate.app.data.local.dao.OdometerSampleDao by fake {
+            override suspend fun windowFrom(minMileage: Double) =
+                fake.windowFrom(minMileage).also { loads++ }
+        }
+        val b = OdometerConsumptionBuffer(dao = dao, fallbackEmaProvider = { 18.0 })
+        for (i in 0..10) b.onSample(10000.0 + i, 1500.0 + i * 0.20, 80, 1L)
+
+        assertEquals(20.0, b.recentAvgConsumption(), 0.1)
+        assertEquals(20.0, b.shortAvgConsumption()!!, 0.1)
+        assertEquals(20.0, b.recentAvgConsumption(), 0.1)
+        b.onSample(10010.01, 1502.0, 80, 1L) // suppressed tiny move: nothing written
+        assertEquals(20.0, b.shortAvgConsumption()!!, 0.1)
+        assertEquals("one load per window length", 2, loads)
+
+        b.onSample(10020.0, 1505.0, 80, 1L)
+
+        // 20 km, 5 kWh in total.
+        assertEquals(25.0, b.recentAvgConsumption(), 0.1)
+        assertEquals(3, loads)
+    }
+
+    @Test fun `startup cleanup does not leave a stale window behind`() = runBlocking {
+        val dao = FakeOdometerSampleDao()
+        for ((km, kwh) in listOf(0.5 to 100.0, 4.0 to 101.0, 10.0 to 102.0)) {
+            dao.insert(
+                com.bydmate.app.data.local.entity.OdometerSampleEntity(
+                    mileageKm = km, totalElecKwh = kwh, socPercent = 50, sessionId = 1L, timestamp = 0L,
+                )
+            )
+        }
+        val b = newBuffer(fallback = 18.0, dao = dao)
+        assertEquals(2.0 / 9.5 * 100.0, b.recentAvgConsumption(), 0.01)
+
+        assertEquals(3, b.cleanupCorruptStartupRows())
+
+        assertEquals(18.0, b.recentAvgConsumption(), 0.001)
+    }
+
     @Test fun `empty buffer returns fallback`() = runBlocking {
         val b = newBuffer(fallback = 18.0)
         assertEquals(18.0, b.recentAvgConsumption(), 0.001)

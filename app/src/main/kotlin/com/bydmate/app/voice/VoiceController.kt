@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -214,7 +215,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     override val sessionEnded: SharedFlow<Unit> = _sessionEnded.asSharedFlow()
 
     private val _driverSpeaking = MutableStateFlow(false)
-    /** True from ASR speech start until the segment's utterance or silence tick. */
+    /** True from speech start until the segment's utterance or silence tick. */
     override val driverSpeaking: StateFlow<Boolean> = _driverSpeaking.asStateFlow()
 
     private val busy = AtomicBoolean(false)
@@ -222,6 +223,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     // Android 10 head units: the press is waiting for the ASR warm-up (startContinuousSessionWhenWarm).
     @Volatile private var warmupJob: Job? = null
     @Volatile private var routingJob: Job? = null
+    // Parent of the session's routing jobs: cancelling its children cancels the whole chain.
+    @Volatile private var routingParent: Job? = null
+    // Makes "is this still the last routing job" and the reset that follows one step.
+    private val routingLock = Any()
 
     /** The utterance being routed: when routing started (dispatch latency in the journal) and its
      *  trace event, the cause of everything the turn does. [heardId] is set by [heard]. */
@@ -311,9 +316,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     internal var elapsedClock: () -> Long = { System.nanoTime() / 1_000_000L }
 
     /**
-     * Elapsed milliseconds at which the driver's current utterance started (set at ASR
-     * [ContinuousAsrEvent.SpeechStart]), reported to the bridge with the final utterance so an
-     * answer is judged by when it started rather than when `confirm` runs (D-5).
+     * Elapsed milliseconds at which the speech of the utterance being routed started, reported to
+     * the bridge with it so an answer is judged by when it started rather than when `confirm` runs
+     * (D-5). Set when routing starts, so speech heard since does not replace it.
      */
     @Volatile
     private var utteranceStartedAtMs: Long? = null
@@ -643,6 +648,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // the reply latency.
         runCatching { if (gate.ttsEnabled()) ttsEngine.prewarmNetwork() }
         llmConnectionPrewarmer?.let { prewarmer -> scope.launch { prewarmer.prewarm() } }
+        // Best effort on its own coroutine: the session neither waits for it nor fails with it.
+        scope.launch { runCatching { continuousAsr.prewarmConnection() } }
         // Warm a cold Bluetooth phonebook when the session starts listening (D1.5).
         contactsPrewarmer?.onSessionListening()
         // Session-scoped: the configured endpoint silence decides when a suspended Stage window
@@ -671,9 +678,15 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             var heardSpeech = false
             var utterances = 0
             var decodeFailures = 0
-            var lastForwardedCapturedAtMs: Long? = null
-            // Capture time of the frame in which the current phrase's speech was first detected.
+            val captureTimes = CaptureTimes()
+            // The latest speech start, for a recognizer that does not say where its phrase sat.
             var speechStartCapturedAtMs: Long? = null
+            var speechStartElapsedMs: Long? = null
+            val speech = SpeechActivity(_driverSpeaking)
+            // Phrases are handed off in the order spoken.
+            var previousRouting: Job? = null
+            val routing = Job(session)
+            routingParent = routing
             try {
                 // Bail straight into finally if stopContinuousSession() cancelled this job before
                 // it entered, so firmware duck and overlay are not touched on a dead session.
@@ -746,15 +759,19 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             pendingOpeningWindow = null
                             startListeningWindow(it.mode, it.windowMs)
                         }
-                        lastForwardedCapturedAtMs = frame.mark.capturedAtMs
+                        captureTimes.add(frame.mark.capturedAtMs)
                         frame.pcm
                     }
-                continuousAsr.transcribe(pcm).collect { ev ->
+                val onSpeechActivity: (Boolean) -> Unit = { isHeard ->
+                    speech.onHeard(isHeard)
+                    if (isHeard) suspendListeningWindow()
+                }
+                continuousAsr.transcribe(pcm, onSpeechActivity).collect { ev ->
                     when (ev) {
                         is ContinuousAsrEvent.SpeechStart -> {
                             heardSpeech = true
-                            speechStartCapturedAtMs = lastForwardedCapturedAtMs
-                            utteranceStartedAtMs = elapsedClock()
+                            speechStartCapturedAtMs = captureTimes.latest()
+                            speechStartElapsedMs = elapsedClock()
                             _driverSpeaking.value = true
                             lastEventMs = System.currentTimeMillis()
                             lastTickSilentMs = 0L
@@ -779,7 +796,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         is ContinuousAsrEvent.PartialCleared -> runCatching { showPartialHook(null) }
                         is ContinuousAsrEvent.SilenceTick -> {
                             lastEventMs = System.currentTimeMillis()
-                            _driverSpeaking.value = false
+                            speech.onPhraseEvent()
                             if (silenceResetPending) {
                                 // A Stage listening window opened: give the driver its full
                                 // window instead of the silence that accrued while the turn ran.
@@ -795,7 +812,8 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                             if (agentTurn) {
                                 inAgentTurn = true
                             } else {
-                                if (ev.silentMs >= resumeSilenceMs) resumeSuspendedListeningWindow()
+                                // An old tick must not restart the window under the driver's words.
+                                if (ev.silentMs >= resumeSilenceMs && !speech.isHeard) resumeSuspendedListeningWindow()
                                 if (inAgentTurn) {
                                     inAgentTurn = false
                                     silentMs = 0L
@@ -824,18 +842,29 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         }
                         is ContinuousAsrEvent.Utterance -> {
                             utterances++
-                            _driverSpeaking.value = false
+                            speech.onPhraseEvent()
                             // The final transcript replaces the interim text on screen.
                             runCatching { showPartialHook(null) }
                             if (ev.text.isNotBlank()) silentMs = 0L
-                            val decodeMs = System.currentTimeMillis() - lastEventMs
-                            val capturedAtMs = lastForwardedCapturedAtMs
-                            val speechStartedAtMs = speechStartCapturedAtMs
+                            val timing = ev.timing
+                            val decodeMs = timing?.let { (System.nanoTime() - it.closedAtNs) / NANOS_PER_MS }
+                                ?: (System.currentTimeMillis() - lastEventMs)
+                            // The phrase's own frames: later audio may already have been read.
+                            val capturedAtMs = timing?.let { captureTimes.at(it.lastFrame) }
+                                ?: captureTimes.latest()
+                            val ownStartMs = timing?.let { captureTimes.at(it.firstFrame) }
+                            val speechStartedAtMs = ownStartMs ?: speechStartCapturedAtMs
+                            val startedElapsedMs = ownStartMs?.let { elapsedClock() - (clock() - it) }
+                                ?: speechStartElapsedMs
                             speechStartCapturedAtMs = null
-                            processingUtterance = true
-                            val job = launch(start = CoroutineStart.LAZY) {
-                                runCatching { updateListeningOverlay(appStrings.get(R.string.voice_thinking)) }
+                            val previous = previousRouting
+                            val job = launch(routing, start = CoroutineStart.LAZY) {
                                 try {
+                                    // Two results can arrive together: the older phrase is handed off
+                                    // first. Bounded, so a slow local dispatch does not hold this one.
+                                    withTimeoutOrNull(ROUTING_ORDER_WAIT_MS) { previous?.join() }
+                                    utteranceStartedAtMs = startedElapsedMs
+                                    runCatching { updateListeningOverlay(appStrings.get(R.string.voice_thinking)) }
                                     routeUtterance(ev.text, decodeMs, capturedAtMs, speechStartedAtMs)
                                 } catch (t: Throwable) {
                                     // A single utterance's routing crashed. Only capture/ASR failures
@@ -855,15 +884,26 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                                         announce(VoiceOverlayText.error(lang, reason), VoiceOverlayText.OUTCOME_ERROR)
                                     }
                                 } finally {
-                                    if (routingJob === coroutineContext[Job]) {
-                                        routingJob = null
-                                        processingUtterance = false
+                                    val own = coroutineContext[Job]
+                                    val isLast = synchronized(routingLock) {
+                                        (routingJob === own).also {
+                                            if (it) {
+                                                routingJob = null
+                                                processingUtterance = false
+                                            }
+                                        }
+                                    }
+                                    if (isLast) {
                                         runCatching { updateListeningOverlay(appStrings.get(R.string.voice_listening)) }
                                     }
                                     if (stopRequested.get()) session?.cancel()
                                 }
                             }
-                            routingJob = job
+                            synchronized(routingLock) {
+                                processingUtterance = true
+                                routingJob = job
+                            }
+                            previousRouting = job
                             job.start()
                             lastEventMs = System.currentTimeMillis()
                         }
@@ -892,9 +932,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                     announce(VoiceOverlayText.error(lang, reason), VoiceOverlayText.OUTCOME_ERROR)
                 }
             } finally {
-                // Cancel the in-flight routing child before busy is released: the next session
+                // Cancel the in-flight routing children before busy is released: the next session
                 // takes the busy gate as proof that no earlier routing turn is still alive.
-                routingJob?.cancel()
+                routing.cancel()
                 routingJob = null
                 processingUtterance = false
                 runCatching { audioCapture.restoreMusic(syncDuck) }
@@ -949,6 +989,11 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         return true
     }
 
+    /** Cancels the routing in flight and every phrase still waiting behind it. */
+    private fun cancelRouting() {
+        routingParent?.cancelChildren()
+    }
+
     /** Manual PTT barge-in: cuts audible TTS, drops the listening window (the driver's new
      *  utterance or the bridge's new turn arms the next one) and any still-streaming turn without
      *  tearing down the continuous listening session, then cues the driver that the mic is open.
@@ -960,7 +1005,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         lastSpeakingSeenMs = 0L
         clearListenWindowAndArm()
         pendingClose?.takeIf { it.job.isActive }?.job?.cancel()
-        routingJob?.cancel()
+        cancelRouting()
         routingJob = null
         processingUtterance = false
         _state.value = VoiceUiState.Listening
@@ -1004,7 +1049,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // The half-streamed answer would otherwise flash again when the next session opens.
         runCatching { clearDialogHook() }
         Log.i(TAG, "stopContinuousSession: hard stop; routingActive=${routingJob?.isActive}")
-        routingJob?.cancel()         // (3) cancel in-flight routing (NLU dispatch or agent hand-off)
+        cancelRouting()              // (3) cancel in-flight routing (NLU dispatch or agent hand-off)
         sessionJob?.cancel()         // (4) full teardown; routing finally also cancels session
                                      //     via stopRequested, but we do it here too so idle-
                                      //     session stops are instant and not deferred to finally
@@ -1848,6 +1893,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
 
         // One second in milliseconds; converts the follow-up listening setting to a window.
         private const val SECOND_MS = 1_000L
+        private const val NANOS_PER_MS = 1_000_000L
+
+        // Longest a phrase waits for the previous one's hand-off, which normally takes milliseconds.
+        private const val ROUTING_ORDER_WAIT_MS = 1_500L
 
         // Wave P play_music auto-close: how long to wait for the reply's playback to actually
         // begin (speaking=false -> true) before giving up and closing anyway. Covers offline
@@ -1885,6 +1934,59 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
 
 /** Capture-thread mark attached to each mic frame: whether playback gated it and when it was read. */
 internal data class FrameMark(val gated: Boolean, val capturedAtMs: Long)
+
+/**
+ * The driver-speaking [flag] of one session, fed by the frame loop as speech is heard and by the
+ * ordered recognizer events, which can trail it by a whole recognition. Thread-safe.
+ */
+private class SpeechActivity(private val flag: MutableStateFlow<Boolean>) {
+    /** True while the frame loop hears speech; always false for a recognizer that does not report it. */
+    @Volatile var isHeard = false
+        private set
+
+    /** The end of speech leaves [flag] to the phrase's own events: it is still being recognised. */
+    @Synchronized
+    fun onHeard(heard: Boolean) {
+        isHeard = heard
+        if (heard) flag.value = true
+    }
+
+    /** An utterance or silence tick: clears [flag] unless newer speech is being heard. */
+    @Synchronized
+    fun onPhraseEvent() {
+        flag.value = isHeard
+    }
+}
+
+/**
+ * Capture times of the frames forwarded to the recognizer, by their zero-based index in that
+ * flow. Keeps the last [MAX_FRAMES]. Thread-safe: frames are forwarded on another coroutine than
+ * the one reading the recognizer's events.
+ */
+private class CaptureTimes {
+    private val times = ArrayDeque<Long>()
+    private var dropped = 0
+
+    @Synchronized
+    fun add(capturedAtMs: Long) {
+        times.addLast(capturedAtMs)
+        if (times.size <= MAX_FRAMES) return
+        times.removeFirst()
+        dropped++
+    }
+
+    /** Null when frame [index] was never forwarded or is no longer kept. */
+    @Synchronized
+    fun at(index: Int): Long? = times.getOrNull(index - dropped)
+
+    @Synchronized
+    fun latest(): Long? = times.lastOrNull()
+
+    private companion object {
+        // About two minutes of 100 ms reads: longer than the longest phrase plus its requests.
+        const val MAX_FRAMES = 1_200
+    }
+}
 
 /** Control-flow signal to auto-stop the continuous session on prolonged silence. A
  *  CancellationException so it tears down the collect chain (mic, VAD, recognizer) cleanly. */

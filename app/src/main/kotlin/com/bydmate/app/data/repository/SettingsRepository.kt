@@ -18,6 +18,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -34,6 +35,13 @@ open class SettingsRepository @Inject constructor(
 ) {
     private val braveKeyChangeListeners = CopyOnWriteArrayList<() -> Unit>()
     private val placeSources = setOf("osm", "google", "brave")
+    private val telemetrySwitchWrites = AtomicLong()
+
+    /**
+     * Grows after every write through [setString] or [setStrings] of a setting that can switch live
+     * telemetry on or off. A caller that found telemetry off may skip the database until this moves.
+     */
+    val telemetrySwitchRevision: Long get() = telemetrySwitchWrites.get()
 
     /**
      * Registers [listener] to run after a setting that changes the frozen session schema is
@@ -344,6 +352,7 @@ open class SettingsRepository @Inject constructor(
      *  [addBraveKeyChangeListener] listeners. */
     suspend fun setString(key: String, value: String) {
         settingsDao.set(SettingEntity(key, value))
+        noteTelemetrySwitchWrite(setOf(key))
         if (invalidatesFrozenSchema(key)) notifyBraveKeyChanged()
     }
 
@@ -351,7 +360,17 @@ open class SettingsRepository @Inject constructor(
      *  [KEY_BRAVE_API_KEY] notifies [addBraveKeyChangeListener] listeners once. */
     suspend fun setStrings(values: Map<String, String>) {
         settingsDao.setAll(values.map { (k, v) -> SettingEntity(k, v) })
+        noteTelemetrySwitchWrite(values.keys)
         if (values.keys.any(::invalidatesFrozenSchema)) notifyBraveKeyChanged()
+    }
+
+    private fun noteTelemetrySwitchWrite(keys: Set<String>) {
+        if (keys.any(::switchesTelemetry)) telemetrySwitchWrites.incrementAndGet()
+    }
+
+    private fun switchesTelemetry(key: String): Boolean = when (key) {
+        KEY_ABRP_ENABLED, KEY_ABRP_USER_TOKEN, KEY_WEBHOOK_ENABLED, KEY_WEBHOOK_URL -> true
+        else -> false
     }
 
     private fun invalidatesFrozenSchema(key: String): Boolean = key == KEY_BRAVE_API_KEY

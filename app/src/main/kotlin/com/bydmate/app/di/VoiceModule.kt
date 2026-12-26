@@ -199,6 +199,7 @@ object VoiceModule {
                             silenceThresholdMs = silenceThresholdMs,
                             // Partials are local-CTC only, so the cloud engine never runs them.
                             onRelease = fallbackDecoder::release,
+                            cloudPrewarm = { policy.cloudProviderId()?.let { providers.prewarm(it) } },
                         )
                     }
                 }
@@ -248,6 +249,17 @@ object VoiceModule {
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
         val phraseDir = File(ctx.filesDir, "tts_phrases")
         clearOutdatedPhraseCache(prefs(), phraseDir)
+        val selectedSource = {
+            val p = prefs()
+            val stored = p.getString("tts_source", TtsRouter.OFFLINE) ?: TtsRouter.OFFLINE
+            val migrated = migrateLegacyTtsSource(stored) { newVal ->
+                Log.i("VoiceModule", "legacy tts_source 'openai' migrated to offline")
+                p.edit().putString("tts_source", newVal).apply()
+            }
+            val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
+            val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
+            effectiveTtsSource(migrated, gender, lang)
+        }
         val offline = SherpaTtsEngine(
             mm,
             selectedVoice = selectedTtsVoice,
@@ -259,6 +271,7 @@ object VoiceModule {
             gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
             route = { VoiceAudioPrefs.outputRoute(prefs()) },
             speechStream = speechStream,
+            keepModelLoaded = { selectedSource() == TtsRouter.OFFLINE },
         )
         // Tells the driver why the online voice went quiet, once per voice and reason, and what
         // covered the rest of the reply.
@@ -276,17 +289,7 @@ object VoiceModule {
             TtsRouter(
                 delegate = offline,
                 backends = buildOnlineBackends(prefs, http, connections, settings),
-                selectedSource = {
-                    val p = prefs()
-                    val stored = p.getString("tts_source", TtsRouter.OFFLINE) ?: TtsRouter.OFFLINE
-                    val migrated = migrateLegacyTtsSource(stored) { newVal ->
-                        Log.i("VoiceModule", "legacy tts_source 'openai' migrated to offline")
-                        p.edit().putString("tts_source", newVal).apply()
-                    }
-                    val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
-                    val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
-                    effectiveTtsSource(migrated, gender, lang)
-                },
+                selectedSource = selectedSource,
                 selectedGender = { if (prefs().getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE },
                 selectedLanguage = languageFor(prefs),
                 precachePhrases = {

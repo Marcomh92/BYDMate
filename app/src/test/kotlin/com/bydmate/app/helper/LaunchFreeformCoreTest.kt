@@ -11,6 +11,7 @@ class LaunchFreeformCoreTest {
     private val logs = mutableListOf<String>()
     private val logThrowables = mutableListOf<Throwable?>()
 
+    @Suppress("LongParameterList") // mirrors launchFreeformCore
     private fun run(
         taskId: Int = 36,
         desiredActivityType: Int = ACTIVITY_TYPE_RECENTS,
@@ -24,10 +25,11 @@ class LaunchFreeformCoreTest {
         resolveCurrentTaskId: () -> Int = { taskId },
         deadlineMs: Long = Long.MAX_VALUE,
         now: () -> Long = { 0L },
+        pinSettled: (Int) -> Boolean = { false },
         sleep: (Long) -> Unit = { ops += "sleep:$it" },
     ): Int = launchFreeformCore(
         taskId, 4, 0, 38, 1280, 441, desiredActivityType, setMode, move, bounds, focus, state,
-        getActivityType, log, resolveCurrentTaskId, deadlineMs, now, sleep,
+        getActivityType, log, resolveCurrentTaskId, deadlineMs, now, pinSettled, sleep,
     )
 
     @Test
@@ -44,6 +46,16 @@ class LaunchFreeformCoreTest {
             ),
             ops,
         )
+    }
+
+    @Test
+    fun `a placement already settled after the first pin skips the second pass`() {
+        val asked = mutableListOf<Int>()
+        assertEquals(FreeformResultCodes.OK, run(pinSettled = { asked += it; true }))
+        assertEquals(listOf(36), asked)
+        assertEquals(1, ops.count { it == "move:36:4" })
+        assertEquals(1, ops.count { it.startsWith("bounds:") })
+        assertEquals(1, ops.count { it == "focus:36" })
     }
 
     @Test

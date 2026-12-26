@@ -261,26 +261,8 @@ class YuanPlusFieldBugsTest {
     }
 
     @Test
-    fun `1b GigaAmAsrEngine resets VAD and preRoll after noise flush and guards sub-400-sample decode`() {
+    fun `1b RealRecognizerHandle guards sub-400-sample decode`() {
         val source = gigaAmSource()
-
-        val collectStart = source.indexOf("private suspend fun FlowCollector<ContinuousAsrEvent>.collectFrames")
-        assertTrue("Expected collectFrames in GigaAmAsrEngine.kt", collectStart >= 0)
-        val popStart = source.indexOf("private fun popSegment", startIndex = collectStart)
-        assertTrue("Expected popSegment after collectFrames in GigaAmAsrEngine.kt", popStart > collectStart)
-        val collectFrames = source.substring(collectStart, popStart)
-
-        val flushIdx = collectFrames.indexOf("vad.flush()")
-        assertTrue("Expected vad.flush() inside collectFrames in GigaAmAsrEngine.kt", flushIdx >= 0)
-        val afterFlush = collectFrames.substring(flushIdx)
-        assertTrue(
-            "Expected vad.reset() after vad.flush() inside collectFrames in GigaAmAsrEngine.kt",
-            afterFlush.contains("vad.reset()"),
-        )
-        assertTrue(
-            "Expected preRoll?.reset() after vad.flush() inside collectFrames in GigaAmAsrEngine.kt",
-            Regex("""preRoll\??\.reset\(\)""").containsMatchIn(afterFlush),
-        )
 
         val realClassStart = source.indexOf("class RealRecognizerHandle")
         assertTrue("Expected RealRecognizerHandle in GigaAmAsrEngine.kt", realClassStart >= 0)

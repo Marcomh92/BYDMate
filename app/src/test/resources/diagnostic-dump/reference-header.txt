@@ -19,6 +19,7 @@ adb_restore=false/Unsupported trigger=none retries=0 write_secure_settings=false
 cloud_over_wifi: fixed
 adb_verdict: (none)
 daemon_ever_alive: true
+batch_read_state: (none)
 post_restore: pending=false ts=-
 widget_home_only=false home_packages=[]
 --- tariff periods ---

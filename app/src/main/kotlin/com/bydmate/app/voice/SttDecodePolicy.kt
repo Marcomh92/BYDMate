@@ -1,60 +1,95 @@
 package com.bydmate.app.voice
 
 import com.bydmate.app.voice.online.SttProviderCatalog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
- * Decodes one VAD segment with a local model on the cloud fallback path. Keeps one loaded
- * recognizer for the current fallback spec and brackets each native load with the same
- * crash-loop guard marks the local engine writes, so a corrupt fallback model is recorded the
- * same way as a normal load.
+ * Decodes one VAD segment with a local model on the cloud fallback path. The recognizer is loaded
+ * by the first decode that needs it and released [idleReleaseMs] after the last one, so a session
+ * that stays online holds no local model. Each native load is bracketed with the same crash-loop
+ * guard marks the local engine writes, so a corrupt fallback model is recorded the same way as a
+ * normal load.
  */
 internal class LocalFallbackDecoder(
     private val managerFor: (AsrModelSpec) -> GigaAmModelManager,
     private val loadGuard: AsrLoadGuard?,
+    private val idleReleaseMs: Long = IDLE_RELEASE_MS,
+    // Test seam: runs the idle release after the delay.
+    private val scheduleLater: (Long, () -> Unit) -> Unit = { delayMs, task ->
+        releaseScope.launch {
+            delay(delayMs)
+            task()
+        }
+    },
+    // Last, so callers can pass it as a trailing lambda.
     private val recognizerFactory: (GigaAmModelManager) -> RecognizerHandle,
 ) {
+    // Held through each decode, so a release never closes a recognizer in use.
     private val lock = Any()
     private var loadedSpecId: String? = null
     private var recognizer: RecognizerHandle? = null
+    private var uses = 0
 
     /**
      * Decodes [samples] with [spec]'s local model. Fails without touching native code when the
-     * model is not ready on disk or the load guard is tripped.
+     * model is not ready on disk or the load guard is tripped. Blocks while another decode runs.
      */
     fun decode(spec: AsrModelSpec, samples: FloatArray): Result<String> = runCatching {
         val manager = managerFor(spec)
         check(manager.isReady()) { "local fallback model ${spec.id} is not ready" }
         check(loadGuard?.isTripped() != true) { "local fallback blocked: load guard tripped" }
-        obtainRecognizer(spec, manager).decode(samples)
-    }
-
-    /** Releases the cached fallback recognizer; safe to call repeatedly. */
-    fun release() {
-        val handle = synchronized(lock) {
-            val current = recognizer
-            recognizer = null
-            loadedSpecId = null
-            current
+        synchronized(lock) {
+            try {
+                obtainRecognizer(spec, manager).decode(samples)
+            } finally {
+                releaseWhenIdle()
+            }
         }
-        runCatching { handle?.close() }
     }
 
-    private fun obtainRecognizer(spec: AsrModelSpec, manager: GigaAmModelManager): RecognizerHandle =
+    /** Releases the cached fallback recognizer, after a running decode; safe to call repeatedly. */
+    fun release() {
         synchronized(lock) {
             val current = recognizer
-            if (current != null && loadedSpecId == spec.id) return current
-            // Drop the cached handle before creating the replacement so a factory failure can
-            // never leave a closed recognizer visible to the next decode (or close it twice).
             recognizer = null
             loadedSpecId = null
-            if (current != null) runCatching { current.close() }
-            loadGuard?.noteLoadBegin(AsrLoadGuard.ARTIFACT_RECOGNIZER, spec.id.takeIf { it.isNotBlank() })
-            val created = recognizerFactory(manager)
-            loadGuard?.noteLoadSuccess(AsrLoadGuard.ARTIFACT_RECOGNIZER)
-            recognizer = created
-            loadedSpecId = spec.id
-            created
+            runCatching { current?.close() }
         }
+    }
+
+    // Caller holds lock. A later decode moves [uses] on, which voids this release.
+    private fun releaseWhenIdle() {
+        val scheduled = ++uses
+        scheduleLater(idleReleaseMs) {
+            synchronized(lock) { if (uses == scheduled) release() }
+        }
+    }
+
+    // Caller holds lock.
+    private fun obtainRecognizer(spec: AsrModelSpec, manager: GigaAmModelManager): RecognizerHandle {
+        val current = recognizer
+        if (current != null && loadedSpecId == spec.id) return current
+        // Drop the cached handle before creating the replacement so a factory failure can
+        // never leave a closed recognizer visible to the next decode (or close it twice).
+        recognizer = null
+        loadedSpecId = null
+        if (current != null) runCatching { current.close() }
+        loadGuard?.noteLoadBegin(AsrLoadGuard.ARTIFACT_RECOGNIZER, spec.id.takeIf { it.isNotBlank() })
+        val created = recognizerFactory(manager)
+        loadGuard?.noteLoadSuccess(AsrLoadGuard.ARTIFACT_RECOGNIZER)
+        recognizer = created
+        loadedSpecId = spec.id
+        return created
+    }
+
+    private companion object {
+        const val IDLE_RELEASE_MS = 60_000L
+        val releaseScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    }
 }
 
 /**
@@ -84,12 +119,7 @@ internal class SttDecodePolicy(
      */
     suspend fun decode(samples: FloatArray): Result<String> {
         val lang = language()
-        val current = selection()
-        val localReadiness = mutableMapOf<String, Boolean>()
-        val localReady = { spec: AsrModelSpec -> localReadiness.getOrPut(spec.id) { isLocalReady(spec) } }
-        val configured = SttProviderCatalog.ALL.associate { it.id to providerConfigured(it.id) }
-        val route = SttRouteResolver.resolve(lang, current, localReady) { id -> configured[id] == true }
-        return when (route) {
+        return when (val route = resolveRoute(lang)) {
             is SttRoute.Cloud -> cloudWithFallback(route, samples, lang)
             is SttRoute.Offline -> if (route.ready) {
                 decodeLocal(route.spec, samples)
@@ -99,6 +129,17 @@ internal class SttDecodePolicy(
             is SttRoute.Unavailable ->
                 Result.failure(IllegalStateException("speech recognition unavailable: ${route.reason}"))
         }
+    }
+
+    /** The online provider the current selection resolves to; null when it is not a cloud route. */
+    suspend fun cloudProviderId(): String? = (resolveRoute(language()) as? SttRoute.Cloud)?.providerId
+
+    private suspend fun resolveRoute(lang: VoiceLanguage): SttRoute {
+        val current = selection()
+        val localReadiness = mutableMapOf<String, Boolean>()
+        val localReady = { spec: AsrModelSpec -> localReadiness.getOrPut(spec.id) { isLocalReady(spec) } }
+        val configured = SttProviderCatalog.ALL.associate { it.id to providerConfigured(it.id) }
+        return SttRouteResolver.resolve(lang, current, localReady) { id -> configured[id] == true }
     }
 
     private suspend fun cloudWithFallback(
