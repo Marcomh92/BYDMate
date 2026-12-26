@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.cards
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.capabilities.DialMode
 import com.bydmate.app.assistant.ports.DialPreflight
 import com.bydmate.app.assistant.ports.PortFailure
@@ -79,7 +80,7 @@ class CardActionRunnerTest {
         return card
     }
 
-    /** Like [showAnnaConfirmation] but drained, so the CARD listening window (30 s) is open. */
+    /** Like [showAnnaConfirmation] but drained, so the CARD listening window is open. */
     private fun showAnnaConfirmationDrained(): ConfirmationCard {
         val card = showAnnaConfirmation()
         harness.speech.lastHandle().fireDrained()
@@ -714,7 +715,9 @@ class CardActionRunnerTest {
         val card = showAnnaConfirmation()
         harness.speech.lastHandle().fireDrained()
 
-        harness.advance(25_001)
+        harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.CARD_LISTEN_MS, longWait = true) - 1)
+        assertTrue("the card may not expire inside its answer window", harness.surface.hidden.isEmpty())
+        harness.advance(2)
 
         assertTrue(
             harness.surface.hidden.any { (id, reason) -> id == card.id && reason == CardHideReason.EXPIRED },

@@ -1,7 +1,7 @@
 package com.bydmate.app.phonelink.protocol
 
 /**
- * Every string the BYDMate Link Protocol v1.0 puts on the wire, defined once.
+ * Every string the BYDMate Link Protocol v1.1 puts on the wire, defined once.
  *
  * The reference is Appendix C of the assistant v3 plan (LP.1–LP.14). Codecs, state machines and
  * the head-unit transport refer to these constants instead of repeating literals, so a contract
@@ -12,13 +12,16 @@ package com.bydmate.app.phonelink.protocol
  */
 object ContractNames {
     /** Contract version this implementation speaks; sent as the string in the README (LP.13). */
-    const val CONTRACT_VERSION = "1.0"
+    const val CONTRACT_VERSION = "1.1"
 
     /** Protocol major version carried as `proto` in `pair_start` and `auth_hello` (LP.7). */
     const val PROTO_MAJOR = 1
 
     /** Protocol minor version carried as `proto_minor` in `session.hello` (LP.7). */
-    const val PROTO_MINOR = 0
+    const val PROTO_MINOR = 1
+
+    /** First `messages` capability version with the `media` object and `messages.media` (LP.7). */
+    const val MESSAGES_MEDIA_VERSION = 2
 
     /** `car_app` of the head-unit app. */
     const val CAR_APP_NAME = "BYDMate"
@@ -94,6 +97,9 @@ object ContractNames {
     const val REASON_SERIES_HAS_EXCEPTIONS = "series_has_exceptions"
     const val REASON_SERIES_HAS_RDATE = "series_has_rdate"
     const val REASON_CALENDAR_NOT_SYNCED = "calendar_not_synced"
+    const val REASON_MEDIA_PENDING = "media_pending"
+    const val REASON_MEDIA_TOO_LARGE = "media_too_large"
+    const val REASON_MEDIA_UNREADABLE = "media_unreadable"
 
     // LP.7 capability names.
     const val CAP_MESSAGES = "messages"
@@ -119,6 +125,9 @@ object ContractNames {
     const val PERM_PHONE_STATE = "phone_state"
     const val PERM_ANSWER_CALLS = "answer_calls"
 
+    /** Only in `detail.missing` of a `messages.media` error (LP.7). */
+    const val PERM_VOICE_NOTES = "voice_notes"
+
     // LP.9 operations.
     const val OP_SESSION_HELLO = "session.hello"
     const val OP_SESSION_STATUS = "session.status"
@@ -130,6 +139,7 @@ object ContractNames {
     const val OP_MESSAGES_MARK_READ = "messages.mark_read"
     const val OP_MESSAGES_ROUTES = "messages.routes"
     const val OP_MESSAGES_APPS = "messages.apps"
+    const val OP_MESSAGES_MEDIA = "messages.media"
     const val OP_SMS_SEND = "sms.send"
     const val OP_CONTACTS_LOOKUP = "contacts.lookup"
     const val OP_CALENDAR_CALENDARS = "calendar.calendars"
@@ -202,6 +212,9 @@ object ContractNames {
     const val ROUTE_MATCH_NAME = "name"
     const val SEND_STATUS_SENT = "sent"
     const val SEND_STATUS_SUBMITTED = "submitted"
+    const val MEDIA_KIND_IMAGE = "image"
+    const val MEDIA_KIND_AUDIO = "audio"
+    const val MEDIA_KIND_OTHER = "other"
     const val NUMBER_TYPE_MOBILE = "mobile"
     const val NUMBER_TYPE_HOME = "home"
     const val NUMBER_TYPE_WORK = "work"
@@ -245,9 +258,11 @@ object ContractNames {
     const val F_CONTACT = "contact"
     const val F_CONTACT_ID = "contact_id"
     const val F_CONTACTS = "contacts"
+    const val F_DATA = "data"
     const val F_DESCRIPTION = "description"
     const val F_DETAIL = "detail"
     const val F_DEVICE = "device"
+    const val F_DURATION_MS = "duration_ms"
     const val F_DURATION_S = "duration_s"
     const val F_E164 = "e164"
     const val F_END_MS = "end_ms"
@@ -275,8 +290,12 @@ object ContractNames {
     const val F_MAC = "mac"
     const val F_MATCH = "match"
     const val F_MAX_AGE_MIN = "max_age_min"
+    const val F_MAX_BYTES = "max_bytes"
+    const val F_MEDIA = "media"
+    const val F_MEDIA_ID = "media_id"
     const val F_MESSAGE = "message"
     const val F_MESSAGES = "messages"
+    const val F_MIME = "mime"
     const val F_MISSING = "missing"
     const val F_NAME = "name"
     const val F_NONCE = "nonce"
@@ -285,6 +304,7 @@ object ContractNames {
     const val F_NOW_MS = "now_ms"
     const val F_NUMBER = "number"
     const val F_NUMBERS = "numbers"
+    const val F_OFFSET = "offset"
     const val F_ONLINE = "online"
     const val F_OP = "op"
     const val F_OP_KEY = "op_key"
@@ -320,6 +340,7 @@ object ContractNames {
     const val F_THREADS = "threads"
     const val F_TITLE = "title"
     const val F_TO_MS = "to_ms"
+    const val F_TOTAL_BYTES = "total_bytes"
     const val F_TRUNCATED = "truncated"
     const val F_TS_MS = "ts_ms"
     const val F_TYPE = "type"

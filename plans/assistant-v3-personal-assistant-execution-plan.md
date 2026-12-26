@@ -2446,9 +2446,9 @@ assistant: (the composed briefing as spoken, or the template)
 
 ## Appendix C — The contract: BYDMate Link Protocol
 
-<!-- BYDMATE-LINK-CONTRACT v1.0 BEGIN: identical in both plans; change it only as LP.13 says -->
+<!-- BYDMATE-LINK-CONTRACT v1.1 BEGIN: identical in both plans; change it only as LP.13 says -->
 
-**Status.** Normative. BYDMate Link Protocol, version 1.0, 2026-12-19.
+**Status.** Normative. BYDMate Link Protocol, version 1.1, 2026-12-25.
 
 **Scope.**
 - This contract is the only interface between two separately built applications:
@@ -2761,12 +2761,12 @@ The phone MUST handle a write in this order:
 **Versions.**
 - The protocol's major version is `1`. It is carried as `proto` in `pair_start` and `auth_hello`.
 - A breaking change creates version 2. During a transition, an app supports both versions.
-- The minor version is `proto_minor` in `session.hello`; it is `0` for this document. Minor versions only add things.
+- The minor version is `proto_minor` in `session.hello`; it is `1` for this document. Minor versions only add things.
 
 **Capabilities.**
-- Version 1.0 defines seven capabilities, each at version 1: `messages`, `sms`, `contacts`, `calendar`, `calls`, `call_log` and `call_control`.
+- This version defines seven capabilities: `messages`, `sms`, `contacts`, `calendar`, `calls`, `call_log` and `call_control`. `messages` is at version 2; the others are at version 1.
 - The `session` operations always exist and aren't listed as a capability.
-- The phone reports each capability as `{"version":1,"state":…,"missing":[…]}`. The `state` is one of:
+- The phone reports each capability as `{"version":…,"state":…,"missing":[…]}`. The `state` is one of:
   - `ready`: usable;
   - `needs_permission`: `missing` lists what the user must allow;
   - `disabled`: turned off by the user on the phone;
@@ -2777,6 +2777,7 @@ The phone MUST handle a write in this order:
 **Permission names** used in `missing`: `notification_access`, `calendar`, `contacts`, `sms`, `call_log`, `phone_state`, `answer_calls`.
 - The phone lists what its chosen method for the capability needs.
 - When Android won't let the phone app hold a permission at all, the capability still reports `needs_permission` with that name. The car tells its user to open the phone app, which explains it.
+- One more name, `voice_notes`, is used only in `detail.missing` of a `messages.media` error: the user hasn't given the phone app access to the messaging app's voice notes. It never makes a capability `needs_permission`.
 
 **Compatible changes.** A minor version or a capability version may add:
 - optional request fields whose default keeps the old behavior;
@@ -2802,7 +2803,7 @@ The phone MUST handle a write in this order:
   - An all-day item matches when any of its dates lies from the local date of `from_ms` to the local date of `to_ms − 1`, inclusive, in that time zone.
 
 **Ids.**
-- These ids are opaque strings of at most 128 characters: `thread_id`, `event_id`, `calendar_id`, `call_id`, `contact_id`.
+- These ids are opaque strings of at most 128 characters: `thread_id`, `event_id`, `calendar_id`, `call_id`, `contact_id`, `media_id`.
 - The car MUST NOT interpret them.
 - They can change over time, for example after a calendar sync. An operation with an outdated id answers `not_found`.
 - `thread_id` is derived from the conversation, so it stays the same across sessions and app restarts.
@@ -2905,7 +2906,7 @@ Text is otherwise sent as it is. The car sanitizes it before showing or using it
   - after `shutdown`, it reconnects as LP.11 describes;
   - after `unpaired`, it deletes its pairing and asks its user to pair again.
 
-#### messages: capability `messages`, version 1
+#### messages: capability `messages`, version 2
 
 **What the phone captures.**
 - Only notifications from apps in the `messages.apps` allowlist (LP.10).
@@ -2919,9 +2920,21 @@ Text is otherwise sent as it is. The car sanitizes it before showing or using it
 {"thread_id" req, "app" req (package name), "app_label" req, "group" req (bool),
  "title" req (the group title, or the other person's name),
  "sender": {"name", "number", "e164"}  (one-to-one threads, when known),
- "messages" req: [{"ts_ms" req, "from" req (sender name), "text" req, "truncated"}],
+ "messages" req: [{"ts_ms" req, "from" req (sender name), "text" req, "truncated", "media"}],
  "can_reply" req (bool), "can_mark_read" req (bool)}
 ```
+
+**Media object** (`media` in a message, since capability version 2):
+
+```
+{"media_id" req, "kind" req: "image"|"audio"|"other", "mime", "duration_ms"}
+```
+
+- Present when the message is, or carries, a picture or a sound recording such as a voice message. `text` stays as the notification shows it and may be empty or a placeholder like "Photo".
+- `mime` and `duration_ms` are present when the phone knows them at that moment.
+- `media` says that the message has media, not that the bytes are available; `messages.media` answers that.
+- `media` isn't part of a message's identity. The phone doesn't push a message again because its media became available later.
+- A `media_id` always names the same bytes. It is valid until the session ends; the phone may forget it earlier, but not within 15 minutes of sending it.
 
 **push `messages.posted`** `{"thread" req: thread}`
 - Sent when a captured notification shows messages that haven't been sent to the car in this session. `messages` holds only those new messages, oldest first.
@@ -2961,6 +2974,19 @@ Text is otherwise sent as it is. The car sanitizes it before showing or using it
   - a thread without a number matches when its name equals `name` exactly after normalization (LP.8).
 - Group threads are never returned.
 - Sorted by `age_min`, newest first.
+
+**`messages.media`** (8 s, since capability version 2) → `{"media_id" req, "offset" [0], "max_bytes" [131072], 1–131072}` ← `{"media_id" req, "kind" req, "mime" req, "total_bytes" req, "offset" req, "data" req, "duration_ms"}`
+- Returns one part of the media: `data` is the b64u of the bytes from `offset`, at most `max_bytes` of them. The phone may return fewer, but at least one.
+- The car asks for the next part at `offset` plus the number of bytes received, until it has `total_bytes`. It has at most one `messages.media` request outstanding.
+- Images are JPEG, PNG or WebP, at most 1,048,576 bytes and at most 1,600 pixels on the longest side. The phone scales a larger one down.
+- Audio is sent in the format in which the messaging app stored it (for example `audio/ogg` with Opus), at most 4,194,304 bytes.
+- Errors:
+  - `bad_request` (field `media_id`, `offset` or `max_bytes`); an `offset` at or beyond `total_bytes` is one;
+  - `not_found`: the phone doesn't know this `media_id` (any more), or can't tell which recording belongs to the message;
+  - `unavailable` with reason `media_pending`, and `retry_after_ms`: the messaging app hasn't stored the media yet. The car may retry for at most 20 s;
+  - `permission_missing` with `voice_notes`;
+  - `not_allowed` with reason `media_too_large`;
+  - `failed` with reason `media_unreadable`.
 
 **`messages.apps`** (3 s) → `{}` ← `{"apps" req: [{"app" req, "app_label" req, "installed" req, "allowed" req}]}`
 - The messaging apps the phone knows, for the car's settings.
@@ -3157,14 +3183,14 @@ The default allowlist:
   - the settings;
   - the `op_key` journal: keys, operation names, states, times, and the small response bodies, which never contain message text;
   - content-free diagnostics (see Both).
-- Never stores on disk: message text, calendar data, call history or contact data.
+- Never stores on disk: message text, message media, calendar data, call history or contact data.
 - Keeps saved reply links in memory only.
 - Never sends data defined here over a network. T2 is a local development connection.
 
 **Car.**
-- Keeps phone content (message text, events, call history, contact details) in memory only. It never writes that content to storage, backups or logs.
+- Keeps phone content (message text, message media, events, call history, contact details) in memory only. It never writes that content to storage, backups or logs.
 - Shows `account_name` only on its settings screens.
-- Never sends phone numbers, `account_name` or ids from this contract to remote services.
+- Never sends phone numbers, `account_name`, message media or ids from this contract to remote services.
 - Sends names, titles and message text to remote services only as its user has chosen in its settings.
 
 **Both.**
@@ -3183,6 +3209,7 @@ The default allowlist:
 | Version | Date | Change |
 |---|---|---|
 | 1.0 | 2026-12-19 | First version |
+| 1.1 | 2026-12-25 | `messages` version 2: the `media` object in a message, the operation `messages.media`, the permission name `voice_notes` |
 
 ### LP.14 Conformance
 
@@ -3471,9 +3498,9 @@ phone → car: secure frame 5, plaintext JSON:
           06cca6fb77fb50974f36d09adc
 ```
 
-<!-- BYDMATE-LINK-CONTRACT v1.0 END -->
+<!-- BYDMATE-LINK-CONTRACT v1.1 END -->
 
-Contract block SHA-256 (LP.13): `d397cf5cb6d7a157c979b6dc9f0efb796066ac11f8c729b981f88426f30089f3`
+Contract block SHA-256 (LP.13): `fb83acd64a7a3ae89c38844653da55a7684760e1fc7818423f45095ee61dc4f5`
 
 ## Appendix D — System[0] additions (P14-U2 finalizes the wording)
 

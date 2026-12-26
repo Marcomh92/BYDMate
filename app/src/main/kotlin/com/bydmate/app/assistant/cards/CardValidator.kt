@@ -159,6 +159,8 @@ object CardValidator {
         is ListCard -> validateList(card)
         is InfoCard -> validateInfo(card, imageRefs)
         is ConfirmationCard -> validateConfirmation(card)
+        // App-composed, and message text is shown in full: no glance budget applies.
+        is MessageCard -> CardValidation.Valid(card, emptyList())
     }
 
     /**

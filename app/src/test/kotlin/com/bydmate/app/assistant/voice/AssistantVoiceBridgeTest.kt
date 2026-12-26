@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.voice
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.cards.ConfirmationCard
 import com.bydmate.app.assistant.core.TurnInput
 import com.bydmate.app.assistant.core.VisibleCard
@@ -188,7 +189,7 @@ class AssistantVoiceBridgeTest {
     }
 
     @Test
-    fun `listening after a question is forwarded as QUESTION 15s and after a statement as FOLLOW_UP 8s`() {
+    fun `listening after a question is forwarded with the longer card window and after a statement as FOLLOW_UP 8s`() {
         // Statement: plain final reply.
         sayAndAwaitReply("How is the battery?", "The battery is fine.")
         harness.speech.lastHandle().fireEnd(0)
@@ -211,10 +212,11 @@ class AssistantVoiceBridgeTest {
         harness.speech.lastHandle().fireStart(0)
         harness.speech.lastHandle().fireEnd(0)
         harness.speech.lastHandle().fireDrained()
-        // The confirmation card is visible now, so the window is the CARD window (30 s).
+        // The confirmation card is visible now, so the window is the CARD window.
         P2Harness.awaitTrue {
             harness.port.listeningOutputs.any {
-                it is ListeningOutput.Listen && it.mode == ListeningMode.CARD && it.windowMs == 30_000L
+                it is ListeningOutput.Listen && it.mode == ListeningMode.CARD &&
+                    it.windowMs == AssistantBudgets.answerWindowMs(AssistantBudgets.CARD_LISTEN_MS, longWait = true)
             }
         }
     }
@@ -310,6 +312,54 @@ class AssistantVoiceBridgeTest {
     }
 
     @Test
+    fun `cards-off voice yes late in the longer window still confirms and dials`() {
+        cardsOffCallQuestion()
+        val ref = questionRef()
+        awaitQuestionWindow(ListeningMode.QUESTION)
+
+        harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.QUESTION_LISTEN_MS, longWait = true) - 1_000)
+        sayYes(ref)
+
+        assertEquals(1, harness.dialerRequests.size)
+    }
+
+    @Test
+    fun `voice yes late in the card window still confirms and dials`() {
+        harness.seedContact(
+            "Anna de Vries",
+            listOf(Entity.ContactNumber("mobile", "+31 6 1234 4821")),
+        )
+        harness.llm.enqueue { toolCall("call", """{"name":"Anna de Vries"}""") }
+        harness.llm.enqueueText("Shall I call Anna de Vries?")
+        harness.port.say("Call Anna de Vries.")
+        P2Harness.awaitTrue { harness.speech.allTexts().contains("Shall I call Anna de Vries?") }
+        harness.speech.lastHandle().fireStart(0)
+        harness.speech.lastHandle().fireEnd(0)
+        harness.speech.lastHandle().fireDrained()
+        awaitQuestionWindow(ListeningMode.CARD)
+
+        // Past the spoken-question window: the card must still be up for this answer.
+        harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.CARD_LISTEN_MS, longWait = true) - 1_000)
+        assertTrue("the confirmation card is still up", harness.surface.hidden.isEmpty())
+        sayYes(questionRef())
+
+        assertEquals(1, harness.dialerRequests.size)
+    }
+
+    private fun awaitQuestionWindow(mode: ListeningMode) {
+        P2Harness.awaitTrue {
+            harness.port.listeningOutputs.any { it is ListeningOutput.Listen && it.mode == mode }
+        }
+    }
+
+    private fun sayYes(ref: EntityRef) {
+        harness.llm.enqueue { toolCall("call", """{"ref":"${ref.value}","number":"mobile"}""") }
+        harness.port.say("yes, mobile")
+        P2Harness.awaitTrue { harness.speech.allTexts().any { it.contains("Calling Anna de Vries") } }
+        harness.speech.lastHandle().fireEnd(0)
+    }
+
+    @Test
     fun `cards-off voice yes after the window closed does not confirm and does not dial`() {
         cardsOffCallQuestion()
         val ref = questionRef()
@@ -319,7 +369,7 @@ class AssistantVoiceBridgeTest {
             }
         }
 
-        harness.advance(15_001)
+        harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.QUESTION_LISTEN_MS, longWait = true) + 1)
 
         assertTrue(
             harness.port.listeningOutputs.any { it is ListeningOutput.Close },

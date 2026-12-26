@@ -21,6 +21,8 @@ class LinkMessagesSource internal constructor(
     private val backend: LinkBackendRouter,
     pushBus: LinkPushBus,
 ) {
+    private val mediaDownload = LinkMediaDownload(backend)
+
     /** `messages.posted` pushes: a thread with newly notified messages, oldest first. */
     val posted: SharedFlow<PhoneMessageThread> = pushBus.messagesPosted
 
@@ -92,6 +94,15 @@ class LinkMessagesSource internal constructor(
                 }
             },
         )
+
+    /**
+     * Fetches the picture or recording [mediaId] of a [PhoneMessage.media] (`messages.media`).
+     *
+     * Suspends for all parts and keeps at most one request outstanding, also across callers. With
+     * a phone at `messages` version 1 it answers [PhoneMediaResult.Unsupported] without a request.
+     * It doesn't retry [PhoneMediaResult.Pending] itself.
+     */
+    suspend fun media(mediaId: String): PhoneMediaResult = mediaDownload.fetch(mediaId)
 
     /** The messaging apps the phone knows, for the carrier's settings screen (`messages.apps`). */
     suspend fun apps(): LinkResult<List<PhoneMessageApp>> = backend.encodeExecute(

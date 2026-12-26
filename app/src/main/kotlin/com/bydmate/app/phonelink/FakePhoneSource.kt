@@ -34,6 +34,7 @@ import com.bydmate.app.phonelink.protocol.MessageRoute
 import com.bydmate.app.phonelink.protocol.MessagesActiveResponse
 import com.bydmate.app.phonelink.protocol.MessagesAppsResponse
 import com.bydmate.app.phonelink.protocol.MessagesCodecs
+import com.bydmate.app.phonelink.protocol.MessagesMediaResponse
 import com.bydmate.app.phonelink.protocol.MessagesReplyResponse
 import com.bydmate.app.phonelink.protocol.MessagesRoutesResponse
 import com.bydmate.app.phonelink.protocol.Operation
@@ -85,7 +86,11 @@ class FakePhoneSource internal constructor(
 
     private data class Written(val op: Operation, val body: JsonValue.Obj)
 
+    private class StoredMedia(val bytes: ByteArray, val info: PhoneMedia, val mime: String)
+
     private val lock = Any()
+    private val media = mutableMapOf<String, StoredMedia>()
+    private var nextMedia = 1
     private val threads = mutableListOf<PhoneMessageThread>()
     private val calendars = mutableListOf(DEFAULT_CALENDAR, READ_ONLY_CALENDAR)
     private val events = mutableListOf<PhoneEvent>()
@@ -116,11 +121,12 @@ class FakePhoneSource internal constructor(
         senderName: String? = null,
         senderNumber: String? = null,
         group: Boolean = false,
+        attachment: PhoneMedia? = null,
     ): PhoneMessageThread {
         val now = wallClock()
         val thread = synchronized(lock) {
             val existing = threads.indexOfFirst { it.app == app && it.title == title && it.group == group }
-            val message = PhoneMessage(tsMs = now, from = senderName ?: title, text = text)
+            val message = PhoneMessage(tsMs = now, from = senderName ?: title, text = text, media = attachment)
             val sender = if (!group && (senderName != null || senderNumber != null)) {
                 PhoneMessageSender(name = senderName, number = senderNumber, e164 = senderNumber)
             } else {
@@ -147,6 +153,35 @@ class FakePhoneSource internal constructor(
         }
         pushBus.publishMessagesPosted(thread)
         return thread
+    }
+
+    /**
+     * Like [injectMessage], for a one-to-one message that carries media: `messages.media` then
+     * serves [bytes], which may be an image or a recording according to [kind] and [mime].
+     */
+    @Suppress("LongParameterList")
+    fun injectMediaMessage(
+        title: String,
+        bytes: ByteArray,
+        kind: PhoneMediaKind,
+        mime: String,
+        text: String = "",
+        durationMs: Long? = null,
+        senderName: String? = null,
+        senderNumber: String? = null,
+    ): PhoneMessageThread {
+        val info = synchronized(lock) {
+            val created = PhoneMedia("fake-media-${nextMedia++}", kind, mime, durationMs)
+            media[created.mediaId] = StoredMedia(bytes.copyOf(), created, mime)
+            created
+        }
+        return injectMessage(
+            title = title,
+            text = text,
+            senderName = senderName,
+            senderNumber = senderNumber,
+            attachment = info,
+        )
     }
 
     /** Publishes a `calls.state` push with [state] and the given caller details. */
@@ -219,10 +254,11 @@ class FakePhoneSource internal constructor(
         return event
     }
 
-    /** Drops every injected thread, event, contact, call, write record and the change log. */
+    /** Drops every injected thread, media, event, contact, call and write record. */
     fun clearInjected() {
         synchronized(lock) {
             threads.clear()
+            media.clear()
             events.clear()
             contacts.clear()
             calls.clear()
@@ -267,6 +303,8 @@ class FakePhoneSource internal constructor(
         }
     }
 
+    override fun capabilityVersion(capability: String): Int? = FAKE_CAPABILITIES[capability]?.version
+
     /**
      * Admits [op] into the fake session or returns the rejection to answer with, counting an
      * admitted request as outstanding until [call] returns.
@@ -307,6 +345,7 @@ class FakePhoneSource internal constructor(
         Operation.MESSAGES_MARK_READ -> handleMessagesMarkRead(body)
         Operation.MESSAGES_ROUTES -> handleMessagesRoutes(body)
         Operation.MESSAGES_APPS -> handleMessagesApps(body)
+        Operation.MESSAGES_MEDIA -> handleMessagesMedia(body)
         Operation.SMS_SEND -> handleSmsSend(body)
         Operation.CONTACTS_LOOKUP -> handleContactsLookup(body)
         Operation.CALENDAR_CALENDARS -> BackendOutcome.Ok(
@@ -447,6 +486,24 @@ class FakePhoneSource internal constructor(
             MessageApp(pkg, appLabelOf(pkg), installed = true, allowed = true)
         }
         return BackendOutcome.Ok(MessagesCodecs.encodeAppsResponse(MessagesAppsResponse(apps, false)))
+    }
+
+    private fun handleMessagesMedia(body: JsonValue.Obj): BackendOutcome {
+        val request = MessagesCodecs.decodeMediaRequest(body)
+        val stored = synchronized(lock) { media[request.mediaId] } ?: return notFound()
+        val total = stored.bytes.size
+        if (request.offset >= total) failField(ContractNames.F_OFFSET, "offset is beyond the media")
+        val from = request.offset.toInt()
+        val response = MessagesMediaResponse(
+            mediaId = request.mediaId,
+            kind = stored.info.kind.toProtocol(),
+            mime = stored.mime,
+            totalBytes = total.toLong(),
+            offset = request.offset,
+            data = stored.bytes.copyOfRange(from, minOf(total, from + request.maxBytes)),
+            durationMs = stored.info.durationMs,
+        )
+        return BackendOutcome.Ok(MessagesCodecs.encodeMediaResponse(response))
     }
 
     private fun handleSmsSend(body: JsonValue.Obj): BackendOutcome {
@@ -841,7 +898,7 @@ class FakePhoneSource internal constructor(
         private const val MILLIS_PER_MINUTE = 60_000L
         private const val SMS_CHARS_PER_PART = 160
 
-        /** Every LP.7 capability at version 1, ready, because the fake answers all of them. */
+        /** Every LP.7 capability at its current version, ready, because the fake answers all of them. */
         private val FAKE_CAPABILITIES: Map<String, CapabilityInfo> = listOf(
             ContractNames.CAP_MESSAGES,
             ContractNames.CAP_SMS,
@@ -850,7 +907,10 @@ class FakePhoneSource internal constructor(
             ContractNames.CAP_CALLS,
             ContractNames.CAP_CALL_LOG,
             ContractNames.CAP_CALL_CONTROL,
-        ).associateWith { CapabilityInfo(version = 1, state = CapabilityStatus.READY) }
+        ).associateWith { name ->
+            val version = if (name == ContractNames.CAP_MESSAGES) ContractNames.MESSAGES_MEDIA_VERSION else 1
+            CapabilityInfo(version = version, state = CapabilityStatus.READY)
+        }
 
         /** The writable primary fake calendar; the first default for the write-calendar choice. */
         val DEFAULT_CALENDAR = PhoneCalendar(

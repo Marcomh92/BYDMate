@@ -45,6 +45,9 @@ class LinkRpc internal constructor(
         return callWithBusyRetry(op, body, write)
     }
 
+    override fun capabilityVersion(capability: String): Int? =
+        client.currentStatus()?.capabilities?.get(capability)?.version
+
     /** Sends one request and retries a `busy` error once after `retry_after_ms` (LP.6). */
     private suspend fun callWithBusyRetry(op: Operation, body: JsonValue.Obj, write: Boolean): BackendOutcome {
         var retriedBusy = false
@@ -142,6 +145,7 @@ object LinkErrorMapper {
             LinkFailure(
                 status = LinkStatus.PHONE_UNAVAILABLE,
                 hint = problemHint(reason),
+                retryAfterMs = error.retryAfterMs,
                 detailReason = reason,
             )
         }
@@ -256,6 +260,7 @@ object LinkErrorMapper {
         ContractNames.PERM_CALL_LOG -> "call log"
         ContractNames.PERM_PHONE_STATE -> "phone state"
         ContractNames.PERM_ANSWER_CALLS -> "answering calls"
+        ContractNames.PERM_VOICE_NOTES -> "access to voice notes"
         else -> permission
     }
 

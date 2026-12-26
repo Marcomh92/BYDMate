@@ -810,6 +810,14 @@ private fun AssistantConversationCard(state: SettingsUiState, viewModel: Setting
                 },
             )
             SettingDivider()
+            SettingToggleRow(
+                title = stringResource(R.string.settings_assistant_question_long_wait_label),
+                description = stringResource(R.string.settings_assistant_question_long_wait_hint),
+                checked = state.assistantQuestionLongWait,
+                onCheckedChange = viewModel::setAssistantQuestionLongWait,
+                traceId = "assistant_question_long_wait",
+            )
+            SettingDivider()
             SettingSliderWithFieldRow(
                 title = stringResource(R.string.settings_assistant_silence_threshold_label),
                 description = stringResource(R.string.settings_assistant_silence_threshold_hint),

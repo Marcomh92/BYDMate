@@ -2,6 +2,9 @@ package com.bydmate.app.assistant.voice
 
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
+import com.bydmate.app.assistant.stage.MessageReadOut
+import com.bydmate.app.assistant.stage.MessageReadOutStart
+import com.bydmate.app.assistant.stage.ReadOutPart
 import com.bydmate.app.assistant.stage.SpeechEventListener
 import com.bydmate.app.assistant.stage.SpeechQueueHandle
 import com.bydmate.app.assistant.stage.Stage
@@ -117,15 +120,16 @@ class MessageReadOutVoiceTest {
             wallClock = mono::nowMs,
             callActive = { callActive },
         )
+
+        fun read(text: String): Boolean = stage.startMessageReadOut(
+            MessageReadOut(listOf(ReadOutPart.Speech(text)), "Anna · WhatsApp"),
+        ) {}.start == MessageReadOutStart.STARTED
     }
 
     @Test
     fun `dialog and transcript show only the sender placeholder never the message text`() {
         val fixture = Fixture()
-        val queued = fixture.stage.announceMessageReadOut(
-            spoken = "Anna on WhatsApp: SENTINEL-MESSAGE-TEXT",
-            displayed = "Anna · WhatsApp",
-        )
+        val queued = fixture.read("Anna on WhatsApp: SENTINEL-MESSAGE-TEXT")
         fixture.speech.fireStart()
         fixture.speech.fireEnd()
         fixture.speech.fireDrained()
@@ -146,7 +150,7 @@ class MessageReadOutVoiceTest {
     fun `forced local route is taken with the offline voice setting on`() {
         val fixture = Fixture(offlineVoice = true)
 
-        assertTrue(fixture.stage.announceMessageReadOut("Anna on WhatsApp: hi", "Anna · WhatsApp"))
+        assertTrue(fixture.read("Anna on WhatsApp: hi"))
         assertEquals(listOf(true), fixture.speech.localFlags.toList())
     }
 
@@ -154,7 +158,7 @@ class MessageReadOutVoiceTest {
     fun `without the setting the assistant voice speaks the read-out`() {
         val fixture = Fixture(offlineVoice = false)
 
-        assertTrue(fixture.stage.announceMessageReadOut("Anna on WhatsApp: hi", "Anna · WhatsApp"))
+        assertTrue(fixture.read("Anna on WhatsApp: hi"))
         assertEquals(listOf(false), fixture.speech.localFlags.toList())
     }
 
@@ -163,7 +167,7 @@ class MessageReadOutVoiceTest {
         for (language in listOf(VoiceLanguage.KK, VoiceLanguage.UZ)) {
             val fixture = Fixture(language = language, offlineVoice = true)
 
-            assertTrue(fixture.stage.announceMessageReadOut("Anna on WhatsApp: hi", "Anna · WhatsApp"))
+            assertTrue(fixture.read("Anna on WhatsApp: hi"))
             assertEquals(
                 "$language must stay on the assistant voice route",
                 listOf(false),

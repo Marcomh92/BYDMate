@@ -37,7 +37,7 @@ import javax.inject.Singleton
  *   reports that it attached ([StripHost.show]); when it cannot attach (overlay permission
  *   missing or attach failed) the notification is dropped without an entry, chime or expiry;
  * - the chime plays through the injected [chime] unless the spec turns it off or the Stage
- *   reports speech or a call ([StripGate.isChimeHeld]);
+ *   reports speech or a call ([StripGate.isChimeHeld]) at the moment the strip is shown;
  * - it counts down [StripSpec.countdownSeconds] from presentation (a late window attach only arms
  *   the remaining time) and hides when the count runs out (the close ring sits on ✕); reaching 0
  *   calls [StripSpec.onExpire];
@@ -158,8 +158,20 @@ class Notifier internal constructor(
     fun show(spec: StripSpec) {
         if (isCarOff()) return
         val normalized = spec.sanitized()
-        synchronized(lock) { showLocked(normalized) }
+        val replaced = synchronized(lock) {
+            val before = listOfNotNull(shown?.spec, queued?.spec)
+            showLocked(normalized)
+            before.filter { it.key != normalized.key }
+        }
+        replaced.forEach { old -> old.onReplaced?.let { runHandler("strip replaced handler", it) } }
     }
+
+    /**
+     * True when the shown strip of [ref] plays a chime. Decided when the strip is shown, so that
+     * speech starting right after doesn't swallow it.
+     */
+    fun willChime(ref: String): Boolean =
+        synchronized(lock) { shown?.takeIf { it.spec.ref == ref }?.isChimeWanted == true }
 
     override fun onPlayTapped() {
         var handler: (() -> Unit)? = null
@@ -238,7 +250,7 @@ class Notifier internal constructor(
         cancelShownTimersLocked()
         val id = ++presentationId
         val view = buildViewLocked(spec, id)
-        shown = ShownStrip(spec, spec.key, view)
+        shown = ShownStrip(spec, spec.key, view, isChimeWanted = spec.chime && !gate.isChimeHeld())
         pushViewLocked(view)
     }
 
@@ -274,7 +286,7 @@ class Notifier internal constructor(
             expiryTimer = if (totalMs > 0L) scheduler.schedule(remainingMs) { onExpired(id) } else null
             armRefreshLocked(id)
             StripSurfaces.publish(current.spec.visibleEntry())
-            playChime = current.spec.chime && !gate.isChimeHeld()
+            playChime = current.isChimeWanted
             if (playChime && current.spec.throttleChime) {
                 val last = lastGroupChimeAtMs[current.key]
                 if (last != null && nowMs - last < GROUP_CHIME_MIN_INTERVAL_MS) {
@@ -408,6 +420,7 @@ class Notifier internal constructor(
         val spec: StripSpec,
         val key: String,
         var view: StripView,
+        val isChimeWanted: Boolean,
     ) {
         var attached: Boolean = false
     }

@@ -7,6 +7,7 @@ import com.bydmate.app.phonelink.protocol.ContractNames
 import com.bydmate.app.phonelink.protocol.FrameReader
 import com.bydmate.app.phonelink.protocol.FrameWriter
 import com.bydmate.app.phonelink.protocol.LinkClock
+import com.bydmate.app.phonelink.protocol.Limits
 import com.bydmate.app.phonelink.protocol.LinkCrypto
 import com.bydmate.app.phonelink.protocol.Lp14Vectors
 import com.bydmate.app.phonelink.protocol.P256
@@ -64,7 +65,8 @@ class LinkPairingManagerTest {
         }
     }
 
-    private enum class PumpMode { NORMAL, PHONE_CONFIRMS_FIRST, WITHHOLD_FIRST }
+    /** LAST_MOMENT: the clock stands 1 ms before the running phase's deadline when each reply arrives. */
+    private enum class PumpMode { NORMAL, PHONE_CONFIRMS_FIRST, WITHHOLD_FIRST, LAST_MOMENT }
 
     private inner class Harness(
         val mode: PumpMode = PumpMode.NORMAL,
@@ -85,6 +87,8 @@ class LinkPairingManagerTest {
 
         @Volatile
         var storedPhoneName: String? = null
+
+        val framesAtPhone = AtomicInteger(0)
 
         val connectionManager = mockk<LinkConnectionManager>(relaxed = true)
         val pairingStore = mockk<LinkPairingStore>(relaxed = true)
@@ -132,6 +136,7 @@ class LinkPairingManagerTest {
                     val body = reader.readPlainFrame() ?: break
                     val withhold = first && mode == PumpMode.WITHHOLD_FIRST
                     first = false
+                    framesAtPhone.incrementAndGet()
                     if (!withhold) replyToFrame(writer, body)
                 }
             } catch (@Suppress("SwallowedException") e: Exception) {
@@ -142,6 +147,14 @@ class LinkPairingManagerTest {
         private fun replyToFrame(writer: FrameWriter, body: ByteArray) {
             val type = StrictJson.parseObject(body).requireString(ContractNames.F_T)
             val reply = fake.onPlainBody(body) ?: return
+            if (mode == PumpMode.LAST_MOMENT) {
+                val phaseMs = if (type == ContractNames.T_PAIR_CONFIRM) {
+                    Limits.PAIR_PEER_CONFIRM_TIMEOUT_MS
+                } else {
+                    Limits.PAIR_STEP_TIMEOUT_MS
+                }
+                nowMs += phaseMs - 1
+            }
             writer.writePlainFrame(reply)
             if (mode == PumpMode.PHONE_CONFIRMS_FIRST && type == ContractNames.T_PAIR_KEY) {
                 writer.writePlainFrame(phoneConfirmBody(body))
@@ -253,6 +266,43 @@ class LinkPairingManagerTest {
             }
             assertTrue(harness.completedWith.isEmpty())
             assertEquals(null, harness.storedPhoneId)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun `frames that arrive 1 ms before each phase deadline still complete the pairing`() {
+        val harness = Harness(mode = PumpMode.LAST_MOMENT)
+        try {
+            harness.manager.start(device)
+            harness.awaitShowCode()
+
+            harness.manager.confirm()
+
+            harness.awaitState("Paired with last-moment frames") {
+                harness.manager.state.value == LinkPairingState.Paired(Lp14Vectors.PHONE_NAME)
+            }
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun `a silent phone ends the step at its deadline and closes the pending read`() {
+        val harness = Harness(mode = PumpMode.WITHHOLD_FIRST)
+        try {
+            harness.manager.start(device)
+            harness.awaitState("pair_start at the phone") { harness.framesAtPhone.get() == 1 }
+
+            harness.nowMs += Limits.PAIR_STEP_TIMEOUT_MS
+
+            harness.awaitState("Failed CANCELLED after the step timeout") {
+                harness.manager.state.value == LinkPairingState.Failed(LinkPairingFailureReason.CANCELLED)
+            }
+            harness.awaitState("connection closed") { harness.transport.closed }
+            harness.awaitState("pairing lock released") { harness.endPairingCount.get() == 1 }
+            assertTrue(harness.completedWith.isEmpty())
         } finally {
             harness.close()
         }

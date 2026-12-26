@@ -16,6 +16,7 @@ import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.entities.Provenance
 import com.bydmate.app.assistant.ports.CONTACTS_LOADING_HINT
+import com.bydmate.app.assistant.ports.CONTACTS_UNAVAILABLE_HINT
 import com.bydmate.app.assistant.ports.ContactDetailsOutcome
 import com.bydmate.app.assistant.ports.ContactDetailsRecord
 import com.bydmate.app.assistant.ports.ContactMatch
@@ -105,6 +106,8 @@ enum class CallStatus {
  * denied permission falls through to places; a denied permission stays an honest
  * `permission_denied`. The discarded contacts failure is recorded in the agent trace
  * (`call-contacts-fallthrough`, with its lookup stage and reason) before the place search runs.
+ * When the phone's contacts were unavailable, a place search that matches nothing or fails answers
+ * `unavailable` with the contacts hint, never `not_found`.
  * Repeated lookups for the same contact lookup key or place provider id
  * reuse the stored entity and its ref, so a confirmation retry by name targets the ref the
  * question staged. A contact summary upgrades its numbers within
@@ -200,7 +203,8 @@ class CallTool @Inject constructor(
      * permission. A denied permission is always `permission_denied`, and a contact-only lookup
      * (`kind == contact`) reports every failure with its outcome-specific hint. A phonebook that
      * was still loading at the search deadline is always `contacts_loading` with the loading
-     * hint, never a place fallthrough.
+     * hint, never a place fallthrough. An open lookup with unavailable phone contacts runs the
+     * place search here, so that a miss there still reports the contacts.
      */
     private suspend fun searchContacts(
         name: String,
@@ -213,8 +217,14 @@ class CallTool @Inject constructor(
         val deadlineMs = System.currentTimeMillis() +
             (budgetMs - AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS).coerceAtLeast(1L)
         return when (val outcome = contacts.search(name, MAX_MATCHES, deadlineMs)) {
-            is ContactSearchOutcome.Failure ->
-                contactFailureOrFallThrough(outcome.reason, kind, CONTACT_STAGE_SEARCH)
+            is ContactSearchOutcome.Failure -> {
+                val failure = contactFailureOrFallThrough(outcome.reason, kind, CONTACT_STAGE_SEARCH)
+                if (failure == null && outcome.reason == PortFailure.UNAVAILABLE) {
+                    searchPlaces(name, scope, ctx, onNoPlace = contactFailure(outcome.reason))
+                } else {
+                    failure
+                }
+            }
             is ContactSearchOutcome.Matches -> contactsMatched(outcome, kind, number, scope, ctx)
             ContactSearchOutcome.Loading ->
                 ToolResult.fail(CallStatus.CONTACTS_LOADING, hint = CONTACTS_LOADING_HINT)
@@ -294,11 +304,21 @@ class CallTool @Inject constructor(
         return entity
     }
 
-    private suspend fun searchPlaces(name: String, scope: CapabilityScope, ctx: ToolContext): ToolResult {
+    /** Calls the place matching [name]; [onNoPlace] replaces the miss or failure answer when given. */
+    private suspend fun searchPlaces(
+        name: String,
+        scope: CapabilityScope,
+        ctx: ToolContext,
+        onNoPlace: ToolResult? = null,
+    ): ToolResult {
         val request = PlaceSearchRequest(query = name, near = PlaceNear.HERE, limit = MAX_MATCHES)
         return when (val outcome = places.search(request)) {
-            is PlaceSearchOutcome.Failure -> placeFailure(outcome.reason)
-            is PlaceSearchOutcome.Matches -> placesMatched(outcome, scope, ctx)
+            is PlaceSearchOutcome.Failure -> onNoPlace ?: placeFailure(outcome.reason)
+            is PlaceSearchOutcome.Matches -> if (outcome.places.isEmpty()) {
+                onNoPlace ?: notFound()
+            } else {
+                placesMatched(outcome, scope, ctx)
+            }
         }
     }
 
@@ -308,7 +328,6 @@ class CallTool @Inject constructor(
         ctx: ToolContext,
     ): ToolResult {
         val records = outcome.places.take(MAX_MATCHES)
-        if (records.isEmpty()) return notFound()
         if (records.size > 1) {
             val entities = records.map { record -> registerPlace(record, EntityLevel.SUMMARY, outcome.backend, scope) }
             return ToolResult.ok(
@@ -551,7 +570,7 @@ class CallTool @Inject constructor(
         PortFailure.NOT_FOUND -> notFound()
         PortFailure.PERMISSION_DENIED -> ToolResult.fail(CallStatus.PERMISSION_DENIED, hint = CONTACTS_PERMISSION_HINT)
         PortFailure.TIMEOUT -> ToolResult.fail(CallStatus.TIMEOUT, hint = CONTACTS_UNREADABLE_HINT)
-        PortFailure.UNAVAILABLE -> ToolResult.fail(CallStatus.UNAVAILABLE, hint = CONTACTS_UNREADABLE_HINT)
+        PortFailure.UNAVAILABLE -> ToolResult.fail(CallStatus.UNAVAILABLE, hint = CONTACTS_UNAVAILABLE_HINT)
         else -> ToolResult.fail(CallStatus.FAILED, hint = CONTACTS_UNREADABLE_HINT)
     }
 

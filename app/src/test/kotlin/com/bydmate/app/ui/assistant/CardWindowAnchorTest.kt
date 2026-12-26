@@ -44,15 +44,17 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDisplay
 import org.robolectric.shadows.ShadowSettings
 
 /**
  * A6 anchor retention of [CardWindow]: the last non-null overlay geometry is kept when the
  * voice overlay hides (`onAnchor(null)` at session end), so a card lives for its Card time
- * after the voice session ends instead of being dismissed with the overlay. `showCard`
- * returns false — and attaches nothing — when a precondition fails synchronously (no anchor
- * known, no room below the anchor, or the overlay permission is missing), so the Stage
- * reports the card `Dropped(NOT_SHOWN)` instead of `Shown`.
+ * after the voice session ends instead of being dismissed with the overlay. Before the overlay
+ * was ever shown a card is placed against the bare screen. `showCard` returns false — and
+ * attaches nothing — when a precondition fails synchronously (no room below the anchor, or the
+ * overlay permission is missing), so the Stage reports the card `Dropped(NOT_SHOWN)` instead of
+ * `Shown`.
  *
  * The window manager is a recording proxy (the ConfirmOverlayManagerLeaseTest pattern):
  * `addView` calls are counted and swallowed (or made to throw when configured), and every
@@ -157,11 +159,23 @@ class CardWindowAnchorTest {
     )
 
     @Test
-    fun `showCard without any anchor returns false and attaches nothing`() {
+    @Config(qualifiers = "w1280dp-h800dp-mdpi")
+    fun `a card without any anchor shows below the top inset and moves to the overlay once it reports`() {
+        // A 24 px status bar and a 24 px navigation bar around the 800 px usable screen.
+        shadowOf(ShadowDisplay.getDefaultDisplay()).setRealHeight(848)
         val window = CardWindow(context)
 
-        assertFalse(window.showCard(entityCard(), countdown()) {})
-        assertEquals(0, addViewCalls.get())
+        assertTrue(window.showCard(entityCard("k1"), countdown()) { surfaceEvents += it })
+
+        assertEquals(listOf(CardSurfaceEvent.Attached("k1")), surfaceEvents.toList())
+        assertEquals("side margin", 16, capturedParams.get()?.x)
+        assertEquals("status bar plus margin", 40, capturedParams.get()?.y)
+
+        window.onAnchor(measuredAnchor)
+
+        assertEquals(16, capturedParams.get()?.x)
+        assertEquals(458, capturedParams.get()?.y)
+        assertEquals("moved, not re-attached", 1, addViewCalls.get())
     }
 
     @Test
@@ -529,8 +543,9 @@ class CardWindowAnchorTest {
 }
 
 /*
- * Logic Verified: CardWindow.showCard returns false without attaching when no anchor is
- * known, when the anchor leaves no room, and when the overlay permission is missing;
+ * Logic Verified: without any anchor CardWindow shows the card below the top inset and moves
+ * it on the first overlay geometry; showCard returns false without attaching when the anchor
+ * leaves no room and when the overlay permission is missing;
  * onAnchor(null) keeps the last non-null anchor (a card still shows after the overlay
  * hides) and never dismisses an attached window (a later show reuses it); the surface
  * callback reports Attached on a successful show, stays silent on an inline attach

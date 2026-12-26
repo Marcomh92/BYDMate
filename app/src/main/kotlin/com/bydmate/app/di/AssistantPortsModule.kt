@@ -64,6 +64,7 @@ import com.bydmate.app.assistant.services.VehicleService
 import com.bydmate.app.assistant.services.WeatherService
 import com.bydmate.app.assistant.services.WebSearchService
 import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
+import com.bydmate.app.data.automation.SplitRestorer
 import com.bydmate.app.data.repository.PlaceRepository
 import com.bydmate.app.split.SplitSessionManager
 import com.bydmate.app.util.AppStrings
@@ -322,6 +323,7 @@ abstract class AssistantPortsModule {
             splitSession: SplitSessionManager,
             settings: AssistantSettings,
             planLock: RoutePlanLock,
+            splitRestorer: SplitRestorer,
         ): RouteStarter = RouteStarter(
             context = context.applicationContext,
             resolver = resolver,
@@ -340,6 +342,7 @@ abstract class AssistantPortsModule {
             googleMultistopMode = settings::googleMultistopMode,
             navigatorId = resolver::chosen,
             planLock = planLock,
+            splitRestorer = splitRestorer,
         )
 
         /** [RouteStatusPort] watching the active route in the application scope for the route-end event. */

@@ -15,7 +15,8 @@ import kotlin.concurrent.withLock
  *   interrupt, so the bound keeps a stuck PBAP connect from wedging the link for the process
  *   lifetime (after the wait the link proceeds; the two services use different UUIDs on the
  *   phone);
- * - a PBAP connect waits while the link is connecting, at most [pbapWaitForLinkMs];
+ * - a PBAP connect waits while the link is connecting or waiting to connect, at most
+ *   [pbapWaitForLinkMs], so repeated phonebook attempts cannot keep the link waiting;
  * - once channels are open they may coexist: a permit covers channel setup only, not the open
  *   channel;
  * - permits are counted per side, so the exclusion lasts until the last setup of that side
@@ -34,6 +35,7 @@ class BtChannelArbiter(
     private val stateChanged = lock.newCondition()
     private var linkSetups = 0
     private var pbapSetups = 0
+    private var waitingLinkSetups = 0
 
     /**
      * A permit for link channel setup; waits for a running link setup and for a PBAP connect,
@@ -42,21 +44,30 @@ class BtChannelArbiter(
     fun acquireLinkSetup(): AutoCloseable {
         val deadline = monotonicMs() + linkWaitForPbapMs
         lock.withLock {
-            while (linkSetups > 0 || pbapSetups > 0) {
-                val remaining = deadline - monotonicMs()
-                if (remaining <= 0L) break
-                stateChanged.await(remaining, TimeUnit.MILLISECONDS)
+            waitingLinkSetups++
+            try {
+                while (linkSetups > 0 || pbapSetups > 0) {
+                    val remaining = deadline - monotonicMs()
+                    if (remaining <= 0L) break
+                    stateChanged.await(remaining, TimeUnit.MILLISECONDS)
+                }
+                linkSetups++
+            } finally {
+                waitingLinkSetups--
+                stateChanged.signalAll()
             }
-            linkSetups++
         }
         return Permit { releaseLinkSetup() }
     }
 
-    /** A permit for PBAP channel setup; waits while the link is connecting, at most [pbapWaitForLinkMs]. */
+    /**
+     * A permit for PBAP channel setup; waits while the link is connecting or waiting to connect,
+     * at most [pbapWaitForLinkMs].
+     */
     fun acquirePbapSetup(): AutoCloseable {
         val deadline = monotonicMs() + pbapWaitForLinkMs
         lock.withLock {
-            while (linkSetups > 0) {
+            while (linkSetups > 0 || waitingLinkSetups > 0) {
                 val remaining = deadline - monotonicMs()
                 if (remaining <= 0L) break
                 stateChanged.await(remaining, TimeUnit.MILLISECONDS)

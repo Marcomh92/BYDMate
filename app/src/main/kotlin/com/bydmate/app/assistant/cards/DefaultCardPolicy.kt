@@ -60,7 +60,8 @@ data class DefaultCardInput(
  * - `multiple` returns a list of the first four matches titled with [CardTextProvider.whichOneTitle].
  * - `events` (calendar) returns an agenda list; `calls` a call-log list (`Anna` over
  *   `Missed · 14:05 · ×2`); `messages` a thread list (`Anna · WhatsApp` over `2 new · 14:05`);
- *   `reminders` a reminders list; `read_aloud` and `text` the message card of their thread ref.
+ *   `reminders` a reminders list; `text` the message card of its thread ref. `read_aloud` gets
+ *   none: the read-out shows its own message card with the full text.
  *   A list needs at least two rows to validate; fewer falls through.
  * - When no lookup card applies, a completed `vehicle_status` result with a `battery` or
  *   `charging` topic and no later successful action gets the harness battery info card:
@@ -97,7 +98,7 @@ class DefaultCardPolicy(
                     STATUS_SAVED -> savedCard(lookup, entities, stager)
                     STATUS_EVENTS, STATUS_CALLS, STATUS_MESSAGES, STATUS_REMINDERS ->
                         linkListCard(lookup, entities, stager)
-                    STATUS_READ_ALOUD, STATUS_TEXT -> messageCard(lookup, entities, stager)
+                    STATUS_TEXT -> messageCard(lookup, entities, stager)
                     else -> null
                 }
                 if (card != null) return card
@@ -157,7 +158,7 @@ class DefaultCardPolicy(
     }
 
     /**
-     * The message card (`show_card{t}` equivalent) of a `read_aloud` or `text` thread result
+     * The message card (`show_card{t}` equivalent) of a `text` thread result
      * (Section 4.12): the result must carry the thread's top-level `ref` (P11-U2), which
      * [LookupPayload.foundRef] reads when no nested entity object is present.
      */
@@ -274,6 +275,7 @@ private fun CardSpec.withId(id: String): CardSpec = when (this) {
     is ListCard -> copy(id = id)
     is InfoCard -> copy(id = id)
     is ConfirmationCard -> copy(id = id)
+    is MessageCard -> copy(id = id)
 }
 
 private val LOOKUP_TOOLS = setOf("place_details", "find_chargers", "contact_details", "get_weather")
@@ -303,7 +305,6 @@ private const val STATUS_EVENTS = "events"
 private const val STATUS_CALLS = "calls"
 private const val STATUS_MESSAGES = "messages"
 private const val STATUS_REMINDERS = "reminders"
-private const val STATUS_READ_ALOUD = "read_aloud"
 private const val STATUS_TEXT = "text"
 private const val TOOL_VEHICLE_STATUS = "vehicle_status"
 private const val TOOL_CALENDAR = "calendar"

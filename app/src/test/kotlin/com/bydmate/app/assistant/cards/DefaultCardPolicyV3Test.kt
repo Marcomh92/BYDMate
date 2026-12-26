@@ -230,6 +230,24 @@ class DefaultCardPolicyV3Test {
     }
 
     @Test
+    fun `read aloud yields no default card beside the message card`() = runTest {
+        val card = DefaultCardPolicy().cardFor(
+            input(
+                event = TurnToolEvent(
+                    "messages",
+                    ok = true,
+                    status = "read_aloud",
+                    resultJson = """{"ok":true,"status":"read_aloud","ref":"t1"}""",
+                ),
+            ),
+            storeOf(thread(1)),
+            stager(),
+        )
+
+        assertEquals(null, card)
+    }
+
+    @Test
     fun `system turns never get a default card for any v3 lookup`() = runTest {
         val policy = DefaultCardPolicy()
         val store = storeOf(event(1), event(2, "Lunch"), thread(1), reminder(1))

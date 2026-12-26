@@ -42,6 +42,8 @@ import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.ImageRefEntry
 import com.bydmate.app.assistant.cards.ImageRefStore
 import com.bydmate.app.assistant.cards.InfoCard
+import com.bydmate.app.assistant.cards.MessageCard
+import com.bydmate.app.assistant.cards.MessageImage
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.ui.theme.BydTheme
@@ -121,7 +123,7 @@ internal object CardImageBudget {
      * [CardDimens.ImageSlotHeight] when the estimated card height without an image plus that tier
      * and one [CardDimens.SectionGap] fits, else [CardDimens.ImageSlotCompactHeight], even when
      * that overflows because the card body scrolls. 0 (no slot) without an image ref or with a
-     * non-positive cap.
+     * non-positive cap. A message card always gets a tier, since its picture may arrive later.
      */
     fun slotHeightDp(
         card: CardSpec,
@@ -129,7 +131,8 @@ internal object CardImageBudget {
         effectiveTextScale: Float,
         maxHeightDp: Float,
     ): Float {
-        if (card.imageRefOrNull().isNullOrBlank() || maxHeightDp <= 0f) return 0f
+        val hasImage = card is MessageCard || !card.imageRefOrNull().isNullOrBlank()
+        if (!hasImage || maxHeightDp <= 0f) return 0f
         val worst = worstCaseHeightDp(card, titleMaxLines, effectiveTextScale)
         val gap = CardDimens.SectionGap.value
         val standard = CardDimens.ImageSlotHeight.value
@@ -253,6 +256,38 @@ internal fun rememberCardImageState(
         state.value = CardImageLoaderHolder.get(context)?.load(ref) ?: CardImageState.Unavailable
     }
     return state
+}
+
+/**
+ * [rememberCardImageState] for the picture of a message card, whose bytes are already in memory:
+ * decoded off the main thread, bounded like any card image and never cached. Null without a
+ * picture or a slot.
+ */
+@Composable
+internal fun rememberPictureState(
+    cardId: String,
+    image: MessageImage?,
+    slotHeightDp: Float,
+): State<CardImageState?> {
+    val hasSlot = image != null && slotHeightDp > 0f
+    val state = remember(cardId, image, slotHeightDp) {
+        mutableStateOf<CardImageState?>(if (hasSlot) CardImageState.Loading else null)
+    }
+    LaunchedEffect(cardId, image, slotHeightDp) {
+        if (!hasSlot || image !is MessageImage.Picture) return@LaunchedEffect
+        state.value = decodePicture(image.bytes)
+    }
+    return state
+}
+
+@Suppress("TooGenericExceptionCaught", "SwallowedException") // decode failures are an unavailable image
+private suspend fun decodePicture(bytes: ByteArray): CardImageState = withContext(Dispatchers.Default) {
+    val bitmap = try {
+        CardImageDecoder.decode(bytes)
+    } catch (ignored: RuntimeException) {
+        null
+    }
+    bitmap?.let { CardImageState.Ready(it, description = null) } ?: CardImageState.Unavailable
 }
 
 /**

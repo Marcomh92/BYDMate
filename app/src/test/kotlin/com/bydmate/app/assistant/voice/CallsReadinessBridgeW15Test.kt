@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.voice
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.fakes.FakeDialerPort
 import com.bydmate.app.assistant.services.BeQuietSink
 import com.bydmate.app.assistant.services.CallControlService
@@ -117,7 +118,7 @@ class CallsReadinessBridgeW15Test {
         handle.fireDrained()
 
         P2Harness.awaitTrue {
-            h.port.openSessionCalls == listOf(ListeningMode.QUESTION to 20_000L)
+            h.port.openSessionCalls == listOf(ListeningMode.QUESTION to AssistantBudgets.answerWindowMs(AssistantBudgets.RING_ANSWER_LISTEN_MS, longWait = true))
         }
         assertEquals(
             "opening the window must not stop speech again to cut the announcement",

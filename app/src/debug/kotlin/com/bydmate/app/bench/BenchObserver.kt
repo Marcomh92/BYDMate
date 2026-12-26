@@ -32,8 +32,8 @@ internal fun describeLink(state: LinkState): String = when (state) {
 }
 
 /**
- * Debug-only bench observer: logs every pairing-state, link-state and notification-strip change
- * as a `BENCH ...` logcat line so the lab script can assert on them without reading message text.
+ * Debug-only bench observer: logs every pairing-state, link-state, notification-strip, card and
+ * listening change as a `BENCH ...` logcat line so the lab script can assert on them without reading message text.
  *
  * Started lazily by the first bench command and lives for the process; it holds no content (the
  * strip line carries only the strip kind and its model-facing ref, never the sender or text).
@@ -73,6 +73,22 @@ internal object BenchObserver {
                 }
                 delay(STRIP_POLL_MS)
             }
+        }
+        scope.launch { logCards(entry, tag) }
+        scope.launch {
+            entry.voiceController().listening.collect { isOpen -> Log.i(tag, "BENCH listening open=$isOpen") }
+        }
+    }
+
+    private suspend fun logCards(entry: BenchEntryPoint, tag: String) {
+        var last: String? = null
+        while (true) {
+            val current = entry.stage().visibleCard()?.let { "${it.kind.wire} ref=${it.ref?.value.orEmpty()} id=${it.id}" }
+            if (current != last) {
+                last = current
+                Log.i(tag, if (current == null) "BENCH card hidden" else "BENCH card shown kind=$current")
+            }
+            delay(STRIP_POLL_MS)
         }
     }
 

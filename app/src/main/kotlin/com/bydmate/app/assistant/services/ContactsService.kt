@@ -6,6 +6,7 @@ import com.bydmate.app.agent.contacts.Contact
 import com.bydmate.app.agent.contacts.ContactPhone
 import com.bydmate.app.agent.contacts.ContactsProvider
 import com.bydmate.app.agent.contacts.ContactsSearchResult
+import com.bydmate.app.agent.contacts.PhonebookUnavailable
 import com.bydmate.app.assistant.core.dialString
 import com.bydmate.app.assistant.entities.Entity
 import com.bydmate.app.assistant.ports.ContactDetailsOutcome
@@ -32,7 +33,8 @@ import kotlinx.coroutines.CancellationException
  * ([ContactPhone.number]), never its matching normal form, so dialing cannot invent or rewrite a
  * country code (D6.2). Names, stored numbers, addresses and photo URIs are handed in full to the
  * tool layer, which masks numbers for the model through `ModelViews`. A missing `READ_CONTACTS`
- * grant maps to [PortFailure.PERMISSION_DENIED], every other provider failure to
+ * grant maps to [PortFailure.PERMISSION_DENIED], a phonebook no phone delivered
+ * ([PhonebookUnavailable]) to [PortFailure.UNAVAILABLE], every other provider failure to
  * [PortFailure.FAILED]; logs carry counts and exception class names only.
  *
  * Link contacts (Section 4.3.5) are routed here by their `link:<contact_id>` lookup key:
@@ -164,7 +166,11 @@ class ContactsService @Inject constructor(
      */
     private fun failureOf(label: String, error: Throwable): PortFailure {
         Log.w(TAG, "$label failed: ${error.javaClass.simpleName}")
-        return if (error is SecurityException) PortFailure.PERMISSION_DENIED else PortFailure.FAILED
+        return when (error) {
+            is SecurityException -> PortFailure.PERMISSION_DENIED
+            is PhonebookUnavailable -> PortFailure.UNAVAILABLE
+            else -> PortFailure.FAILED
+        }
     }
 
     internal companion object {

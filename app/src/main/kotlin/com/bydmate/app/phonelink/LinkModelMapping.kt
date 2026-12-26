@@ -19,6 +19,8 @@ import com.bydmate.app.phonelink.protocol.LinkCalendar
 import com.bydmate.app.phonelink.protocol.LinkContact
 import com.bydmate.app.phonelink.protocol.LinkEvent
 import com.bydmate.app.phonelink.protocol.LinkThread
+import com.bydmate.app.phonelink.protocol.MediaKind
+import com.bydmate.app.phonelink.protocol.MessageMedia
 import com.bydmate.app.phonelink.protocol.RemovedReason
 import com.bydmate.app.phonelink.protocol.RouteKind
 import com.bydmate.app.phonelink.protocol.RouteMatch
@@ -35,7 +37,7 @@ internal fun LinkThread.toPhone(): PhoneMessageThread = PhoneMessageThread(
     appLabel = appLabel,
     group = group,
     title = title,
-    messages = messages.map { PhoneMessage(it.tsMs, it.from, it.text, it.truncated == true) },
+    messages = messages.map { PhoneMessage(it.tsMs, it.from, it.text, it.truncated == true, it.media?.toPhone()) },
     canReply = canReply,
     canMarkRead = canMarkRead,
     sender = sender?.let { PhoneMessageSender(it.name, it.number, it.e164) },
@@ -47,11 +49,29 @@ internal fun PhoneMessageThread.toProtocol(): LinkThread = LinkThread(
     appLabel = appLabel,
     group = group,
     title = title,
-    messages = messages.map { ThreadMessage(it.tsMs, it.from, it.text, if (it.truncated) true else null) },
+    messages = messages.map {
+        ThreadMessage(it.tsMs, it.from, it.text, if (it.truncated) true else null, it.media?.toProtocol())
+    },
     canReply = canReply,
     canMarkRead = canMarkRead,
     sender = sender?.let { ThreadSender(it.name, it.number, it.e164) },
 )
+
+internal fun MessageMedia.toPhone(): PhoneMedia = PhoneMedia(mediaId, kind.toPhone(), mime, durationMs)
+
+internal fun PhoneMedia.toProtocol(): MessageMedia = MessageMedia(mediaId, kind.toProtocol(), mime, durationMs)
+
+internal fun MediaKind.toPhone(): PhoneMediaKind = when (this) {
+    MediaKind.IMAGE -> PhoneMediaKind.IMAGE
+    MediaKind.AUDIO -> PhoneMediaKind.AUDIO
+    MediaKind.OTHER -> PhoneMediaKind.OTHER
+}
+
+internal fun PhoneMediaKind.toProtocol(): MediaKind = when (this) {
+    PhoneMediaKind.IMAGE -> MediaKind.IMAGE
+    PhoneMediaKind.AUDIO -> MediaKind.AUDIO
+    PhoneMediaKind.OTHER -> MediaKind.OTHER
+}
 
 internal fun RemovedReason.toPhone(): PhoneRemovedReason = when (this) {
     RemovedReason.READ -> PhoneRemovedReason.READ

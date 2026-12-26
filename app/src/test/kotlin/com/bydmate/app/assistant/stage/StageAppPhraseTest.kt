@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.stage
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.capabilities.DialMode
 import com.bydmate.app.assistant.capabilities.DialRequest
 import com.bydmate.app.assistant.cards.ConfirmationAction
@@ -34,7 +35,6 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -183,7 +183,9 @@ class StageAppPhraseTest {
         stage.announceAppPhrase("It was not saved.")
         assertEquals("the question window is not talked over", 0, spoken("It was not saved."))
 
-        scheduler.advance(15_000L)
+        scheduler.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.QUESTION_LISTEN_MS, longWait = true) - 1)
+        assertEquals("the whole answer window belongs to the question", 0, spoken("It was not saved."))
+        scheduler.advance(1L)
         assertEquals(1, spoken("It was not saved."))
         assertEquals("closing now would cut the phrase", 0, closes())
         playToEnd()
@@ -252,16 +254,6 @@ class StageAppPhraseTest {
     }
 
     // --- messages L9 and D3 ---
-
-    @Test
-    fun `a read-out that drained without any audio does not count as heard`() {
-        var heard = false
-        stage.announceMessageReadOutOutcome("Anna says: hi", "Anna", onDrained = { heard = true })
-
-        speech.lastHandle().fireDrained()
-
-        assertFalse("its messages must stay unread", heard)
-    }
 
     @Test
     fun `a drained callback runs without the Stage lock held`() {

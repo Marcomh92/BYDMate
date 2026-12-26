@@ -123,12 +123,40 @@ interface TtsEngine {
      */
     fun awaitPlaybackDrained() {}
 
+    /**
+     * Plays [recording] as it is, at normal speed, over the same output route and gain as speech,
+     * superseding current speech. Blocks the caller until it played out, failed or was stopped;
+     * [onAudioStarted] runs once when its first audio is written. The default cannot play
+     * recordings and returns [RecordingPlayback.FAILED].
+     */
+    fun playRecording(recording: VoiceRecording, onAudioStarted: (() -> Unit)? = null): RecordingPlayback =
+        RecordingPlayback.FAILED
+
+    /**
+     * [playRecording] for a caller that may give the recording up from another thread: nothing is
+     * played when [isWanted] is already false, and a [stop] that follows it turning false is never
+     * lost. The caller must make [isWanted] false before it calls [stop].
+     */
+    fun playRecordingIfWanted(
+        recording: VoiceRecording,
+        isWanted: () -> Boolean,
+        onAudioStarted: (() -> Unit)?,
+    ): RecordingPlayback =
+        if (isWanted()) playRecording(recording, onAudioStarted) else RecordingPlayback.SUPERSEDED
+
     /** A speech queue for streamed replies: sentences enqueued one by one play back-to-back
      *  on the same audio track, and [speaking] stays true from the first played sample until
      *  finish() drains the tail. stop() on the engine cancels the whole queue. */
     interface SpeechQueue {
         /** Returns false when the queue is already superseded (stop()/newer speech) or text is blank. */
         fun enqueue(text: String): Boolean
+        /**
+         * Appends [recording] as the whole of the current message, played in queue order without
+         * any synthesis request; call it first or right after [endMessage]. A recording that
+         * cannot be played is reported through [MessageListener.onMessageAudioFailed] and the
+         * queue goes on. Returns false when the queue is superseded or cannot play recordings.
+         */
+        fun enqueueRecording(recording: VoiceRecording): Boolean = false
         /** Signals no more sentences: waits (async, on the tts worker) for playback to drain,
          *  then releases the speaking flag. Must be called exactly once. */
         fun finish()
@@ -163,8 +191,17 @@ interface TtsEngine {
              *  start was delivered. */
             fun onMessageAudioEnd(id: Int) {}
 
+            /** The recording of message [id] could not be played, or not to its end. */
+            fun onMessageAudioFailed(id: Int) {}
+
             /** The queue finished and all of its audio has drained after the last message. */
             fun onDrained() {}
+
+            /**
+             * [TtsEngine.reload] dropped the queue before it drained: no further event follows.
+             * Other stops are the caller's own and are not reported.
+             */
+            fun onInterrupted() {}
         }
 
         /** Installs [listener] for message-level audio events; null clears it. Default no-op.
@@ -244,6 +281,15 @@ internal class SpeechMessageEvents {
         }
     }
 
+    /** Reports a failed recording; unlike [messageEnded] it needs no delivered start. */
+    fun messageFailed(id: Int, isCurrent: () -> Boolean = { true }) {
+        synchronized(deliveryLock) {
+            val target = listener ?: return
+            if (!canDeliver(isCurrent)) return
+            invoke(target) { it.onMessageAudioFailed(id) }
+        }
+    }
+
     fun drained(isCurrent: () -> Boolean = { true }) {
         synchronized(deliveryLock) {
             if (!canDeliver(isCurrent)) return
@@ -255,6 +301,23 @@ internal class SpeechMessageEvents {
 
     private fun canDeliver(isCurrent: () -> Boolean): Boolean =
         !cancelled && !drainedSent && isCurrent()
+
+    /**
+     * Claims the report of a dropped queue as its last event and returns the call that delivers
+     * it, or null when the queue drained, was cancelled or has no listener. The caller delivers
+     * after its teardown, so speech the listener starts is not torn down with the dropped queue.
+     */
+    fun claimInterruption(): (() -> Unit)? {
+        synchronized(deliveryLock) {
+            val target = listener ?: return null
+            if (!canDeliver { true }) return null
+            drainedSent = true
+            return {
+                runCatching { target.onInterrupted() }
+                    .onFailure { Log.w(TAG, "message listener failed: ${it.javaClass.simpleName}") }
+            }
+        }
+    }
 
     fun cancel() {
         cancelled = true
@@ -365,6 +428,20 @@ class ReplyTrackedTtsEngine(private val delegate: TtsEngine) : TtsEngine by dele
         return delegate.playPcmStream(chunks, sampleRate, progress)
     }
 
+    override fun playRecording(recording: VoiceRecording, onAudioStarted: (() -> Unit)?): RecordingPlayback {
+        endReply()
+        return delegate.playRecording(recording, onAudioStarted)
+    }
+
+    override fun playRecordingIfWanted(
+        recording: VoiceRecording,
+        isWanted: () -> Boolean,
+        onAudioStarted: (() -> Unit)?,
+    ): RecordingPlayback {
+        endReply()
+        return delegate.playRecordingIfWanted(recording, isWanted, onAudioStarted)
+    }
+
     override fun stop() {
         endReply()
         delegate.stop()
@@ -387,6 +464,8 @@ class ReplyTrackedTtsEngine(private val delegate: TtsEngine) : TtsEngine by dele
     private inner class ReplyQueue(private val queue: TtsEngine.SpeechQueue) : TtsEngine.SpeechQueue {
         override fun enqueue(text: String): Boolean = queue.enqueue(text)
 
+        override fun enqueueRecording(recording: VoiceRecording): Boolean = queue.enqueueRecording(recording)
+
         override fun finish() = queue.finish()
 
         override suspend fun awaitPlayed() = queue.awaitPlayed()
@@ -405,10 +484,14 @@ class ReplyTrackedTtsEngine(private val delegate: TtsEngine) : TtsEngine by dele
 
                 override fun onMessageAudioEnd(id: Int) = listener.onMessageAudioEnd(id)
 
+                override fun onMessageAudioFailed(id: Int) = listener.onMessageAudioFailed(id)
+
                 override fun onDrained() {
                     endReply(this@ReplyQueue)
                     listener.onDrained()
                 }
+
+                override fun onInterrupted() = listener.onInterrupted()
             }
             queue.setMessageListener(watched)
         }

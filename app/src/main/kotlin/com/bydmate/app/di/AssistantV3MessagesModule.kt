@@ -1,6 +1,7 @@
 package com.bydmate.app.di
 
 import android.content.Context
+import android.os.SystemClock
 import com.bydmate.app.assistant.AssistantEngine
 import com.bydmate.app.assistant.capabilities.messages.MessageProposalHandler
 import com.bydmate.app.assistant.capabilities.messages.MessagesTool
@@ -15,6 +16,7 @@ import com.bydmate.app.assistant.services.MessagesService
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.assistant.tools.Tool
+import com.bydmate.app.assistant.voice.AssistantVoiceBridge
 import com.bydmate.app.phonelink.LinkBackendRouter
 import com.bydmate.app.phonelink.LinkContentGate
 import com.bydmate.app.phonelink.LinkMessagesSource
@@ -76,6 +78,7 @@ object AssistantV3MessagesModule {
         @Named(SCOPE_NAME) scope: CoroutineScope,
         phoneTime: PhoneTimeSource,
         phoneContent: PhoneContentAccess,
+        bridge: Provider<AssistantVoiceBridge>,
     ): MessagesService = MessagesService(
         settings = settings,
         linkMessages = linkMessages,
@@ -87,6 +90,10 @@ object AssistantV3MessagesModule {
         scope = scope,
         phoneTime = phoneTime,
         phoneContent = phoneContent,
+        // Resolved at the first question: the bridge depends on the tools, which need this service.
+        registerAnswers = { answers -> bridge.get().setMessageAnswers(answers) },
+        withdrawQuestion = { bridge.get().withdrawMessageQuestion() },
+        elapsedMs = SystemClock::elapsedRealtime,
     ).also { it.start() }
 
     /** The messages port the tools and proposal handler see, over the singleton service. */

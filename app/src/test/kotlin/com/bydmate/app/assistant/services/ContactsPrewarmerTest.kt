@@ -11,9 +11,11 @@ import android.content.pm.PackageManager
 import android.database.MatrixCursor
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.bydmate.app.agent.contacts.CompositeContactsProvider
 import com.bydmate.app.agent.contacts.Contact
 import com.bydmate.app.agent.contacts.ContactPhone
 import com.bydmate.app.agent.contacts.ContactsLayerOutcome
+import com.bydmate.app.agent.contacts.ContactsSearchResult
 import com.bydmate.app.agent.contacts.PbapContactsSource
 import com.bydmate.app.agent.contacts.VendorContactsSource
 import com.bydmate.app.assistant.core.AssistantBudgets
@@ -49,6 +51,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 /**
  * D1.5 prewarm triggers over the real [PbapContactsSource]/[VendorContactsSource] single-flight
@@ -83,6 +86,8 @@ class ContactsPrewarmerTest {
         var vendorNow = 500_000L
         var pbapNow = 500_000L
         var connected = true
+        var pbapDelivers = true
+        var connectedProfile: Int? = null
 
         // Vendor latch seams (BUG-038 item 4): empty cursor yields a completed empty
         // vendor load; throwing CancellationException surfaces as a Failed outcome.
@@ -145,7 +150,13 @@ class ContactsPrewarmerTest {
             every { bondedDevices } returns setOf(device)
             every { cancelDiscovery() } returns true
             every { getRemoteDevice(any<String>()) } returns device
-            every { getProfileConnectionState(any()) } returns BluetoothProfile.STATE_DISCONNECTED
+            every { getProfileConnectionState(any()) } answers {
+                if (firstArg<Int>() == connectedProfile) {
+                    BluetoothProfile.STATE_CONNECTED
+                } else {
+                    BluetoothProfile.STATE_DISCONNECTED
+                }
+            }
         }
 
         val pbap: PbapContactsSource = PbapContactsSource(
@@ -166,7 +177,10 @@ class ContactsPrewarmerTest {
             }
             obexClientFactory = {
                 mockk {
-                    every { fetchPhonebook(any(), any()) } returns byteArrayOf(1, 2, 3)
+                    every { accessRefused } returns false
+                    every { fetchPhonebook(any(), any()) } answers {
+                        if (pbapDelivers) byteArrayOf(1, 2, 3) else null
+                    }
                 }
             }
             vCardParser = {
@@ -221,6 +235,202 @@ class ContactsPrewarmerTest {
         advanceUntilIdle()
         assertEquals(latchedMessage, 1, f.queries.get())
         assertEquals(2, f.attempts.get())
+    }
+
+    // The owner's case: the app starts while the phone is already connected, so no Bluetooth
+    // event ever arrives; only the head unit's own audio profiles show the connection.
+    @Test
+    fun `app start with a connected phone, a voice session, and the first lookup finds the contact`() = runTest {
+        // BluetoothProfile.A2DP_SINK (11) and HEADSET_CLIENT (16), hidden from the SDK.
+        for (profile in listOf(11, 16)) {
+            val f = Fixture(StandardTestDispatcher(testScheduler))
+            f.connected = false // no ACL connect was seen
+            f.connectedProfile = profile
+            f.vendorReturnsEmpty = true
+
+            f.prewarmer.onSessionListening()
+            advanceUntilIdle()
+            val lookupContext = mockk<Context> {
+                every { checkSelfPermission(any()) } returns PackageManager.PERMISSION_GRANTED
+                every { checkPermission(any(), any(), any()) } returns PackageManager.PERMISSION_GRANTED
+            }
+            val provider = CompositeContactsProvider(
+                lookupContext,
+                mockk {
+                    coEvery { searchWithDeadline(any(), any(), any(), any()) } returns
+                        ContactsSearchResult.Matches(emptyList())
+                },
+                f.vendor,
+                f.pbap,
+                StandardTestDispatcher(testScheduler),
+            ).also { it.nowMs = { testScheduler.currentTime } }
+
+            val result = provider.searchWithDeadline("Anna", 8, false, Long.MAX_VALUE)
+
+            val names = (result as ContactsSearchResult.Matches).contacts.map { it.name }
+            assertEquals("profile $profile", listOf("Anna de Vries"), names)
+            assertEquals("the lookup used the prewarmed phonebook", 1, f.attempts.get())
+        }
+    }
+
+    // -- C-3: retry of a phonebook prewarm that delivered nothing --
+
+    /** One failed phonebook fetch tries both PBAP service ids. */
+    private fun Fixture.failedFetches() = attempts.get() / 2
+
+    /** A fixture whose phone delivers nothing, after the first prewarm has failed. */
+    private fun TestScope.failingFixture(): Fixture {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.pbapDelivers = false
+        f.pbap.nowMs = { f.pbapNow + testScheduler.currentTime }
+        f.prewarmer.onSessionListening()
+        runCurrent()
+        assertEquals(1, f.failedFetches())
+        return f
+    }
+
+    private fun TestScope.advance(ms: Long) {
+        testScheduler.advanceTimeBy(ms)
+        runCurrent()
+    }
+
+    @Test
+    fun `failed phonebook prewarm is retried after 31, 60, 120, 300 and 300 seconds, then given up`() = runTest {
+        val f = failingFixture()
+        var fetches = 1
+        for (delayMs in listOf(31_000L, 60_000L, 120_000L, 300_000L, 300_000L)) {
+            advance(delayMs - 1)
+            assertEquals("before $delayMs", fetches, f.failedFetches())
+            advance(1)
+            assertEquals("at $delayMs", ++fetches, f.failedFetches())
+        }
+
+        advance(3_600_000L)
+
+        assertEquals(6, f.failedFetches())
+    }
+
+    @Test
+    fun `a retry that delivers the phonebook ends the schedule`() = runTest {
+        val f = failingFixture()
+        f.pbapDelivers = true
+        advance(31_000L)
+        val attempts = f.attempts.get()
+
+        advance(3_600_000L)
+
+        assertEquals(3, attempts)
+        assertEquals(attempts, f.attempts.get())
+    }
+
+    @Test
+    fun `retries end when the phone is gone or prewarming is no longer allowed`() = runTest {
+        val changes = listOf<Pair<String, (Fixture) -> Unit>>(
+            "acl disconnect" to { f -> f.pbap.onAclDisconnected?.invoke() },
+            "phone not connected" to { f -> f.connected = false },
+            "permission withdrawn" to { f -> f.contactsPermissionGranted = false },
+            "voice switched off" to { f -> f.gatePrefs.seed(SettingsRepository.KEY_VOICE_ENABLED, false) },
+        )
+        for ((name, change) in changes) {
+            val f = Fixture(StandardTestDispatcher(testScheduler))
+            f.pbapDelivers = false
+            val start = testScheduler.currentTime
+            f.pbap.nowMs = { f.pbapNow + testScheduler.currentTime - start }
+            f.prewarmer.onSessionListening()
+            runCurrent()
+            change(f)
+
+            advance(3_600_000L)
+
+            assertEquals(name, 1, f.failedFetches())
+        }
+    }
+
+    @Test
+    fun `a reconnect replaces the pending retry with a fresh warm-up and schedule`() = runTest {
+        val f = failingFixture()
+        advance(10_000L)
+        f.pbap.onAclConnected?.invoke()
+
+        advance(29_999L)
+        assertEquals("the old retry at 31 s was cancelled", 1, f.failedFetches())
+        advance(1)
+        assertEquals("warm-up 30 s after the reconnect", 2, f.failedFetches())
+        advance(31_000L)
+        assertEquals("the schedule starts over", 3, f.failedFetches())
+    }
+
+    @Test
+    fun `a session during a pending retry does not start a second schedule`() = runTest {
+        val f = failingFixture()
+        advance(30_001L)
+        f.prewarmer.onSessionListening()
+        runCurrent()
+        assertEquals(2, f.failedFetches())
+
+        advance(91_000L - 30_001L)
+
+        assertEquals("only the first schedule's second retry", 3, f.failedFetches())
+    }
+
+    @Test
+    fun `a failed refresh of an expired phonebook is retried too`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.pbap.nowMs = { f.pbapNow + testScheduler.currentTime }
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        f.pbapDelivers = false
+        f.pbapNow += PbapContactsSource.CACHE_TTL_MS + 1
+        f.prewarmer.onSessionListening()
+        runCurrent()
+        val attempts = f.attempts.get()
+
+        advance(31_000L)
+
+        assertEquals(attempts + 2, f.attempts.get())
+    }
+
+    @Test
+    fun `a withdrawn contacts permission drops the kept phonebook`() = runTest {
+        val f = Fixture(StandardTestDispatcher(testScheduler))
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+        assertTrue(f.pbap.hasFreshCache())
+        f.contactsPermissionGranted = false
+
+        f.prewarmer.onSessionListening()
+        advanceUntilIdle()
+
+        assertFalse(f.pbap.hasFreshCache())
+    }
+
+    @Test
+    fun `each skipped prewarm logs its reason and nothing about contacts`() = runTest {
+        val skips = listOf<Pair<String, (Fixture) -> Unit>>(
+            "no_contacts_permission" to { f -> f.contactsPermissionGranted = false },
+            "voice_off" to { f -> f.gatePrefs.seed(SettingsRepository.KEY_VOICE_ENABLED, false) },
+            "assistant_off" to { f -> f.agentEnabledAnswer = false },
+            "no_phone" to { f -> f.connected = false },
+            "fresh_cache" to { f ->
+                f.prewarmer.onSessionListening()
+                advanceUntilIdle()
+            },
+            // A second trigger while the first one's prewarm has not finished.
+            "already_running" to { f -> f.prewarmer.onSessionListening() },
+        )
+        for ((reason, arrange) in skips) {
+            val f = Fixture(StandardTestDispatcher(testScheduler))
+            ShadowLog.clear()
+            arrange(f)
+
+            f.prewarmer.onSessionListening()
+            advanceUntilIdle()
+
+            val lines = ShadowLog.getLogs().map { "${it.tag} ${it.msg}" }
+            assertTrue("$reason missing in $lines", lines.any { it.endsWith("reason=$reason") })
+            val content = listOf("Anna", "31612345678", "AA:00:00")
+            assertTrue("$lines", lines.none { line -> content.any { it in line } })
+        }
     }
 
     @Test

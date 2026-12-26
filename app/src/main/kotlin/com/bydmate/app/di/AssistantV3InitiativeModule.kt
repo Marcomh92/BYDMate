@@ -236,7 +236,7 @@ private const val CAR_SIGNALS_SCOPE_NAME = "carSignalsFeed"
                 InitiativeHoldInputs(
                     voiceSessionActive = voice.isSessionOpen || voice.driverSpeaking.value ||
                         voiceState is VoiceUiState.Listening || voiceState is VoiceUiState.Thinking ||
-                        stage.isSpeaking(),
+                        stage.isSpeaking() || deliverer.isDriverTurnRunning,
                     callActive = callState.current().busy,
                     navigationPromptPlaying = audio.navigationPromptSignal().playing,
                     maneuverDistanceMeters = if (nav.active && nav.distanceMeters > 0) nav.distanceMeters else null,

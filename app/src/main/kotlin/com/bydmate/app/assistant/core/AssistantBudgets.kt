@@ -96,8 +96,22 @@ object AssistantBudgets {
     /** Listening after an incoming call's answer prompt (the ringing window, Section 4.7.3). */
     const val RING_ANSWER_LISTEN_MS = 20_000L
 
-    /** Upper bound of one listening window (the ASR auto-stop). */
-    const val MAX_LISTEN_MS = 30_000L
+    /** Listening while a list or confirmation card is visible. */
+    const val CARD_LISTEN_MS = 30_000L
+
+    /** Factor on the question windows while `assistant_question_long_wait` is on. */
+    private const val LONG_ANSWER_WAIT_FACTOR = 2
+
+    /** Upper bound of one listening window: the longest question window, a card's with the long wait. */
+    const val MAX_LISTEN_MS = CARD_LISTEN_MS * LONG_ANSWER_WAIT_FACTOR
+
+    /**
+     * How long an answer to an assistant question is waited for: [baseMs], one of
+     * [QUESTION_LISTEN_MS], [RING_ANSWER_LISTEN_MS] or [CARD_LISTEN_MS], doubled when [longWait]
+     * (`assistant_question_long_wait`) is on.
+     */
+    fun answerWindowMs(baseMs: Long, longWait: Boolean): Long =
+        if (longWait) baseMs * LONG_ANSWER_WAIT_FACTOR else baseMs
 
     /** Initiative delivery: hold rules are re-checked at this interval (Section 4.8.3). */
     const val INITIATIVE_TICK_MS = 500L
@@ -117,8 +131,11 @@ object AssistantBudgets {
     /** Tail after a navigation prompt ended during which speech still waits (D-2). */
     const val INITIATIVE_NAV_PROMPT_TAIL_MS = 1_000L
 
-    /** Cap of the visible list or confirmation-card hold (Section 4.8.3). */
-    const val INITIATIVE_CARD_HOLD_CAP_MS = 30_000L
+    /**
+     * Cap of the visible list or confirmation-card hold (Section 4.8.3); never shorter than the
+     * longest question window.
+     */
+    const val INITIATIVE_CARD_HOLD_CAP_MS = MAX_LISTEN_MS
 
     /** Maneuver distance below which P2 initiatives wait (Section 4.8.3). */
     const val INITIATIVE_MANEUVER_HOLD_METERS = 200

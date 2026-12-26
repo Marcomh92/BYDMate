@@ -6,10 +6,12 @@ import com.bydmate.app.phonelink.protocol.LinkFrameException
 import java.io.IOException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 
 /**
  * One-frame-at-a-time reader over a transport connection for the plain phase (pairing and
@@ -52,13 +54,21 @@ internal class ConnectionFrameReader(
      * Returns null when the timeout passed before a frame arrived; the pending read stays
      * outstanding and the next call picks up its frame. A timeout that should end the phase must
      * close the connection (the pending read then finishes with [Item.Error]).
+     *
+     * `select` instead of `withTimeoutOrNull { receive() }`: a timeout at the moment of delivery
+     * would drop the received frame there, and the caller would wait forever for a frame that was
+     * already read (pairing stuck on "waiting for phone").
      */
+    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun read(secure: Boolean, timeoutMs: Long): Item? {
         if (!readPending) {
             readPending = true
             requests.trySend(secure)
         }
-        val item = withTimeoutOrNull(timeoutMs) { items.receive() }
+        val item = select<Item?> {
+            items.onReceive { it }
+            onTimeout(timeoutMs) { null }
+        }
         if (item != null) readPending = false
         return item
     }

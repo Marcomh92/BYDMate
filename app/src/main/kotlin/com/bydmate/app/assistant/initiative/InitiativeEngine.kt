@@ -65,8 +65,7 @@ import kotlinx.coroutines.launch
  *
  * **Be quiet (4.8.4):** [setBeQuiet] mutes P2 for the rest of the drive; P1 still shows its
  * card and is spoken only when [speakRemindersWhenQuiet] is on (otherwise its card shows
- * silently through [InitiativeDeliverer.deliver] with `speak = false`; a message read-out is
- * handled silently through its read-out callback).
+ * silently through [InitiativeDeliverer.deliver] with `speak = false`).
  *
  * **Cancellation and re-checks (HAR-04):** [cancelRunningSystemTurn] cancels an in-flight
  * delivery and leaves its item pending; a hold re-checked right before speaking returns the
@@ -161,8 +160,22 @@ class InitiativeEngine(
         data class Cancelled(val reason: String) : DeliveryOutcome
     }
 
+    @Volatile
+    private var holdObserver: HoldObserver? = null
+
+    private class HoldObserver(val isWanted: () -> Boolean, val onSample: (HoldReason?) -> Unit)
+
     init {
         deliverer.attachHoldCheck { item -> currentHoldReason(item) }
+    }
+
+    /**
+     * Reports on every [tick], while [isWanted] is true, what would hold a P1 message item back
+     * right now (null: the assistant is free). Lets a producer follow "busy" without judging it
+     * itself. [onSample] runs on the tick's coroutine with the engine lock released.
+     */
+    fun setHoldObserver(isWanted: () -> Boolean, onSample: (HoldReason?) -> Unit) {
+        holdObserver = HoldObserver(isWanted, onSample)
     }
 
     /**
@@ -309,13 +322,26 @@ class InitiativeEngine(
      * null when it may speak. Used by the deliverer right before speaking (HAR-04) and by
      * callers that need the current hold state.
      */
-    fun currentHoldReason(item: Initiative): String? {
+    fun currentHoldReason(item: Initiative): String? = holdReason(item)?.wire
+
+    private fun holdReason(item: Initiative): HoldReason? {
         val inputs = holdInputs()
         val elapsed = elapsedClock()
         synchronized(lock) {
             updateHoldTimersLocked(inputs, elapsed)
-            return holdReasonLocked(item, inputs, elapsed)?.wire
+            return holdReasonLocked(item, inputs, elapsed)
         }
+    }
+
+    /** Returns true when the observer took a sample, so the hold timers have to be kept. */
+    private fun sampleHoldObserver(): Boolean {
+        val observer = holdObserver ?: return false
+        // The observer is not the engine's code: whatever it throws, the tick loop goes on.
+        return runCatching {
+            val isWanted = observer.isWanted()
+            if (isWanted) observer.onSample(holdReason(HOLD_PROBE))
+            isWanted
+        }.getOrDefault(true)
     }
 
     private fun dropPendingLocked(item: Initiative, reason: String, now: Long) {
@@ -367,10 +393,11 @@ class InitiativeEngine(
      */
     @Suppress("CyclomaticComplexMethod", "LongMethod", "NestedBlockDepth", "ComplexCondition", "LoopWithTooManyJumpStatements") // one evaluation pass
     suspend fun tick(): Initiative? {
+        val isObserved = sampleHoldObserver()
         val queued = synchronized(lock) {
             if (delivering) return null
             if (pending.isEmpty()) {
-                resetHoldTimersLocked()
+                if (!isObserved) resetHoldTimersLocked()
                 return null
             }
             pending.toList()
@@ -538,6 +565,7 @@ class InitiativeEngine(
                 retryAfterMs[item.id] = elapsedClock() + AssistantBudgets.INITIATIVE_DELIVERY_RETRY_MS
             }
             clearQuestionDeliveryLocked(item)
+            item.onFailed?.let { releasesDue += it }
             return false
         }
         val wasLate = item.id in lateIds || result.late
@@ -586,8 +614,7 @@ class InitiativeEngine(
 
     /**
      * Marks P2 muted for the rest of the drive ("Be quiet", Section 4.8.4); P1 reminders still
-     * show their card and are spoken only when "Speak reminders while quiet" is on, and a queued
-     * message read-out is handled silently (marked played and recorded without speech).
+     * show their card and are spoken only when "Speak reminders while quiet" is on.
      */
     fun setBeQuiet() {
         synchronized(lock) { beQuiet = true }
@@ -652,7 +679,7 @@ class InitiativeEngine(
      * Applies a car signal event: [CarSignalEvent.Start] resets the per-drive P2 counters,
      * "be quiet", dedupe history and open question; [CarSignalEvent.Off] marks pending P1
      * reminders as late so their delivery records `delivered late`, drops pending message
-     * read-outs because AV-16 cleared link content at ignition off, and drops optional P2 items
+     * steps because AV-16 cleared link content at ignition off, and drops optional P2 items
      * (HAR-14); [CarSignalEvent.Arrival] drops pending closing-time and destination-weather items.
      */
     fun onSignalEvent(event: CarSignalEvent) {
@@ -676,7 +703,7 @@ class InitiativeEngine(
                     pending
                         .filter { it.priority == InitiativePriority.P1 && it.kind == InitiativeKind.REMINDER }
                         .forEach { lateIds += it.id }
-                    pending.filter { it.readOut != null }.forEach { item ->
+                    pending.filter { it.action != null }.forEach { item ->
                         dropPendingLocked(item, DropReason.IGNITION_OFF, now)
                     }
                     pending.filter { it.priority == InitiativePriority.P2 }.forEach { item ->
@@ -808,12 +835,14 @@ class InitiativeEngine(
         if (failurePaused.contains(item.id)) return HoldReason.DeliveryFailed
         retryAfterMs[item.id]?.let { if (now < it) return HoldReason.DeliveryBackoff }
         item.deferUntilElapsedMs?.let { if (now < it) return HoldReason.Deferred }
-        val voiceHeld = inputs.voiceSessionActive ||
-            voiceFreeAtMs?.let { now - it < AssistantBudgets.INITIATIVE_VOICE_HOLD_MS } == true
-        if (voiceHeld) return HoldReason.VoiceSession
+        // A call before the voice session: a call announced during a question counts as both.
         val callHeld = inputs.callActive ||
             callFreeAtMs?.let { now - it < AssistantBudgets.INITIATIVE_CALL_HOLD_MS } == true
         if (callHeld) return HoldReason.Call
+        val voiceTailHeld = !item.skipsVoiceTail &&
+            voiceFreeAtMs?.let { now - it < AssistantBudgets.INITIATIVE_VOICE_HOLD_MS } == true
+        val voiceHeld = inputs.voiceSessionActive || voiceTailHeld
+        if (voiceHeld) return HoldReason.VoiceSession
         val navigationTailHeld = navPromptLastPlayingAtMs?.let { lastPlayingAt ->
             now - lastPlayingAt in 0 until AssistantBudgets.INITIATIVE_NAV_PROMPT_TAIL_MS
         } == true
@@ -909,6 +938,9 @@ class InitiativeEngine(
         const val GAP_HELD_GRACE_MS = 5 * 60_000L
 
         private const val DEFAULT_GAP_MS = 10 * 60_000L
+
+        /** Stands for any P1 message item when the hold rules are sampled for the observer. */
+        private val HOLD_PROBE = Initiative(id = "hold-probe", kind = InitiativeKind.MESSAGE_READING, text = "")
 
         private val RELEASING_DROP_REASONS = setOf(DropReason.EXPIRED, DropReason.STALE, DropReason.CAR_OFF)
 

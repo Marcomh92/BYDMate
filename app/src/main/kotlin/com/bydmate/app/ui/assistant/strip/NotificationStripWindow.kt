@@ -1,12 +1,10 @@
 package com.bydmate.app.ui.assistant.strip
 
-import android.annotation.SuppressLint
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -15,7 +13,6 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
-import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,14 +29,13 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.ui.assistant.CardDisplayProfile
 import com.bydmate.app.ui.assistant.CardWindow
+import com.bydmate.app.ui.assistant.fallbackOverlayGeometry
 import com.bydmate.app.ui.overlay.ListeningOverlay
 import com.bydmate.app.ui.overlay.OverlayGeometry
 import com.bydmate.app.ui.overlay.OverlayLifecycleOwner
 import com.bydmate.app.ui.overlay.OverlayRect
-import com.bydmate.app.ui.overlay.deriveFallbackInsets
 import com.bydmate.app.ui.theme.BYDMateOverlayTheme
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlin.math.roundToInt
 
 /**
  * Overlay window of the notification strip (Section 4.12): one `TYPE_APPLICATION_OVERLAY` window
@@ -60,7 +56,7 @@ import kotlin.math.roundToInt
  * attached; without the overlay permission or when `addView` fails it reports false and stays
  * hidden. The window never calls [Notifier] except through [listener] on a tap.
  */
-@Suppress("TooManyFunctions") // one small method per window operation: attach, move, poll, insets, placement
+@Suppress("TooManyFunctions") // one small method per window operation: attach, move, poll, placement
 internal class NotificationStripWindow(
     context: Context,
     private val cardWindow: CardWindow,
@@ -174,51 +170,7 @@ internal class NotificationStripWindow(
 
     private fun computeDisplay(): StripDisplay {
         val profile = displayProfileOf(appContext)
-        val insets = displayInsets()
-        val fallback = OverlayGeometry(
-            x = 0,
-            pillBottomY = 0,
-            dialogBottomY = 0,
-            screenHeightPx = profile.heightPx,
-            screenWidthPx = profile.widthPx,
-            density = profile.density,
-            insetTopPx = insets.topPx,
-            insetBottomPx = insets.bottomPx,
-        )
-        return StripDisplay(profile, fallback)
-    }
-
-    /**
-     * System-bar insets of the full display: API 30+ maximum window metrics ignoring visibility
-     * (system bars and cutout); API 29 (minSdk/targetSdk) and the unreadable-metrics fallback
-     * derive them from the real versus app-usable bounds with [deriveFallbackInsets] and the
-     * status-bar height, like the voice overlay's insets.
-     */
-    @Suppress("DEPRECATION") // Display.getMetrics is the API 29-compatible usable-bounds read
-    private fun displayInsets(): StripInsets {
-        val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-        if (windowManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val insets = runCatching {
-                windowManager.maximumWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
-                )
-            }.getOrNull()
-            if (insets != null) return StripInsets(insets.top.coerceAtLeast(0), insets.bottom.coerceAtLeast(0))
-        }
-        val usable = runCatching {
-            val manager = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            val display = manager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching null
-            DisplayMetrics().also { display.getMetrics(it) }
-        }.getOrNull() ?: return StripInsets(0, 0)
-        val real = realDisplayMetrics(appContext)
-        val fallback = deriveFallbackInsets(
-            realWidthPx = real.widthPixels,
-            realHeightPx = real.heightPixels,
-            usableWidthPx = usable.widthPixels,
-            usableHeightPx = usable.heightPixels,
-            statusBarPx = statusBarHeightPx(appContext),
-        )
-        return StripInsets(fallback.topPx, fallback.bottomPx)
+        return StripDisplay(profile, fallbackOverlayGeometry(appContext, profile))
     }
 
     private fun attach(placement: StripPlacement): StripWindowHandle? {
@@ -308,9 +260,6 @@ private data class StripDisplay(
     val fallbackGeometry: OverlayGeometry,
 )
 
-/** System-bar insets of the full display in pixels. */
-private data class StripInsets(val topPx: Int, val bottomPx: Int)
-
 /** Application-overlay window carrying the strip; [destroy] removes the view before the lifecycle owner. */
 private class StripWindowHandle(
     val windowManager: WindowManager,
@@ -386,15 +335,5 @@ private fun realDisplayMetrics(context: Context): DisplayMetrics {
     return if (read) real else fallback
 }
 
-/** Status-bar height in pixels: the framework `status_bar_height` dimension, or [FALLBACK_STATUS_BAR_DP] dp. */
-@SuppressLint("DiscouragedApi") // status_bar_height is not in the public android.R.dimen API
-private fun statusBarHeightPx(context: Context): Int {
-    val resources = context.resources
-    val id = runCatching { resources.getIdentifier("status_bar_height", "dimen", "android") }.getOrDefault(0)
-    val heightPx = if (id > 0) runCatching { resources.getDimensionPixelSize(id) }.getOrNull() else null
-    return heightPx?.takeIf { it > 0 } ?: (FALLBACK_STATUS_BAR_DP * resources.displayMetrics.density).roundToInt()
-}
-
-private const val FALLBACK_STATUS_BAR_DP = 24
 private const val TAG = "NotificationStrip"
 private const val POLL_MS = 100L

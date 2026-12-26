@@ -66,7 +66,27 @@ $script:LabScenarios = [ordered]@{
     'link-lost-call'   = 'the phone app dies during a call: nothing is spoken into it and the link recovers'
     'car-killed'       = 'the car app is killed mid-drive: it reconnects without pairing and still shows messages'
     'phone-killed'     = 'the phone app is killed mid-drive: the car notices, reconnects and still shows messages'
+    'pair-repeat'      = 'pairs LAB_PAIR_COUNT times (default 5) to catch a pairing that hangs now and then'
+    'msg-offer'        = 'a message is offered aloud; "yes" reads it with its card, then "Reply?"'
+    'msg-offer-no'     = 'a message is offered aloud; "no" drops it without a model round'
+    'msg-reply'        = 'the driver dictates a reply; it reaches the messaging app'
+    'msg-long'         = 'a text longer than "Read up to": "Shall I continue?", once yes and once no'
+    'msg-photo'        = 'a photo: the card shows the picture while the message is read'
+    'msg-voice'        = 'a WhatsApp voice message is fetched from the voice notes folder and played'
+    'msg-voice-denied' = 'a voice message without access to the voice notes folder: the car says why'
+    'msg-voice-unsure' = 'two recordings fit one voice message: the car says that it could not find it'
+    'msg-queue'        = 'A writes three times and B once during another request: A, A, A, "Reply?", then B'
+    'msg-play-busy'    = 'Play is tapped while the assistant is busy: the message waits for the answer'
+    'msg-early-yes'    = 'the voice button and "yes" during the question: the message is read at once'
+    'msg-voice-two'    = 'two voice messages of one sender: both are played in order, then one "Reply?"'
+    'msg-switch'       = 'another chat is asked for in between: the question for the rest names the sender'
+    'msg-no-speech'    = 'spoken output off: strip only with Play off, no question, microphone closed'
+    'msg-dutch'        = 'in Dutch: a group photo, and a new message while a long text is read'
+    'msg-before-link'  = 'unread messages from before the link: summary strip, then one chat after the other'
 }
+
+# The message scenarios talk through whole exchanges and drive is a whole trip: a longer default deadline.
+$script:LabMessageTimeoutSec = 300
 
 function Write-LabStep {
     param([string]$Message)
@@ -434,9 +454,11 @@ function Configure-LabDevice {
 # --- UI helpers (uiautomator dump + input tap) ---
 
 function Get-LabUiNodes {
-    param([Parameter(Mandatory)][string]$Serial)
+    # -AllWindows includes overlays (the strip and the card), not only the active window.
+    param([Parameter(Mandatory)][string]$Serial, [switch]$AllWindows)
+    $option = if ($AllWindows) { '--windows ' } else { '' }
     try {
-        $dump = Invoke-AdbShell -Serial $Serial -Command 'uiautomator dump /sdcard/lab_ui.xml' -AllowFail -TimeoutSec 15
+        $dump = Invoke-AdbShell -Serial $Serial -Command "uiautomator dump $option/sdcard/lab_ui.xml" -AllowFail -TimeoutSec 15
     } catch {
         return @()
     }
@@ -511,14 +533,15 @@ function Find-LabUiNode {
         [double]$TimeoutSec = 10,
         [switch]$Scroll,
         [int]$MaxScrolls = 8,
-        [switch]$IncludeDisabled
+        [switch]$IncludeDisabled,
+        [switch]$AllWindows
     )
     $until = (Get-Date).AddSeconds($TimeoutSec)
     if ($script:LabDeadline -and $script:LabDeadline -lt $until) { $until = $script:LabDeadline }
     $nextScrollAt = (Get-Date).AddMilliseconds(700)
     $scrolls = 0
     while ((Get-Date) -lt $until) {
-        $nodes = @(Get-LabUiNodes -Serial $Serial)
+        $nodes = @(Get-LabUiNodes -Serial $Serial -AllWindows:$AllWindows)
         foreach ($node in $nodes) {
             if (-not $node.Visible) { continue }
             if (-not $IncludeDisabled -and -not $node.Enabled) { continue }
@@ -744,6 +767,8 @@ function Set-LabCarPrefs {
         $value = [string]$Values[$key]
         if ($value -eq 'true' -or $value -eq 'false') {
             [void]$builder.AppendLine("    <boolean name=`"$key`" value=`"$value`" />")
+        } elseif ($Values[$key] -is [int]) {
+            [void]$builder.AppendLine("    <int name=`"$key`" value=`"$value`" />")
         } else {
             [void]$builder.AppendLine("    <string name=`"$key`">$value</string>")
         }
@@ -919,7 +944,8 @@ function Resolve-LabScenarioName {
 
 function Invoke-LabScenarioRun {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$DeviceSerial)
-    $timeout = 120
+    $isMessageScenario = $Name -like 'msg-*'
+    $timeout = if ($isMessageScenario -or $Name -eq 'drive') { $script:LabMessageTimeoutSec } elseif ($Name -eq 'pair-repeat') { 7200 } else { 120 }
     if ($env:LAB_SCENARIO_TIMEOUT_S) {
         $parsed = 0
         if ([int]::TryParse($env:LAB_SCENARIO_TIMEOUT_S, [ref]$parsed) -and $parsed -gt 0) { $timeout = $parsed }
@@ -933,6 +959,7 @@ function Invoke-LabScenarioRun {
     $failureRecord = $null
     try {
         Reset-LabDevice -Serial $DeviceSerial
+        if ($isMessageScenario) { . (Join-Path $PSScriptRoot 'messages.ps1') }
         . (Join-Path $PSScriptRoot "scenarios/$Name.ps1")
         $message = [string](Invoke-LabScenario -Serial $DeviceSerial -Deadline $deadline)
         $passed = $true
@@ -940,10 +967,13 @@ function Invoke-LabScenarioRun {
         $message = $_.Exception.Message
         $failureRecord = $_
     } finally {
+        $script:LabDeadline = $null
+        if ($isMessageScenario -and (Get-Command Reset-LabMessages -ErrorAction SilentlyContinue)) {
+            try { Reset-LabMessages -Serial $DeviceSerial -Scenario $Name -IsFailed:(-not $passed) } catch { Write-LabWarn $_.Exception.Message }
+        }
         try {
             Invoke-AdbShell -Serial $DeviceSerial -Command "am force-stop $($script:LabCarPackage); am force-stop $($script:LabPhonePackage)" -AllowFail | Out-Null
         } catch { }
-        $script:LabDeadline = $null
     }
     $elapsed = [Math]::Round($stopwatch.Elapsed.TotalSeconds, 1)
     if ($passed) {
@@ -1050,7 +1080,10 @@ Environment overrides:
                              any device that isn't an emulator is refused)
   LAB_CAR_APK                Car debug APK (default: newest app/build/outputs/apk/debug/*.apk)
   LAB_PHONE_APK              Phone companion debug APK (default: sibling project's debug APK)
-  LAB_SCENARIO_TIMEOUT_S     Per-scenario deadline in seconds (default 120)
+  LAB_SCENARIO_TIMEOUT_S     Per-scenario deadline in seconds (default 120, msg-* and drive 300, pair-repeat 7200)
+  LAB_PAIR_COUNT             Rounds of pair-repeat (default 5)
+  LAB_OUTPUT_DIR             Screenshots, logs and the sender app of the message scenarios
+                             (default .opencode/temp/bench-lab)
   LAB_REINSTALL              Set to 1 to reinstall both APKs on every reset
   LAB_DEBUG                  Set to 1 to print the failure stack trace
   ANDROID_HOME / ANDROID_SDK_ROOT   Android SDK root (else adb from PATH)

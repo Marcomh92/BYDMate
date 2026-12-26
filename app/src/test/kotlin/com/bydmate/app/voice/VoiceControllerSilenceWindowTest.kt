@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import android.content.Context
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.assistant.stage.ListeningMode
@@ -203,4 +204,51 @@ class VoiceControllerSilenceWindowTest {
         advanceVirtualTime(200L)
         assertFalse("the resumed window closes after its full length", controller.listening.value)
     }
-}
+
+    private fun emit(asr: FakeContinuousAsr, event: ContinuousAsrEvent) {
+        asr.events.tryEmit(event)
+        testScheduler.runCurrent()
+    }
+
+    @Test
+    fun `a 60 s answer window is not cut at the 30 s auto-stop`() {
+        val fakeAsr = FakeContinuousAsr()
+        val controller = makeController(fakeAsr, MutableThresholdGate(thresholdMs = 800))
+        startSession(controller, fakeAsr)
+        controller.applyListening(ListeningOutput.Listen(ListeningMode.CARD, AssistantBudgets.MAX_LISTEN_MS))
+        testScheduler.runCurrent()
+
+        advanceVirtualTime(AssistantBudgets.MAX_LISTEN_MS - 1)
+        assertTrue("open until the window ends", controller.listening.value)
+        advanceVirtualTime(1L)
+        assertFalse(controller.listening.value)
+    }
+
+    @Test
+    fun `silence inside a 60 s answer window stops the session only when the window is used up`() {
+        val fakeAsr = FakeContinuousAsr()
+        val controller = makeController(fakeAsr, MutableThresholdGate(thresholdMs = 800))
+        startSession(controller, fakeAsr)
+        controller.applyListening(ListeningOutput.Listen(ListeningMode.CARD, AssistantBudgets.MAX_LISTEN_MS))
+        // The first tick after a window opens only restarts the silence count.
+        emit(fakeAsr, ContinuousAsrEvent.SilenceTick(100L))
+
+        emit(fakeAsr, ContinuousAsrEvent.SilenceTick(100L + 59_999L))
+        assertTrue("59999 ms of silence is inside the window", controller.listening.value)
+        emit(fakeAsr, ContinuousAsrEvent.SilenceTick(100L + 60_000L))
+        assertFalse(controller.listening.value)
+    }
+
+    @Test
+    fun `a short window leaves the 30 s silence auto-stop as it was`() {
+        val fakeAsr = FakeContinuousAsr()
+        val controller = makeController(fakeAsr, MutableThresholdGate(thresholdMs = 800))
+        startSession(controller, fakeAsr)
+        controller.applyListening(ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L))
+        emit(fakeAsr, ContinuousAsrEvent.SilenceTick(100L))
+
+        emit(fakeAsr, ContinuousAsrEvent.SilenceTick(100L + 29_999L))
+        assertTrue(controller.listening.value)
+        emit(fakeAsr, ContinuousAsrEvent.SilenceTick(100L + 30_000L))
+        assertFalse(controller.listening.value)
+    }}

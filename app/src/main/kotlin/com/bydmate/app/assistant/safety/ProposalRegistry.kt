@@ -217,6 +217,9 @@ class ProposalRegistry internal constructor(private val gate: SensitiveActionGat
     /** Ids of v3 proposals whose `presentedTurnId` was anchored to their delivered SYSTEM turn. */
     private val anchoredPresentations = HashSet<String>()
 
+    /** Latest answer window end a proposal can reach, by proposal id. */
+    private val answerDeadlines = HashMap<String, Long>()
+
     /**
      * Registers a staged v3 write [proposal] for presentation in its own turn: assigns the ref
      * `x<n>` (stable once assigned), stores [summary] and the normalized [arguments], marks it
@@ -313,24 +316,65 @@ class ProposalRegistry internal constructor(private val gate: SensitiveActionGat
      * gate's monotonic clock): records the first finish instant as
      * [Proposal.questionFinishedAtElapsedMs] and starts the answer window there (D-5, AV-17 (d)):
      * [Proposal.listeningWindowEndMs] becomes the later of its current value and
-     * [AssistantBudgets.QUESTION_LISTEN_MS] after the finish. A later call cannot move the finish
-     * instant or shorten the window. Ignored for a proposal that is no longer `SHOWN` (already
-     * confirmed, cancelled or settled). Returns the updated proposal, or null when [ref] is
-     * unknown.
+     * [answerWindowMs] after the finish; pass the wait the driver's settings give a question
+     * ([AssistantBudgets.answerWindowMs]). A later call cannot move the finish instant or shorten
+     * the window. Ignored for a proposal that is no longer `SHOWN` (already confirmed, cancelled
+     * or settled). Returns the updated proposal, or null when [ref] is unknown.
      */
-    fun onQuestionFinished(ref: String, atElapsedMs: Long = gate.nowMs()): Proposal? = synchronized(gate) {
+    fun onQuestionFinished(
+        ref: String,
+        atElapsedMs: Long = gate.nowMs(),
+        answerWindowMs: Long = AssistantBudgets.QUESTION_LISTEN_MS,
+    ): Proposal? = synchronized(gate) {
         val proposal = byRefLocked(ref) ?: return@synchronized null
         if (proposal.state != ProposalState.SHOWN) return@synchronized proposal
         val finished = proposal.questionFinishedAtElapsedMs ?: atElapsedMs
         val windowEnd = maxOf(
             proposal.listeningWindowEndMs ?: Long.MIN_VALUE,
-            finished + AssistantBudgets.QUESTION_LISTEN_MS,
+            finished + answerWindowMs,
         )
         val updated = proposal.copy(
             questionFinishedAtElapsedMs = finished,
             listeningWindowEndMs = windowEnd,
         )
         if (updated == proposal) proposal else replaceLocked(updated)
+    }
+
+    /**
+     * Keeps the latest unresolved `SHOWN` v3 proposal [ref] answerable for a microphone window
+     * that was opened or restarted at [atMs] (gate monotonic clock) with [windowMs] left. The
+     * window end only grows, and never past [ANSWER_WAIT_CAP_FACTOR] times the [windowMs] of the
+     * first call, counted from the moment the question was heard. A proposal whose window never
+     * started is left alone; the 5-minute expiry still bounds the answer. Returns the proposal,
+     * or null when it cannot take a window.
+     */
+    fun extendAnswerWindow(ref: String, atMs: Long, windowMs: Long): Proposal? = synchronized(gate) {
+        val proposal = byRefLocked(ref)?.takeIf { it.state == ProposalState.SHOWN } ?: return@synchronized null
+        if (latestUnresolvedLocked()?.id != proposal.id) return@synchronized null
+        val currentEnd = proposal.listeningWindowEndMs ?: return@synchronized null
+        val heardAt = proposal.questionFinishedAtElapsedMs ?: atMs
+        val deadline = answerDeadlines.getOrPut(proposal.id) { heardAt + ANSWER_WAIT_CAP_FACTOR * windowMs }
+        val windowEnd = minOf(atMs + windowMs, deadline)
+        if (windowEnd <= currentEnd) return@synchronized proposal
+        replaceLocked(proposal.copy(listeningWindowEndMs = windowEnd))
+    }
+
+    /**
+     * Ends the answer window of every `SHOWN` v3 proposal before [atMs], because the voice
+     * session it was asked in is over: a spoken answer of a later session is refused. The
+     * proposals stay open, so their card buttons and a typed answer keep working.
+     */
+    fun closeAnswerWindows(atMs: Long = gate.nowMs()) {
+        synchronized(gate) {
+            val asked = gate.records.filter {
+                it.action.isV3Write && it.ref != null && it.state == ProposalState.SHOWN
+            }
+            asked.forEach { proposal ->
+                val windowEnd = minOf(proposal.listeningWindowEndMs ?: Long.MAX_VALUE, atMs - 1)
+                answerDeadlines[proposal.id] = windowEnd
+                replaceLocked(proposal.copy(listeningWindowEndMs = windowEnd))
+            }
+        }
     }
 
     /**
@@ -598,6 +642,7 @@ class ProposalRegistry internal constructor(private val gate: SensitiveActionGat
             nextRef = 1
             inFlight.clear()
             anchoredPresentations.clear()
+            answerDeadlines.clear()
         }
     }
 
@@ -615,6 +660,7 @@ class ProposalRegistry internal constructor(private val gate: SensitiveActionGat
         val ref = refs.entries.firstOrNull { it.value == proposal.id }?.key ?: "x${nextRef++}"
         refs[ref] = proposal.id
         anchoredPresentations -= proposal.id
+        answerDeadlines -= proposal.id
         val contentOrigin = current.contentOrigin.merge(
             proposalContentOrigin(proposal.action, summary, arguments),
         )
@@ -804,6 +850,9 @@ class ProposalRegistry internal constructor(private val gate: SensitiveActionGat
     companion object {
         /** Lifetime of a presented v3 proposal (AV-17 (e)): 5 minutes. */
         const val PROPOSAL_TTL_MS = 300_000L
+
+        /** How many times its answer window a question waits at most when noise restarts it. */
+        const val ANSWER_WAIT_CAP_FACTOR = 2
     }
 }
 

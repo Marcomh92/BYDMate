@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.golden
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.agent.nav.NavigationStateStore
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.capabilities.messages.MessageProposalHandler
@@ -304,7 +305,7 @@ class GoldenProductionReadinessTest {
             val ref = harness.openProposalRef()
 
             awaitQuestionWindow(harness)
-            harness.advance(16_000)
+            harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.QUESTION_LISTEN_MS, longWait = true) + 1_000)
             harness.llm.enqueue { toolCall("confirm", """{"proposal":"$ref"}""") }
             harness.llm.enqueueText("That question has expired.")
             harness.port.say("ja")
@@ -322,6 +323,95 @@ class GoldenProductionReadinessTest {
         } finally {
             harness.close()
         }
+    }
+
+    @Test
+    fun `D5 answer started late in the longer window still confirms`() {
+        val harness = P2Harness().english()
+        try {
+            harness.settings.setCardsEnabled(false)
+            harness.llm.enqueue {
+                toolCall(
+                    "calendar_change",
+                    """{"action":"create","title":"Lunch with Jan","start":"2026-12-22T12:00","duration_min":60,"calendar":"Personal"}""",
+                )
+            }
+            harness.llm.enqueueText("Add lunch with Jan on Tuesday at twelve?")
+            harness.port.say("Add a lunch with Jan on Tuesday at twelve")
+            P2Harness.awaitTrue { harness.speech.allTexts().any { it.contains("Add lunch with Jan") } }
+            val ref = harness.openProposalRef()
+
+            awaitQuestionWindow(harness)
+            harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.QUESTION_LISTEN_MS, longWait = true) - 1_000)
+            harness.llm.enqueue { toolCall("confirm", """{"proposal":"$ref"}""") }
+            harness.port.say("yes")
+
+            P2Harness.awaitTrue { harness.ports.calendarPort.createdDrafts.isNotEmpty() }
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `D5 yes late in the confirmation card window confirms the write`() {
+        val harness = P2Harness().english()
+        try {
+            val ref = askLunchWithCard(harness)
+
+            harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.CARD_LISTEN_MS, longWait = true) - 1_000)
+            harness.llm.enqueue { toolCall("confirm", """{"proposal":"$ref"}""") }
+            harness.port.say("yes")
+
+            P2Harness.awaitTrue { harness.ports.calendarPort.createdDrafts.isNotEmpty() }
+        } finally {
+            harness.close()
+        }
+    }
+
+    // Noise restarts the card window: the proposal must stay answerable as long as the window.
+    @Test
+    fun `D5 yes inside a card window restarted by noise confirms the write`() {
+        val harness = P2Harness().english()
+        try {
+            val ref = askLunchWithCard(harness)
+
+            harness.advance(40_000)
+            harness.port.driverSpeaking.value = true
+            P2Harness.awaitTrue { harness.surface.countdowns.lastOrNull()?.second?.paused == true }
+            harness.port.driverSpeaking.value = false
+            P2Harness.awaitTrue { harness.surface.countdowns.last().second.paused.not() }
+            harness.advance(30_000)
+            assertTrue("the restarted window keeps the card up", harness.surface.hidden.isEmpty())
+            harness.llm.enqueue { toolCall("confirm", """{"proposal":"$ref"}""") }
+            harness.llm.enqueueText("That question has expired.")
+            harness.port.say("yes")
+            P2Harness.awaitTrue {
+                harness.ports.calendarPort.createdDrafts.isNotEmpty() ||
+                    harness.speech.allTexts().contains("That question has expired.")
+            }
+
+            assertEquals(1, harness.ports.calendarPort.createdDrafts.size)
+        } finally {
+            harness.close()
+        }
+    }
+
+    /** Cards on: asks to add a lunch and opens the CARD window; returns the proposal ref. */
+    private fun askLunchWithCard(harness: P2Harness): String {
+        harness.llm.enqueue {
+            toolCall(
+                "calendar_change",
+                """{"action":"create","title":"Lunch with Jan","start":"2026-12-22T12:00","duration_min":60,"calendar":"Personal"}""",
+            )
+        }
+        harness.llm.enqueueText("Add lunch with Jan on Tuesday at twelve?")
+        harness.port.say("Add a lunch with Jan on Tuesday at twelve")
+        P2Harness.awaitTrue { harness.speech.allTexts().any { it.contains("Add lunch with Jan") } }
+        val ref = harness.openProposalRef()
+        harness.speech.lastHandle().fireStart(0)
+        P2Harness.awaitTrue { harness.surface.shownCards.isNotEmpty() }
+        awaitQuestionWindow(harness)
+        return ref
     }
 
     // HAR-02 literal timeline in Dutch (F9): cards off; 5 s model, 8 s question speech,

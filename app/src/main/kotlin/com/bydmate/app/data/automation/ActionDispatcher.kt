@@ -124,6 +124,8 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
     private val splitSessionManager: SplitSessionManager,
     private val appStrings: AppStrings,
     private val telegramReporter: dagger.Lazy<TelegramReporter>,
+    /** Shared with the assistant's route starts; null restores inside the action (tests). */
+    private val splitRestorer: SplitRestorer? = null,
 ) {
     companion object {
         private const val TAG = "ActionDispatcher"
@@ -1519,7 +1521,7 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
             }
 
             override fun text(id: Int, vararg args: Any): String = appStrings.get(id, *args)
-        })
+        }, restorer = splitRestorer)
         return flow.run(go = autoGoRequested(payload), autoGoSupported = autoGoSupported(payload))
     }
 

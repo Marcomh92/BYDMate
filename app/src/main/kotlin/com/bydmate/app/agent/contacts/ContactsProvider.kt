@@ -1,5 +1,6 @@
 package com.bydmate.app.agent.contacts
 
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -88,6 +89,12 @@ sealed interface ContactsSearchResult {
     /** No layer could answer; [error] carries the failure the search failed on. */
     data class Failure(val error: Throwable) : ContactsSearchResult
 }
+
+/**
+ * No phone delivered a phonebook (none could be asked, or the asked one failed), so a name that
+ * matched nothing may still be in it.
+ */
+class PhonebookUnavailable : IOException("phone phonebook unavailable")
 
 /** Outcome of one layered phonebook fetch (`VendorContactsSource`, `PbapContactsSource`). */
 sealed interface ContactsLayerOutcome {

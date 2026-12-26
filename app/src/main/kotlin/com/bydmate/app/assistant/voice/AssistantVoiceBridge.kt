@@ -8,6 +8,8 @@ import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
+import com.bydmate.app.assistant.cards.MessageCard
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ConversationEvents
@@ -21,6 +23,7 @@ import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.PresentationLog
+import com.bydmate.app.assistant.ports.MessageAnswerPort
 import com.bydmate.app.assistant.safety.Proposal
 import com.bydmate.app.assistant.safety.ProposalState
 import com.bydmate.app.assistant.safety.SensitiveActionGate
@@ -115,6 +118,7 @@ class AssistantVoiceBridge @Inject constructor(
     private val surfaceLock = Any()
     private val portLock = Any()
 
+    @Volatile
     private var activeTurn: ActiveTurn? = null
     private var port: VoiceSessionPort? = null
     private var portJobs: List<Job> = emptyList()
@@ -138,12 +142,23 @@ class AssistantVoiceBridge @Inject constructor(
      */
     private var pendingQuestions: List<PendingQuestion> = emptyList()
 
+    /**
+     * v3 question proposals the Stage's latest listening window can answer; their answer windows
+     * grow with that window when it restarts. Replaced by every Stage `Listen`. Guarded by
+     * [surfaceLock].
+     */
+    private var windowQuestions: List<PendingQuestion> = emptyList()
+
     /** Closed-vocabulary matcher of call answers and "be quiet" (Section 4.7.3). */
     private val answerMatcher = AnswerMatcher()
 
     /** Local call-answer handler consulted before a final utterance becomes a turn. */
     @Volatile
     private var callAnswerHandler: CallAnswerHandler = CallAnswerHandler.None
+
+    /** Takes yes/no answers to the message queue's questions; set once it asks its first one. */
+    @Volatile
+    private var messageAnswers: MessageAnswerPort? = null
 
     private val directWindowLock = Any()
 
@@ -239,6 +254,7 @@ class AssistantVoiceBridge @Inject constructor(
 
     init {
         stage.addQuestionUnavailableListener(::onQuestionWindowUnavailable)
+        stage.setListeningRestartedListener(::extendWindowQuestions)
         stage.setMessagePlayInterrupt(::interruptForMessagePlay)
     }
 
@@ -265,6 +281,8 @@ class AssistantVoiceBridge @Inject constructor(
     ) {
         @Volatile
         var discardOutput: Boolean = false
+
+        @Volatile
         var job: Job? = null
     }
 
@@ -479,11 +497,11 @@ class AssistantVoiceBridge @Inject constructor(
      * session. A [ListeningOutput.Close] while no session is open does not mark the flag, so it
      * cannot make the next session's [closeVoiceSession] skip.
      *
-     * A [ListeningOutput.Listen] first anchors any v3 write proposal shown on screen to the
-     * planned microphone window ([anchorShownProposalWindow]) and extends the window of a
-     * proposal delivered as a SYSTEM turn ([anchorSystemProposalWindow]), whatever its listening
-     * mode. Any other output abandons a delivered SYSTEM proposal whose question window never
-     * opened ([onListeningNotOpen]).
+     * A [ListeningOutput.Listen] first extends the window of a proposal delivered as a SYSTEM
+     * turn ([anchorSystemProposalWindow]), then gives every v3 write proposal it can answer the
+     * planned microphone window, whatever its listening mode; their answer windows also follow a
+     * restart of it ([extendWindowQuestions]). Any other output abandons a delivered SYSTEM
+     * proposal whose question window never opened ([onListeningNotOpen]).
      *
      * A [ListeningOutput.Listen] while no voice session is open (a card tap after the session
      * closed) goes through [openAnswerSession] instead; [listeningOpen] then stays null unless a
@@ -514,9 +532,10 @@ class AssistantVoiceBridge @Inject constructor(
         } else if (!forceAnswerSession) {
             // A direct (ringing) window listens for the call only: it is no answer window of a
             // proposal question.
-            finishPendingQuestions()
-            anchorShownProposalWindow(output)
+            val asked = finishPendingQuestions()
             anchorSystemProposalWindow(output)
+            trackWindowQuestions(asked)
+            extendWindowQuestions(output.windowMs)
         }
         val session = synchronized(portLock) { port }
         if (session == null) {
@@ -679,30 +698,6 @@ class AssistantVoiceBridge @Inject constructor(
     }
 
     /**
-     * Anchors the listening window of every v3 write proposal shown on screen to the microphone
-     * window the Stage planned at speech end (AV-17 (d)): the Stage reports its window when the
-     * speech drains, later than the card's show callback, so the deadline set there alone would
-     * end before the microphone window does. The Stage plans [ListeningMode.CARD] while a
-     * confirmation card is visible, [ListeningMode.QUESTION] after a question and
-     * [ListeningMode.FOLLOW_UP] after a statement, so every [Listen] anchors: the gate only
-     * extends an already shown v3 proposal's deadline and never creates one. Never blocks and
-     * never touches [ConversationStore] (called on the Stage thread under its lock).
-     */
-    private fun anchorShownProposalWindow(listen: ListeningOutput.Listen) {
-        val bindings = synchronized(surfaceLock) { confirmations.values.toList() }
-        bindings.forEach { binding ->
-            val card = binding.card
-            if (!card.action.isV3Write) return@forEach
-            binding.gate.anchorListeningWindow(
-                card.action,
-                card.target,
-                binding.gate.nowMs() + listen.windowMs,
-                proposalId = binding.proposal.id,
-            )
-        }
-    }
-
-    /**
      * Finishes the spoken questions of the last forwarded turn when the Stage reports the
      * listening window its speech drain opened (D-5). Each pending v3 proposal becomes presented
      * ([ProposalRegistry.onQuestionPresented], the sole supersession point: the question has now
@@ -712,8 +707,9 @@ class AssistantVoiceBridge @Inject constructor(
      * repeated presentation changes nothing. Called on the Stage thread under its lock, and on a
      * voice barge-in or a new spoken turn ([interruptStage]) so a question cut short still has
      * its answer window; never calls back into the Stage and never touches [ConversationStore].
+     * Returns the questions it finished.
      */
-    private fun finishPendingQuestions() {
+    private fun finishPendingQuestions(): List<PendingQuestion> {
         val questions = synchronized(surfaceLock) {
             val pending = pendingQuestions
             pendingQuestions = emptyList()
@@ -722,9 +718,42 @@ class AssistantVoiceBridge @Inject constructor(
         questions.forEach { question ->
             val atMs = question.gate.nowMs()
             question.gate.registry.onQuestionPresented(question.ref, atMs)
-            question.gate.registry.onQuestionFinished(question.ref, atMs)
+            question.gate.registry.onQuestionFinished(question.ref, atMs, questionAnswerWindowMs())
+        }
+        return questions
+    }
+
+    /**
+     * Keeps the proposals the new listening window can answer: the [asked] questions, the v3
+     * proposals of the bound confirmation cards and a delivered SYSTEM proposal.
+     */
+    private fun trackWindowQuestions(asked: List<PendingQuestion>) {
+        val system = synchronized(systemAnchorLock) {
+            pendingSystemAnchor?.let { PendingQuestion(it.gate, it.ref) }
+        }
+        synchronized(surfaceLock) {
+            val onCards = confirmations.values
+                .filter { it.card.action.isV3Write }
+                .mapNotNull { binding -> binding.proposal.ref?.let { PendingQuestion(binding.gate, it) } }
+            windowQuestions = asked + onCards + listOfNotNull(system)
         }
     }
+
+    /**
+     * Lets the proposals of the open listening window be answered for [windowMs] from now: the
+     * Stage opened that window, or restarted it after driver speech or noise. Called on the Stage
+     * thread under its lock; never calls back into the Stage.
+     */
+    private fun extendWindowQuestions(windowMs: Long) {
+        val questions = synchronized(surfaceLock) { windowQuestions }
+        questions.forEach { question ->
+            question.gate.registry.extendAnswerWindow(question.ref, question.gate.nowMs(), windowMs)
+        }
+    }
+
+    /** How long a spoken question waits for its answer under the current setting. */
+    private fun questionAnswerWindowMs(): Long =
+        AssistantBudgets.answerWindowMs(AssistantBudgets.QUESTION_LISTEN_MS, settings.questionLongWait())
 
     /** Drops the pending question list without finishing anything (interrupted or unopened). */
     private fun clearPendingQuestions() {
@@ -807,7 +836,7 @@ class AssistantVoiceBridge @Inject constructor(
         // delivered SYSTEM turn and start the answer window at the speech-drain instant (D-5).
         pending.gate.registry.onQuestionPresented(pending.ref, atMs)
         pending.gate.anchorSystemProposal(pending.ref, pending.presentedTurnId, atMs + listen.windowMs, atMs)
-        pending.gate.registry.onQuestionFinished(pending.ref, atMs)
+        pending.gate.registry.onQuestionFinished(pending.ref, atMs, questionAnswerWindowMs())
     }
 
     /**
@@ -890,6 +919,38 @@ class AssistantVoiceBridge @Inject constructor(
         callAnswerHandler = handler
     }
 
+    /** True while a turn of the driver runs, also one without a voice session. Lock-free. */
+    val isTurnRunning: Boolean
+        get() = activeTurn?.let { !it.discardOutput && it.job?.isActive != false } == true
+
+    /**
+     * Stops a message question whose chat is gone, with its listening window and the voice
+     * session it holds open. Does nothing while the driver speaks or a turn runs: the session
+     * then belongs to them.
+     */
+    fun withdrawMessageQuestion() {
+        val isDriverSpeaking = synchronized(portLock) { port }?.driverSpeaking?.value == true
+        if (isDriverSpeaking || isTurnRunning) return
+        interruptStage()
+        closeVoiceSession()
+    }
+
+    /** Installs the taker of answers to the message queue's questions. */
+    fun setMessageAnswers(answers: MessageAnswerPort) {
+        messageAnswers = answers
+        answers.attachBridgeLock { Thread.holdsLock(turnLock) }
+        answers.attachSession {
+            voiceSessionToken()?.let { token ->
+                val close = {
+                    val mayClose = !isTurnRunning
+                    if (mayClose) closeVoiceSession(token)
+                    mayClose
+                }
+                close
+            }
+        }
+    }
+
     /**
      * True while the phone rings and the ringing answer path owns utterance routing (plan
      * CLL-02/D-16): the voice controller then skips its local command resolvers so a ringing
@@ -913,7 +974,8 @@ class AssistantVoiceBridge @Inject constructor(
      * otherwise interrupts speech or a running turn and starts a VOICE turn. While the phone
      * rings (D-16) only its ringing vocabulary reaches the handler and every other utterance is
      * ignored without starting a turn (plan CLL-02). Short "be quiet" words are matched only
-     * while a Stage prompt is active (SET-07, CLL-18).
+     * while a Stage prompt is active (SET-07, CLL-18). A yes or no to an open question of the
+     * message queue is applied by the app and starts no turn either.
      */
     private fun onUtterance(text: String) {
         val trimmed = text.trim()
@@ -927,6 +989,7 @@ class AssistantVoiceBridge @Inject constructor(
         // CLL-18); idle single media words such as "stil" or "mute" reach the agent as a turn.
         val intent = answerMatcher.match(language, trimmed, duringPrompt = stage.isPromptActive())
         if (intent != null && callAnswerHandler.handle(intent)) return
+        if (takeMessageAnswer(intent, trimmed)) return
         val voiceGate = armedVoiceGate()
         val startedAtElapsedMs = utteranceStartedAt()
         submitTurn(
@@ -934,6 +997,27 @@ class AssistantVoiceBridge @Inject constructor(
             userLine = trimmed,
             voiceConfirmationGate = voiceGate,
         )
+    }
+
+    /**
+     * Applies [text] as the answer to a message question: stops the question and its window
+     * without arming any confirmation. A "no" also closes the session, so that the next step of
+     * the queue does not wait for the window to run out. Returns false when [text] answers no
+     * such question.
+     */
+    private fun takeMessageAnswer(intent: AnswerIntent?, text: String): Boolean {
+        val isYes = when {
+            intent?.isAffirmative == true -> true
+            intent?.isNegative == true -> false
+            else -> null
+        }
+        val apply = messageAnswers?.claimAnswer(isYes) ?: return false
+        sessionActivity.incrementAndGet()
+        interruptStage()
+        stage.onUserUtterance(text)
+        apply()
+        if (isYes == false) closeVoiceSession()
+        return true
     }
 
     /**
@@ -1026,13 +1110,15 @@ class AssistantVoiceBridge @Inject constructor(
      */
     private fun onBargeIn() {
         sessionActivity.incrementAndGet()
-        interruptStage(finishQuestions = true)
+        val interrupt = { interruptStage(finishQuestions = true) }
+        messageAnswers?.duringBargeIn(interrupt) ?: interrupt()
     }
 
     /**
      * The voice session ended: cancels the running turn, clears the window bookkeeping (turn id
-     * and [listeningOpen], so a later session's close is not deduplicated against this one) and
-     * lets the Stage close its cards and cancel its listening window.
+     * and [listeningOpen], so a later session's close is not deduplicated against this one), ends
+     * the answer windows of shown proposals, so a "yes" in a next session cannot confirm them,
+     * and lets the Stage close its cards and cancel its listening window.
      */
     private fun onSessionEnded() {
         sessionActivity.incrementAndGet()
@@ -1043,6 +1129,8 @@ class AssistantVoiceBridge @Inject constructor(
             releaseSystemProposalAnchor()
             lastForwardedTurnId = null
             synchronized(portLock) { listeningOpen = null }
+            synchronized(surfaceLock) { windowQuestions = emptyList() }
+            store.current()?.gate?.registry?.closeAnswerWindows()
             stage.onSessionEnded()
             replyLookups = null
         }
@@ -1292,7 +1380,7 @@ class AssistantVoiceBridge @Inject constructor(
                 card.rows.mapNotNull { (it as? ListCardRow.Ref)?.ref },
                 turnId,
             )
-            is InfoCard, is ConfirmationCard -> Unit
+            is InfoCard, is ConfirmationCard, is MessageCard -> Unit
         }
     }
 

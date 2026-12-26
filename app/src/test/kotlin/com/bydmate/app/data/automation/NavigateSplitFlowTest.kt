@@ -641,8 +641,8 @@ class NavigateSplitFlowTest {
     }
 
     @Test
-    fun `no deadline keeps a slow restore unbounded`() = runTest {
-        val env = FakeEnv(pair = pair).apply { restoreSuspendMs = 60_000L }
+    fun `no deadline still awaits a slow restore in full`() = runTest {
+        val env = FakeEnv(pair = pair).apply { restoreSuspendMs = 9_000L }
 
         val result = NavigateSplitFlow(env).run(go = false, autoGoSupported = true)
 
@@ -650,7 +650,31 @@ class NavigateSplitFlowTest {
         assertEquals("маршрут построен, сплит восстановлен", result.reason)
         assertEquals(1, env.restores)
         assertFalse(env.log.any { it.contains("restore=timeout") })
-        assertEquals("without a deadline the await takes the restore's full slow duration", 60_000L, testScheduler.currentTime)
+        assertEquals("the await takes the restore's full slow duration", 9_000L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun `no deadline does not wait for a hanging restore forever`() = runTest {
+        val env = FakeEnv(pair = pair).apply { restoreSuspendMs = 60_000L }
+
+        val result = NavigateSplitFlow(env).run(go = false, autoGoSupported = true)
+
+        assertFalse(result.success)
+        assertEquals("сплит не восстановлен: не уложилось в 10000 мс", result.reason)
+        assertEquals(10_000L, testScheduler.currentTime)
+    }
+
+    // A route sent while DiLink still relaunches is lost: the deadline shortens neither wait.
+    @Test
+    fun `the settle and the retry delay are never shortened by the deadline`() = runTest {
+        val env = FakeEnv(pair = pair, sendResult = DispatchResult(false, "x", errorCode = "failed"))
+        val cfg = NavigateSplitFlow.Config(deadlineMs = 100L)
+
+        NavigateSplitFlow(env, cfg).run(go = false, autoGoSupported = true)
+
+        assertEquals("first send after the 750 ms settle", 750L, env.sentAt)
+        assertEquals(2, env.sent)
+        assertEquals("settle plus the 600 ms retry delay", 1_350L, env.elapsed)
     }
 
     // Parent cancellation while the bounded restore is suspended must surface as

@@ -16,6 +16,9 @@ enum class VisibleCardKind(val wire: String) {
 
     /** A system confirmation card staged by the sensitive-action gate. */
     CONFIRMATION("confirmation"),
+
+    /** The message being read aloud; its [VisibleCard.title] is the sender, never message text. */
+    MESSAGE("message"),
 }
 
 /** One row of a visible list card, or one button of a confirmation card: its 1-based [ordinal], [label] and optional entity [ref]. */
@@ -89,14 +92,15 @@ data class VisibleCard(
 
     /**
      * The card's kind tag used in event lines and `<context screen>`: `<kind> <ref>` for an
-     * entity card (`place p2`, or `route` for the reserved route ref), else `list`, `info` or
-     * `confirmation`.
+     * entity card (`place p2`, or `route` for the reserved route ref), `message <ref>` for a
+     * message card with a thread ref, else `list`, `info`, `confirmation` or `message`.
      */
     fun tag(): String = when (kind) {
         VisibleCardKind.ENTITY -> {
             val entity = ref
             if (entity == null || entity.isRoute) "route" else "${entityKindWire(entity.kind)} ${entity.value}"
         }
+        VisibleCardKind.MESSAGE -> listOfNotNull(kind.wire, ref?.value).joinToString(" ")
         else -> kind.wire
     }
 

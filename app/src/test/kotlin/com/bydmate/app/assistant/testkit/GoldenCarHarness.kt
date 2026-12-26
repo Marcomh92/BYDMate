@@ -184,6 +184,8 @@ internal class GoldenCarHarness(
     val wall = FakeClock(startMs = CAR_NOW_MS)
     private val prefs = FakeSharedPreferences()
     val settings: AssistantSettings = AssistantSettings(prefs).apply {
+        // Spoken output on: read-outs and message questions are only spoken then.
+        prefs.edit().putBoolean(com.bydmate.app.data.repository.SettingsRepository.KEY_TTS_ENABLED, true).apply()
         setVoiceLanguage(VoiceLanguage.EN)
         setMessagesEnabled(true)
         setLinkUseMessages(true)
@@ -266,6 +268,10 @@ internal class GoldenCarHarness(
         scope,
         phoneTime,
         phoneContent,
+        // The wiring of AssistantV3MessagesModule: yes/no answers go to the message queue.
+        registerAnswers = { answers -> bridge.setMessageAnswers(answers) },
+        withdrawQuestion = { bridge.withdrawMessageQuestion() },
+        elapsedMs = mono::nowMs,
     )
 
     private val transcriptStore = SessionTranscriptStore(file = null, executor = Executor { it.run() })

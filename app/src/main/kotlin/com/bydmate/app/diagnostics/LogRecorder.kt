@@ -329,9 +329,9 @@ class LogRecorder internal constructor(
         }
         try {
             FileOutputStream(current.file, /* append = */ true).bufferedWriter().use { writer ->
-                writer.write("--- end snapshot ---")
-                writer.newLine()
-                lines.forEach { writer.write(it); writer.newLine() }
+                // LF like the logcat lines of the file; newLine() would follow the host platform.
+                writer.write("--- end snapshot ---\n")
+                lines.forEach { writer.write(it); writer.write("\n") }
             }
         } catch (_: Exception) {}
     }
@@ -621,7 +621,7 @@ class LogRecorder internal constructor(
             // the online TTS backends with their voice catalog, samples and journal.
             "MemoryStore:*", "AutoVoiceDuck:*", "MediaSessionPauser:*", "GoogleMapsA11y:*",
             "BravePlacePoi:*", "GooglePlacesPoi:*", "OverpassPoiClient:*", "PoiBackendResolver:*",
-            "CompositeContacts:*", "PbapContacts:*", "VendorContacts:*",
+            "CompositeContacts:*", "PbapContacts:*", "VendorContacts:*", "ContactsPrewarmer:*",
             "BydBtCallStarter:*", "AndroidCallStarter:*",
             "TtsModelManager:*", "ElevenLabsTts:*", "GoogleAiStudioTts:*", "MiniMaxTts:*",
             "OpenRouterTtsBackend:*", "OnlineVoiceCatalog:*", "RuStressMarker:*", "VoiceSamples:*",

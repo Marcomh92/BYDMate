@@ -544,6 +544,12 @@ object AssistantModule {
             },
             PhoneContentKind.CALENDAR,
         )
+        contentGate?.register(
+            object : LinkContentHolder {
+                override fun clearLinkContent() = stage.withdrawMessageCards()
+            },
+            PhoneContentKind.MESSAGES,
+        )
         return stage
     }
 
@@ -552,7 +558,8 @@ object AssistantModule {
      * whose audio starts primes the shared [SelfEchoFilter] with its text, so the continuous
      * voice session recognizes a captured echo of an assistant reply or app phrase as our own
      * speech. The filter is the same singleton `VoiceController` injects. [VoiceGate] supplies
-     * the "Speak agent replies aloud" toggle, read on every [SpeechSink.start] call.
+     * the "Speak agent replies aloud" toggle, read on every [SpeechSink.start] call. Speech
+     * whose queue the voice engine dropped (a voice change) is ended on the Stage.
      */
     @Provides
     @Singleton
@@ -560,10 +567,12 @@ object AssistantModule {
         tts: TtsEngine,
         echoFilter: SelfEchoFilter,
         gate: VoiceGate,
+        stage: Provider<Stage>,
     ): StageSpeech = SpeechSink(
         tts,
         onSpoken = echoFilter::noteSpoken,
         ttsEnabled = gate::ttsEnabled,
+        onInterrupted = { stage.get().onSpeechDropped() },
     )
 
     /**
@@ -613,7 +622,7 @@ object AssistantModule {
      * The card window as the Stage's [CardSurface]. It installs the lazy tap dispatcher (the
      * runner is resolved on the first tap, after the graph is built), seeds the current overlay
      * anchor before any card can be shown and follows the voice overlay's geometry afterwards;
-     * a card shown before the first anchor is refused and reported as dropped (`not_shown`).
+     * a card shown before the first anchor is placed against the bare screen.
      * This is the single production anchor feed: the card window follows
      * [ListeningOverlay.overlayGeometry] directly.
      */

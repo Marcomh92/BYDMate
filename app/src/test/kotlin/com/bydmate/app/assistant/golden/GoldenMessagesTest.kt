@@ -63,12 +63,16 @@ class GoldenMessagesTest {
         assertTrue(spoken, spoken.contains("SENTINEL-ALPHA see you at seven"))
         // AV-18: the recording speech double drives the Stage's audio-start callback, so the
         // transcript positively holds only the displayed placeholder — never the spoken text.
-        assertEquals(listOf("Anna \u00b7 WhatsApp"), harness.transcript.replyLines)
+        // The spoken offer (O-3) names the sender only; the read-out adds its placeholder.
+        assertEquals(
+            listOf("Message from Anna. Shall I read it?", "Anna \u00b7 WhatsApp"),
+            harness.transcript.replyLines,
+        )
         assertTrue(
             "the user transcript never carries the message text either",
             harness.transcript.userLines.none { it.contains("SENTINEL-ALPHA") },
         )
-        val replyPrompt = harness.submitted.single { it.kind == InitiativeKind.MESSAGE_READING && it.readOut == null }
+        val replyPrompt = harness.submitted.single { it.kind == InitiativeKind.MESSAGE_READING && it.action == null }
         assertEquals("Reply?", replyPrompt.text)
         assertTrue(replyPrompt.asksQuestion)
         assertEquals("t1", replyPrompt.triggerAttributes["ref"])
@@ -321,12 +325,13 @@ class GoldenMessagesTest {
 
         assertTrue(harness.service.readAloud(ref))
 
-        assertEquals(1, harness.speech.localFlags.size)
-        assertTrue(
-            "every read-out start forced the local voice: ${harness.speech.localFlags}",
-            harness.speech.localFlags.all { it },
-        )
         assertTrue(harness.spokenText().contains("SENTINEL-THETA spoken locally only"))
+        assertTrue("the offer named the sender: ${harness.speech.heard}", harness.speech.heard.any { "Anna" in it })
+        assertEquals(
+            "sender or message text on an online voice",
+            emptyList<String>(),
+            harness.speech.heardOnline.filter { "Anna" in it || "SENTINEL-THETA" in it },
+        )
         assertTrue("no LLM request happens for a read-out", fixture.llm.requests.isEmpty())
     }
 

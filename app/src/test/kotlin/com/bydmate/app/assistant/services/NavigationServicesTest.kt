@@ -1448,6 +1448,8 @@ class NavigationServicesTest {
         f.starter.splitActivePair = { pair }
         f.starter.splitExit = { exited = true; true }
         f.starter.splitRestore = { restored = it; true }
+        // The clock follows virtual time, so the deadline and the flow's waits agree.
+        f.starter.nowMs = { NOW_MS + testScheduler.currentTime }
 
         val outcome = f.starter.launch(
             RouteLaunchRequest(
@@ -1459,6 +1461,9 @@ class NavigationServicesTest {
         assertNull("assessment runs after the split flow, within its own budget", outcome.assessment.etaMin)
         assertEquals(1, commands.size)
         assertTrue(exited)
+        // The restore may outlive the call: the restore delay does not fit the 500 ms deadline.
+        testScheduler.advanceTimeBy(2_000L)
+        testScheduler.runCurrent()
         assertEquals(pair, restored)
         assertEquals("post-launch commit still relabels after a split launch", "Home street", f.state.current()?.destination)
     }

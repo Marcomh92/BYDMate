@@ -445,6 +445,20 @@ class SettingsSearchIndexTest {
     }
 
     @Test
+    fun `the longer wait and spoken offer rows are findable and open the page that holds them`() {
+        assertSearchFinds("Wait longer for an answer", "assistant_question_long_wait")
+        assertSearchFinds("Ask aloud whether to read a message", "assistant_messages_offer_aloud")
+        assertEquals(
+            SettingsDestination(SettingsSection.ASSISTANT),
+            entryById("assistant_question_long_wait").destination,
+        )
+        assertEquals(
+            SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES),
+            entryById("assistant_messages_offer_aloud").destination,
+        )
+    }
+
+    @Test
     fun `v3 root entries are findable by their russian titles`() {
         // "Privyazka telefona (phone link)"
         assertSearchFinds(

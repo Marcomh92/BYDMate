@@ -69,6 +69,10 @@ data class StripSpec(
     val onCallBack: (() -> Unit)? = null,
     val onDismiss: (() -> Unit)? = null,
     val onExpire: (() -> Unit)? = null,
+    /** Another thread's notification took this strip's place; it won't expire or take taps. */
+    val onReplaced: (() -> Unit)? = null,
+    /** What `<context screen>` names instead of [sender], for text others wrote (a group title). */
+    val screenSender: String? = null,
     /** True for a group message: the strip chimes at most once a minute (MSG-16). */
     val throttleChime: Boolean = false,
 ) {
@@ -83,7 +87,7 @@ data class StripSpec(
     internal fun visibleEntry(): VisibleStrip = VisibleStrip(
         kind = kind,
         ref = ref?.let(::cleanShortText)?.takeIf { it.isNotEmpty() },
-        sender = ContextSanitizer.maskPhoneNumbers(cleanSender(sender)),
+        sender = ContextSanitizer.maskPhoneNumbers(cleanSender(screenSender ?: sender)),
     )
 
     /** Copy with every third-party text sanitized for display and the screen entry. */
@@ -119,6 +123,8 @@ data class StripSpec(
             onDismiss: (() -> Unit)? = null,
             onExpire: (() -> Unit)? = null,
             throttleChime: Boolean = false,
+            onReplaced: (() -> Unit)? = null,
+            screenSender: String? = null,
         ): StripSpec = StripSpec(
             kind = VisibleStripKind.MESSAGE,
             ref = ref,
@@ -133,6 +139,8 @@ data class StripSpec(
             onDismiss = onDismiss,
             onExpire = onExpire,
             throttleChime = throttleChime,
+            onReplaced = onReplaced,
+            screenSender = screenSender,
         )
 
         /**
@@ -150,6 +158,7 @@ data class StripSpec(
             onPlay: (() -> Unit)? = null,
             onDismiss: (() -> Unit)? = null,
             onExpire: (() -> Unit)? = null,
+            screenSender: String? = null,
         ): StripSpec = StripSpec(
             kind = VisibleStripKind.EARLIER_MESSAGES,
             ref = ref,
@@ -160,6 +169,7 @@ data class StripSpec(
             chime = false,
             onPlay = onPlay,
             onDismiss = onDismiss,
+            screenSender = screenSender,
             onExpire = onExpire,
         )
 

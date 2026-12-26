@@ -26,6 +26,13 @@ class PbapObexClient(
     private val maxPacketSize: Int = DEFAULT_MAX_PACKET_SIZE,
 ) {
 
+    /**
+     * True once the phone answered Unauthorized or Forbidden, which means it does not (or no
+     * longer) share its contacts; a broken or timed-out exchange leaves it false.
+     */
+    var accessRefused: Boolean = false
+        private set
+
     /** Builds the CONNECT request carrying the PBAP Target header. */
     fun connectPacket(maxPacket: Int = maxPacketSize): ByteArray {
         val bounded = maxPacket.coerceIn(MIN_PACKET_SIZE, MAX_PACKET_SIZE)
@@ -91,6 +98,7 @@ class PbapObexClient(
         output.write(connectPacket())
         output.flush()
         val response = readPacket(input) ?: return null
+        noteRefusal(response.code)
         if (response.code != RESPONSE_SUCCESS || response.body.size < 4) return null
         val headers = parseHeaders(response.body, CONNECT_FIXED_HEADER_LENGTH)
         val header = headers.firstOrNull { it.id == CONNECTION_ID_HEADER }?.value
@@ -108,6 +116,7 @@ class PbapObexClient(
             if (collected.size() > MAX_PHONEBOOK_BYTES) return null
             if (response.code == RESPONSE_SUCCESS) return collected.toByteArray()
             if (response.code != RESPONSE_CONTINUE) {
+                noteRefusal(response.code)
                 runCatching { output.write(abortPacket(connectionId)); output.flush() }
                 return null
             }
@@ -115,6 +124,10 @@ class PbapObexClient(
             output.flush()
         }
         return null
+    }
+
+    private fun noteRefusal(code: Int) {
+        if (code == RESPONSE_UNAUTHORIZED || code == RESPONSE_FORBIDDEN) accessRefused = true
     }
 
     private fun appendPayloads(headers: List<ObexHeader>, out: ByteArrayOutputStream) {
@@ -215,6 +228,8 @@ class PbapObexClient(
         const val OPCODE_ABORT = 0xFF
         const val RESPONSE_CONTINUE = 0x90
         const val RESPONSE_SUCCESS = 0xA0
+        private const val RESPONSE_UNAUTHORIZED = 0xC1
+        private const val RESPONSE_FORBIDDEN = 0xC3
         const val VERSION_1_0 = 0x10
 
         const val NAME_HEADER = 0x01

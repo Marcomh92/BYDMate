@@ -54,14 +54,14 @@ import java.util.concurrent.ConcurrentHashMap
  * - the engine's hold check is re-run right before speaking (after a composed round returns,
  *   before the chime or Stage hand-off), and a hold that reappeared returns the item to the
  *   queue with [InitiativeDeliveryResult.requeueReason] instead of speaking it (HAR-04);
- * - a message read-out the Stage cannot speak is settled with [UNSPEAKABLE_READ_OUT_REASON]
- *   instead of blocking or retrying forever (HAR-08).
+ * - an item with an [Initiative.action] is only timed: the action runs once nothing holds it
+ *   back.
  *
  * A delivery counts only when the turn completed with [TurnOutcome.COMPLETED] and the Stage
  * accepted it; a failed or still-running turn never reaches the Stage (so no failure phrase is
  * spoken per retry) and is retried or dropped by the engine's bounded failure policy.
  */
-@Suppress("TooManyFunctions") // one deliverer: turn forwarding, proposal anchoring and read-outs
+@Suppress("TooManyFunctions") // one deliverer: turn forwarding and proposal anchoring
 class SystemTurnDeliverer(
     private val engine: AssistantEngine,
     private val stage: Stage,
@@ -79,7 +79,7 @@ class SystemTurnDeliverer(
         holdCheck = check
     }
 
-    @Suppress("CyclomaticComplexMethod") // linear delivery decision chain: stale, hold, read-out, silent card, turn
+    @Suppress("CyclomaticComplexMethod") // linear delivery decision chain: stale, hold, action, silent card, turn
     override suspend fun deliver(
         initiative: Initiative,
         trace: TurnTrace,
@@ -97,7 +97,10 @@ class SystemTurnDeliverer(
         holdCheck?.invoke(initiative)?.let { reason ->
             return InitiativeDeliveryResult(delivered = false, late = options.late, requeueReason = reason)
         }
-        initiative.readOut?.let { readOut -> return deliverReadOut(initiative, readOut, options) }
+        initiative.action?.let { action ->
+            action()
+            return InitiativeDeliveryResult(delivered = true, late = options.late)
+        }
         if (!options.speak) {
             val card = effective.card
             if (card != null && showSilentCard(effective, card, trace)) {
@@ -188,6 +191,7 @@ class SystemTurnDeliverer(
             return InitiativeDeliveryResult(delivered = false, late = options.late, requeueReason = reason)
         }
         if (shouldChime(effective, options)) runCatching { playChime() }
+        effective.onStarting?.invoke()
         voiceBridge?.onSystemTurnStarting()
         if (anchored) armWindowAnchor(gate, proposalRef, turnId)
         val token = stage.onTurnStarted(TurnOrigin.SYSTEM)
@@ -246,52 +250,6 @@ class SystemTurnDeliverer(
         if (bridge != null) bridge.discardSystemProposal(gate, proposalRef) else gate.registry.abandonShown(proposalRef)
     }
 
-    /**
-     * Delivers a message read-out (Section 4.6.4): an app phrase with a displayed placeholder
-     * (AV-18), never a model turn. A cleared inbox (AV-16) is skipped without speaking and
-     * recorded `dropped` (`stale_read_out`); an empty phrase or a Stage refusal is settled as
-     * `not_speakable` instead of blocking the queue (HAR-08); under "be quiet" the read-out is
-     * handled silently through `onDelivered(true)` (no failure retry); otherwise delivery counts
-     * only when the Stage accepted the speech.
-     */
-    private fun deliverReadOut(
-        initiative: Initiative,
-        readOut: InitiativeReadOut,
-        options: InitiativeDeliveryOptions,
-    ): InitiativeDeliveryResult {
-        if (readOut.isStillValid?.invoke() == false) {
-            return InitiativeDeliveryResult(
-                delivered = true,
-                late = options.late,
-                skippedReason = STALE_READ_OUT_REASON,
-            )
-        }
-        if (readOut.spoken.isBlank()) {
-            return InitiativeDeliveryResult(
-                delivered = true,
-                late = options.late,
-                skippedReason = UNSPEAKABLE_READ_OUT_REASON,
-            )
-        }
-        if (!options.speak) {
-            readOut.onDelivered?.invoke(true)
-            return InitiativeDeliveryResult(delivered = true, late = options.late)
-        }
-        holdCheck?.invoke(initiative)?.let { reason ->
-            return InitiativeDeliveryResult(delivered = false, late = options.late, requeueReason = reason)
-        }
-        val accepted = stage.announceMessageReadOut(readOut.spoken, readOut.displayed)
-        if (!accepted) {
-            return InitiativeDeliveryResult(
-                delivered = true,
-                late = options.late,
-                skippedReason = UNSPEAKABLE_READ_OUT_REASON,
-            )
-        }
-        readOut.onDelivered?.invoke(false)
-        return InitiativeDeliveryResult(delivered = true, late = options.late)
-    }
-
     /** True on the first attempt of a P2 item while the proactive chime setting is on. */
     private fun shouldChime(initiative: Initiative, options: InitiativeDeliveryOptions): Boolean =
         initiative.priority == InitiativePriority.P2 && options.firstAttempt && chimeEnabled()
@@ -308,10 +266,6 @@ class SystemTurnDeliverer(
             initiative.lateText?.let(PhoneContentPolicy::markSensitivePhrase)
             initiative.untrustedBlocks.forEach(PhoneContentPolicy::markSensitivePhrase)
         }
-        initiative.readOut?.let { readOut ->
-            PhoneContentPolicy.markSensitivePhrase(readOut.spoken)
-            PhoneContentPolicy.markSensitivePhrase(readOut.displayed)
-        }
     }
 
     /**
@@ -326,20 +280,18 @@ class SystemTurnDeliverer(
         return stage.showHeldCard(card, trace) && stage.startHeldCardCountdown(card.id)
     }
 
+    /** True while a turn of the driver runs; the engine holds initiatives back meanwhile. */
+    val isDriverTurnRunning: Boolean
+        get() = voiceBridge?.isTurnRunning == true
+
     override suspend fun showHeldCard(initiative: Initiative, trace: TurnTrace) {
         val card = initiative.card ?: return
         if (stage.showHeldCard(card, trace)) shownHeldCardIds += initiative.id
     }
 
     private companion object {
-        /** Drop reason of a read-out whose AV-16 validity guard failed before speaking. */
-        const val STALE_READ_OUT_REASON = "stale_read_out"
-
         /** Drop reason of a SYSTEM item whose validity guard failed before speaking. */
         const val STALE_ITEM_REASON = "stale"
-
-        /** Drop reason of a message read-out the Stage refused or that has no speakable text. */
-        const val UNSPEAKABLE_READ_OUT_REASON = "not_speakable"
 
         /** Trace reason of a proposal-bearing offer whose ref could not be anchored in its conversation. */
         const val UNANCHORED_PROPOSAL_REASON = "unanchored_proposal"

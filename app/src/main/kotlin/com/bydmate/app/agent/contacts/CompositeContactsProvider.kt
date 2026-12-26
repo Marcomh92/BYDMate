@@ -12,7 +12,9 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
@@ -25,10 +27,15 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 1. the standard `ContactsContract` provider (visible + invisible directories, raw/Data fallback),
  *    bounded by [PRIMARY_TIMEOUT_MS];
  * 2. defensive vendor phonebook providers ([VendorContactsSource]),
- * 3. the Bluetooth PBAP fallback ([PbapContactsSource]) only when the provider layers yield no
- *    ranked match.
+ * 3. the Bluetooth PBAP fallback ([PbapContactsSource]), whose result is used only when the
+ *    provider layers yield no ranked match.
  *
- * Layers 1 and 2 start together, so the lookup costs the slowest layer rather than their sum.
+ * All three start together, so the lookup costs the slowest layer it needs rather than their
+ * sum, and a cold PBAP phonebook has the whole deadline to load. The blocking layer-1 query runs
+ * detached, so only the wait for it ends at its limit; at most one runs at a time, which an equal
+ * lookup joins and any other lookup skips. When PBAP has no phonebook (no phone to ask, or the
+ * fetch delivered none) an otherwise unmatched lookup is a [ContactsSearchResult.Failure], never
+ * "no match".
  * Vendor and PBAP fetches are app-scoped single-flight jobs (D1.3): a wait that ends leaves the
  * fetch running, and a layer still in flight at the caller's [searchWithDeadline] deadline with
  * nothing matched yields [ContactsSearchResult.Loading] instead of an empty result (D1.4). A
@@ -63,6 +70,11 @@ class CompositeContactsProvider(
     private val keyToSyntheticId = ConcurrentHashMap<String, Long>()
     private val nextSyntheticId = AtomicLong(-1L)
 
+    // Outlives a lookup: a blocking provider query ignores cancellation and must not be joined.
+    private val blockingLookups = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val primaryLock = Any()
+    private var primaryFlight: PrimaryFlight? = null
+
     override suspend fun search(
         query: String,
         limit: Int,
@@ -85,21 +97,22 @@ class CompositeContactsProvider(
         return withContext(ioDispatcher) {
             pruneSynthetic()
             val safeLimit = limit.coerceAtLeast(1)
+            val pbapStartedAt = nowMs()
+            val pbapLayer = async { loadPbap(deadlineMs) }
             val layers = searchProviderLayers(query, safeLimit, includeAddresses, needle, deadlineMs)
             val merged = mergePrimaryAndVendor(layers.primaryContacts, layers.vendorContacts)
             val ranked = ContactNormalizer.rank(merged, needle).take(safeLimit)
             if (ranked.isNotEmpty()) {
+                // Ends this wait only; the app-scoped PBAP fetch keeps filling its cache.
+                pbapLayer.cancel()
                 return@withContext ContactsSearchResult.Matches(
                     prepareSearchResults(ranked, layers.primaryContacts, includeAddresses),
                 )
             }
-            searchPbap(
-                needle = needle,
-                limit = safeLimit,
-                includeAddresses = includeAddresses,
-                layers = layers,
-                deadlineMs = deadlineMs,
-            )
+            val pbapOutcome = pbapLayer.await()
+            val pbapRanked = rankPbap(pbapOutcome, needle, safeLimit)
+            logLayer("pbap", nowMs() - pbapStartedAt, pbapRanked.size, loading = pbapOutcome.isLoadingLike())
+            pbapResult(pbapRanked, includeAddresses, pbapOutcome, layers)
         }
     }
 
@@ -114,6 +127,10 @@ class CompositeContactsProvider(
             guardedResult("details") { primary.details(contactId) }
         }
     }
+
+    private data class PrimaryRequest(val query: String, val limit: Int, val includeAddresses: Boolean)
+
+    private class PrimaryFlight(val request: PrimaryRequest, val lookup: Deferred<ContactsSearchResult>)
 
     private class ProviderLayers(
         val primaryContacts: List<Contact>,
@@ -204,12 +221,11 @@ class CompositeContactsProvider(
         deadlineMs: Long,
     ): Result<List<Contact>> = guardedResult("primary search") {
         val budgetMs = primaryBudgetMs(deadlineMs)
-        val result = withTimeoutOrNull(budgetMs) {
-            primary.searchWithDeadline(query, limit, includeAddresses, deadlineMs)
-        }
+        val lookup = primaryLookup(PrimaryRequest(query, limit, includeAddresses), deadlineMs)
+        val result = lookup?.let { withTimeoutOrNull(budgetMs) { it.await() } }
         when (result) {
             null -> {
-                Log.w(TAG, "primary search timed out after ${budgetMs}ms")
+                Log.w(TAG, "primary search gave no answer: budgetMs=$budgetMs busy=${lookup == null}")
                 Result.failure(TimeoutException("primary contacts search timed out"))
             }
             is ContactsSearchResult.Matches -> Result.success(result.contacts)
@@ -217,6 +233,18 @@ class CompositeContactsProvider(
             is ContactsSearchResult.Failure -> Result.failure(result.error)
         }
     }
+
+    /** The running query for [request], a new one when none runs, or null when another one does. */
+    private fun primaryLookup(request: PrimaryRequest, deadlineMs: Long): Deferred<ContactsSearchResult>? =
+        synchronized(primaryLock) {
+            val running = primaryFlight?.takeUnless { it.lookup.isCompleted }
+            if (running != null) return running.lookup.takeIf { running.request == request }
+            val lookup = blockingLookups.async {
+                primary.searchWithDeadline(request.query, request.limit, request.includeAddresses, deadlineMs)
+            }
+            primaryFlight = PrimaryFlight(request, lookup)
+            lookup
+        }
 
     private fun primaryBudgetMs(deadlineMs: Long): Long {
         if (deadlineMs == Long.MAX_VALUE) return PRIMARY_TIMEOUT_MS
@@ -240,27 +268,27 @@ class CompositeContactsProvider(
         this == ContactsLayerOutcome.Loading ||
             (this is ContactsLayerOutcome.Failed && error is CancellationException)
 
-    private suspend fun searchPbap(
-        needle: String,
-        limit: Int,
-        includeAddresses: Boolean,
-        layers: ProviderLayers,
-        deadlineMs: Long,
-    ): ContactsSearchResult {
-        val startedAt = nowMs()
-        val outcome = loadPbap(deadlineMs)
+    private fun rankPbap(outcome: ContactsLayerOutcome, needle: String, limit: Int): List<Contact> {
         val contacts = (outcome as? ContactsLayerOutcome.Loaded)?.contacts.orEmpty()
-        val ranked = ContactNormalizer.rank(contacts, needle).take(limit)
-        logLayer("pbap", nowMs() - startedAt, ranked.size, loading = outcome.isLoadingLike())
-        return when {
-            ranked.isNotEmpty() -> {
-                val registered = ranked.map { registerSynthetic(it) }
-                ContactsSearchResult.Matches(registered.map { searchView(it, synthetic = true, includeAddresses) })
-            }
-            outcome.isLoadingLike() || layers.vendorLoading -> ContactsSearchResult.Loading
-            layers.primaryFailure != null -> ContactsSearchResult.Failure(layers.primaryFailure)
-            else -> ContactsSearchResult.Matches(emptyList())
+        return ContactNormalizer.rank(contacts, needle).take(limit)
+    }
+
+    /** The answer when the provider layers ranked nothing. */
+    private fun pbapResult(
+        ranked: List<Contact>,
+        includeAddresses: Boolean,
+        outcome: ContactsLayerOutcome,
+        layers: ProviderLayers,
+    ): ContactsSearchResult = when {
+        ranked.isNotEmpty() -> {
+            val registered = ranked.map { registerSynthetic(it) }
+            ContactsSearchResult.Matches(registered.map { searchView(it, synthetic = true, includeAddresses) })
         }
+        outcome.isLoadingLike() || layers.vendorLoading -> ContactsSearchResult.Loading
+        layers.primaryFailure != null -> ContactsSearchResult.Failure(layers.primaryFailure)
+        outcome is ContactsLayerOutcome.Failed && outcome.error is PhonebookUnavailable ->
+            ContactsSearchResult.Failure(outcome.error)
+        else -> ContactsSearchResult.Matches(emptyList())
     }
 
     private fun logLayer(layer: String, durationMs: Long, hits: Int, loading: Boolean = false) {
@@ -404,8 +432,8 @@ class CompositeContactsProvider(
         private const val SYNTHETIC_ID_TTL_MS = 10 * 60_000L
 
         /**
-         * Bound of the standard contacts provider layer in one search (D1.2); the vendor layer
-         * runs alongside it and PBAP starts only when neither ranked a match.
+         * Bound of the standard contacts provider layer in one search (D1.2); the vendor and
+         * PBAP layers run alongside it.
          */
         const val PRIMARY_TIMEOUT_MS = 3_000L
 

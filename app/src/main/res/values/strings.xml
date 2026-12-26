@@ -1746,6 +1746,8 @@
     <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">Сколько секунд микрофон остаётся открыт после вашей фразы, чтобы можно было продолжить без кнопки. «Выкл.» — закрывать сразу.</string>
     <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Выкл.</string>
     <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d с</string>
+    <string name="settings_assistant_question_long_wait_label" tools:ignore="MissingTranslation">Дольше ждать ответа на вопрос</string>
+    <string name="settings_assistant_question_long_wait_hint" tools:ignore="MissingTranslation">Когда ассистент задаёт вопрос или объявляет звонок, он ждёт ответа вдвое дольше.</string>
     <string name="settings_assistant_silence_threshold_label" tools:ignore="MissingTranslation">Порог тишины</string>
     <string name="settings_assistant_silence_threshold_hint" tools:ignore="MissingTranslation">Сколько миллисекунд тишины ждать после речи, прежде чем считать фразу законченной и отправить её ассистенту. Меньше — быстрее ответ, но пауза в середине фразы может её разделить. Применяется со следующего нажатия кнопки голоса.</string>
     <string name="settings_assistant_silence_threshold_value" tools:ignore="MissingTranslation">%1$d мс</string>

@@ -726,6 +726,113 @@ class ProposalRegistryTest {
     }
 
     @Test
+    fun `the answer window runs from the question finish for the length it was given`() {
+        register(stageV3(), windowEndMs = null)
+        registry.onQuestionPresented("x1")
+        registry.anchorPresentation("x1", 1L, clock.nowMs(), clock.nowMs())
+        val finishedAt = clock.nowMs()
+
+        val updated = registry.onQuestionFinished("x1", finishedAt, answerWindowMs = 30_000L)
+
+        assertEquals(finishedAt + 30_000L, updated?.listeningWindowEndMs)
+        assertTrue(
+            registry.evaluateConfirm("x1", ActionOrigin.VOICE, 2L, false, finishedAt + 30_000L) is
+                ConfirmDecision.Ready,
+        )
+        assertEquals(
+            ConfirmDecision.Refused(ProposalRefusal.NOT_PRESENTED),
+            registry.evaluateConfirm("x1", ActionOrigin.VOICE, 2L, false, finishedAt + 30_001L),
+        )
+    }
+
+    @Test
+    fun `extendAnswerWindow only ever grows the window of the open question`() {
+        register(stageV3(), windowEndMs = clock.nowMs() + 10_000L)
+        val start = clock.nowMs()
+
+        assertEquals(start + 40_000L, registry.extendAnswerWindow("x1", start, 40_000L)?.listeningWindowEndMs)
+        registry.extendAnswerWindow("x1", start, 5_000L)
+
+        assertEquals(start + 40_000L, registry.byRef("x1")!!.listeningWindowEndMs)
+    }
+
+    @Test
+    fun `restarts stop at twice the window counted from the moment the question was heard`() {
+        register(stageV3(), windowEndMs = null)
+        val heardAt = clock.nowMs()
+        registry.onQuestionPresented("x1")
+        registry.onQuestionFinished("x1", heardAt, answerWindowMs = 30_000L)
+
+        fun restartAt(offsetMs: Long) =
+            registry.extendAnswerWindow("x1", heardAt + offsetMs, 30_000L)?.listeningWindowEndMs
+
+        assertEquals(heardAt + 55_000L, restartAt(25_000L))
+        assertEquals(heardAt + 60_000L, restartAt(50_000L))
+        assertEquals(heardAt + 60_000L, restartAt(59_000L))
+    }
+
+    @Test
+    fun `after the voice session closed only a tap or typing still confirms`() {
+        val staged = stageV3()
+        register(staged)
+
+        clock.advance(1_000L)
+        registry.closeAnswerWindows()
+        registry.extendAnswerWindow("x1", clock.nowMs(), 30_000L)
+
+        assertTrue(voiceOk("x1") is ConfirmDecision.Refused)
+        assertTrue(
+            registry.evaluateConfirm("x1", ActionOrigin.TYPED, 2L, false, clock.nowMs()) is ConfirmDecision.Ready,
+        )
+        assertNotNull(registry.confirmByTap(staged.id))
+    }
+
+    @Test
+    fun `extendAnswerWindow does not start a window for a question that was never heard`() {
+        register(stageV3(), windowEndMs = null)
+
+        assertNull(registry.extendAnswerWindow("x1", clock.nowMs(), 40_000L))
+
+        assertNull(registry.byRef("x1")!!.listeningWindowEndMs)
+    }
+
+    @Test
+    fun `extendAnswerWindow leaves an older question behind a newer one alone`() {
+        val oldEnd = clock.nowMs() + 10_000L
+        register(stageV3(key = "a"), windowEndMs = oldEnd)
+        register(stageV3(key = "b", turnId = 2L), windowEndMs = oldEnd)
+
+        assertNull(registry.extendAnswerWindow("x1", clock.nowMs(), 40_000L))
+
+        assertEquals(oldEnd, registry.byRef("x1")!!.listeningWindowEndMs)
+    }
+
+    @Test
+    fun `extendAnswerWindow leaves answered and cancelled questions alone`() {
+        val oldEnd = clock.nowMs() + 10_000L
+        val answered = stageV3(key = "a")
+        register(answered, windowEndMs = oldEnd)
+        registry.confirmByTap(answered.id)
+        assertNull(registry.extendAnswerWindow("x1", clock.nowMs(), 40_000L))
+        assertEquals(oldEnd, registry.byRef("x1")!!.listeningWindowEndMs)
+
+        register(stageV3(key = "b", turnId = 2L), windowEndMs = oldEnd)
+        registry.cancel("x2")
+        assertNull(registry.extendAnswerWindow("x2", clock.nowMs(), 40_000L))
+        assertEquals(oldEnd, registry.byRef("x2")!!.listeningWindowEndMs)
+    }
+
+    @Test
+    fun `a window extended past the expiry does not keep the proposal confirmable`() {
+        register(stageV3())
+        registry.extendAnswerWindow("x1", clock.nowMs(), 2 * ProposalRegistry.PROPOSAL_TTL_MS)
+
+        clock.advance(ProposalRegistry.PROPOSAL_TTL_MS + 1L)
+
+        assertTrue(voiceOk("x1") is ConfirmDecision.Refused)
+    }
+
+    @Test
     fun `M8 a write still being sent blocks app offers`() {
         val staged = stageV3()
         register(staged)

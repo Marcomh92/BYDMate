@@ -322,17 +322,16 @@ internal fun mergeCallerContact(
 /**
  * PBAP call-history fallback on the head unit (Section 4.7.1).
  *
- * Mirrors `PbapContactsSource`: bonded device candidates tried in order over
- * [PbapObexClient.SERVICE_UUIDS], each connect bracketed by the [BtChannelArbiter] PBAP permit
- * and the same budgets (8 s per socket attempt, [PbapContactsSource.TOTAL_TIMEOUT_MS] in total),
- * with the blocking OBEX exchange bounded by [withTimeoutOrNull] and the socket closed on
+ * Asks only the device [phones] names (in production `PbapContactsSource.phonesToAsk`: at most
+ * one, the phonebook's phone, so a failure never brings another phone's call log), over
+ * [PbapObexClient.SERVICE_UUIDS], each connect bracketed by the [BtChannelArbiter] PBAP permit.
+ * It has its own budgets, shorter than the phonebook's because the caller waits: 8 s per socket
+ * attempt and [PbapContactsSource.TOTAL_TIMEOUT_MS] in total, with the blocking OBEX exchange bounded by [withTimeoutOrNull] and the socket closed on
  * timeout. Listings are fetched through [PbapObexClient.fetchPhonebook] with the call-history
  * path (`telecom/ich.vcf`, `och.vcf`, `mch.vcf`) and parsed with
  * [PbapVCardParser.parseCallHistoryBytes], which keeps the first card (call listings have no
  * owner card). Only the path and entry count are logged; numbers and names stay in memory only.
- * Device candidates order connected addresses first (like `PbapContactsSource.candidateDevices`)
- * so a non-connected bonded device does not spend the PBAP budget before the phone. A pull where
- * some listings answered and others failed or ran out of budget is reported
+ * A pull where some listings answered and others failed or ran out of budget is reported
  * [PbapCallHistoryRead.Loaded.partial] (plan CLL-16).
  */
 class AndroidPbapCallHistorySource(
@@ -340,8 +339,8 @@ class AndroidPbapCallHistorySource(
     private val channelArbiter: BtChannelArbiter,
     private val wallClock: () -> Long = System::currentTimeMillis,
     private val monotonicMs: () -> Long = SystemClock::elapsedRealtime,
-    /** Connected Bluetooth addresses (uppercase), supplied by `PbapContactsSource` in production. */
-    private val connectedAddresses: () -> Set<String> = { emptySet() },
+    /** The phones that may be asked, in the order to try them; empty means nobody. */
+    private val phones: (BluetoothAdapter) -> List<BluetoothDevice>,
 ) : PbapCallHistorySource {
 
     internal var adapterProvider: () -> BluetoothAdapter? = { BluetoothAdapter.getDefaultAdapter() }
@@ -355,7 +354,7 @@ class AndroidPbapCallHistorySource(
         if (paths.isEmpty()) return PbapCallHistoryRead.Loaded(emptyList(), wallClock())
         val adapter = adapterProvider() ?: return PbapCallHistoryRead.Unavailable
         if (!runCatching { adapter.isEnabled }.getOrDefault(false)) return PbapCallHistoryRead.Unavailable
-        val devices = bondedDevices(adapter, connectedSnapshot())
+        val devices = phones(adapter)
         if (devices.isEmpty()) return PbapCallHistoryRead.Unavailable
         val totalBudget = minOf(budgetMs.coerceAtLeast(1L), totalTimeoutMs.coerceAtLeast(1L))
         val deadline = monotonicMs() + totalBudget
@@ -391,25 +390,6 @@ class AndroidPbapCallHistorySource(
             add(PbapObexClient.PBAP_CALL_MISSED_PATH to PhoneCallType.MISSED)
         }
     }
-
-    @SuppressLint("MissingPermission")
-    private fun bondedDevices(adapter: BluetoothAdapter, connected: Set<String>): List<BluetoothDevice> {
-        val bonded = runCatching { adapter.bondedDevices.toList() }.getOrDefault(emptyList())
-        return bonded.sortedWith(
-            compareByDescending<BluetoothDevice> { addressOf(it)?.uppercase(Locale.ROOT) in connected }
-                .thenBy { addressOf(it).orEmpty() },
-        ).take(MAX_DEVICE_ATTEMPTS)
-    }
-
-    private fun connectedSnapshot(): Set<String> =
-        runCatching { connectedAddresses() }.getOrElse { error ->
-            if (error is CancellationException) throw error
-            Log.w(TAG, "pbap connected lookup failed: ${error.javaClass.simpleName}")
-            emptySet()
-        }.mapTo(HashSet()) { it.trim().uppercase(Locale.ROOT) }
-
-    private fun addressOf(device: BluetoothDevice): String? =
-        runCatching { device.address?.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
 
     @SuppressLint("MissingPermission") // targetSdk 29 legacy BLUETOOTH covers RFCOMM; fetchFromDevice catches SecurityException
     private fun defaultSocketFactory(device: BluetoothDevice, uuid: UUID): BluetoothSocket =
@@ -496,9 +476,8 @@ class AndroidPbapCallHistorySource(
     companion object {
         private const val TAG = "PbapCallHistory"
 
-        /** Per-attempt socket/OBEX timeout; matches `PbapContactsSource.FETCH_TIMEOUT_MS`. */
+        /** Per-attempt socket/OBEX timeout, shorter than the phonebook's because the caller waits. */
         private const val CALL_FETCH_TIMEOUT_MS = 8_000L
-        private const val MAX_DEVICE_ATTEMPTS = 3
     }
 }
 

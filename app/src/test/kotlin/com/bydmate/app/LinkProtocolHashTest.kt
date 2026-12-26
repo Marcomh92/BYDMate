@@ -42,8 +42,8 @@ class LinkProtocolHashTest {
         // LP.13: the hash covers the bytes from the first byte of the BEGIN line to the
         // last byte of the END line, without a final line break, as UTF-8 with LF endings.
         val beginMarker =
-            "<!-- BYDMATE-LINK-CONTRACT v1.0 BEGIN: identical in both plans; change it only as LP.13 says -->"
-        val endMarker = "<!-- BYDMATE-LINK-CONTRACT v1.0 END -->"
+            "<!-- BYDMATE-LINK-CONTRACT v1.1 BEGIN: identical in both plans; change it only as LP.13 says -->"
+        val endMarker = "<!-- BYDMATE-LINK-CONTRACT v1.1 END -->"
         val normalized = repoFile("docs/LINK_PROTOCOL.md").readText(Charsets.UTF_8)
             .replace("\r\n", "\n")
         val beginIndex = normalized.indexOf(beginMarker)
@@ -59,7 +59,7 @@ class LinkProtocolHashTest {
             .joinToString("") { "%02x".format(it) }
 
         assertEquals(
-            "d397cf5cb6d7a157c979b6dc9f0efb796066ac11f8c729b981f88426f30089f3",
+            "fb83acd64a7a3ae89c38844653da55a7684760e1fc7818423f45095ee61dc4f5",
             digest,
         )
     }

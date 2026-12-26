@@ -110,7 +110,7 @@ object AssistantV3CallsModule {
             override suspend fun hangup(): LinkResult<Unit> = linkCalls.hangup()
         }
 
-    /** PBAP call-history fallback over the Bluetooth channel arbiter, connected phone tried first. */
+    /** PBAP call-history fallback over the Bluetooth channel arbiter, asking the phonebook's phones. */
     @Provides
     @Singleton
     fun providePbapCallHistorySource(
@@ -120,7 +120,7 @@ object AssistantV3CallsModule {
     ): PbapCallHistorySource = AndroidPbapCallHistorySource(
         io = io,
         channelArbiter = channelArbiter,
-        connectedAddresses = { contactsSource.connectedAddresses() },
+        phones = contactsSource::phonesToAsk,
     )
 
     /**

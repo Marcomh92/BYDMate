@@ -55,6 +55,10 @@ internal class GoogleRoutePlan(
         return hub.hasGuidanceOf(NavGuidanceHub.GuidanceFamily.GOOGLE, NavGuidanceHub.activeFamily())
     }
 
+    /** True when [route] already carries [stop], matched as `add_stop` matches duplicates. */
+    fun isPlanned(route: NavigationStateStore.Route, stop: RouteDestination): Boolean =
+        plans.plannedStopMatch(route, plans.targetOf(stop)) != null
+
     /**
      * Google Maps single-destination start: the documented auto-start link, unchanged in both
      * strategies, plus the route plan (current target = the final destination) so `add_stop`
@@ -278,7 +282,7 @@ internal class GoogleRoutePlan(
      * Appends [stopTarget] after the pending stops and before the final destination without a
      * launch: the plan's current target stays and guidance continues on the same leg.
      */
-    private fun appendGoogleStop(
+    private suspend fun appendGoogleStop(
         route: NavigationStateStore.Route,
         request: RouteLaunchRequest,
         stopTarget: NavigationStateStore.RouteTarget,
@@ -287,6 +291,7 @@ internal class GoogleRoutePlan(
         val current = route.currentTarget ?: pending.first()
         val finalTarget = plans.finalTargetOf(route)
         val remaining = route.remainingStops.dropLast(1) + stopTarget + finalTarget
+        if (!host.markSent()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.TIMEOUT)
         state.set(
             route.copy(
                 waypoints = plans.pendingWaypoints(current, remaining),
@@ -311,8 +316,8 @@ internal class GoogleRoutePlan(
      * The plan is recorded as soon as the provider accepted the Start, still inside the launch
      * lambda: the split-aware flow then restores the split pair (a suspension), and a watcher
      * tick in that window would otherwise see only the provider's unplanned fresh route and end
-     * the previous plan as cancelled. A split restore failure afterwards clears the route again
-     * through the launch flow, so the outcome is unchanged (M3).
+     * the previous plan as cancelled. A split restore failure afterwards keeps the stop and its
+     * plan; the launch flow only adds a warning.
      */
     private suspend fun relaunchGoogleStop(
         provider: NavigationProvider,
@@ -534,7 +539,8 @@ internal class GoogleRoutePlan(
         }
         val confirmed = awaitGoogleGuidance(host, nowMs, deadlineMs, pressedAtMs ?: launchStartedAtMs)
         Log.i(TAG, "native preview: stopCount=$shownStops confirmed=$confirmed")
-        return if (confirmed) NativePreview.Confirmed(claimed, launchStartedAtMs) else shown
+        // The flow's outcome carries the warning of a split screen that did not come back.
+        return if (confirmed) NativePreview.Confirmed(flowOutcome, launchStartedAtMs) else shown
     }
 
     /** True when the tracked plan is a still unconfirmed preview of exactly [stops], in order. */
@@ -802,6 +808,9 @@ internal interface GoogleRoutePlanHost {
 
     /** Waits [ms] for the preview launch flow. */
     suspend fun wait(ms: Long)
+
+    /** Records that the launch is about to commit; false when it was given up and must not. */
+    suspend fun markSent(): Boolean
 
     /** Opens [uri] in an installed Google Maps package; null on success, a typed failure otherwise. */
     fun launchUri(uri: String): RouteLaunchOutcome.Failure?

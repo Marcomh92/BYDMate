@@ -11,6 +11,7 @@ import com.bydmate.app.assistant.cards.EntityCardButton
 import com.bydmate.app.assistant.cards.EntityCardSubject
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantFailure
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CallAnnouncement
@@ -24,6 +25,7 @@ import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.core.TurnOutcome
 import com.bydmate.app.assistant.core.TurnOutput
 import com.bydmate.app.assistant.core.TurnTrace
+import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.core.toActionOrigin
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
@@ -285,7 +287,7 @@ class StageTest {
             policy.plan(ListeningHint.STATEMENT, null, 8),
         )
         assertEquals(
-            ListeningPlan.Listen(ListeningMode.FOLLOW_UP, 30_000L),
+            ListeningPlan.Listen(ListeningMode.FOLLOW_UP, AssistantBudgets.MAX_LISTEN_MS),
             policy.plan(ListeningHint.STATEMENT, null, 99),
         )
     }
@@ -647,7 +649,7 @@ class StageTest {
         f.stage.setDriverPause("k9", true)
 
         assertFalse(f.surface.countdowns.any { it.second.paused || it.second.pausedByDriver })
-        f.advance(25_000)
+        f.advance(CARD_WAIT_MS)
         assertEquals(listOf("k9" to CardHideReason.EXPIRED), f.surface.hidden.toList())
     }
 
@@ -717,7 +719,7 @@ class StageTest {
                 surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.FINAL_REPLY)),
             ),
         )
-        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)), f.listening.outputs.toList())
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)), f.listening.outputs.toList())
 
         assertTrue(f.stage.closeForTappedAction("k1"))
         assertFalse(f.stage.closeForTappedAction("k1"))
@@ -1012,13 +1014,13 @@ class StageTest {
     // --- Listening windows ---
 
     @Test
-    fun `question hint opens a 15s listening window that closes on timeout`() {
+    fun `question hint opens the longer question window that closes on timeout`() {
         val f = Fixture()
         f.runToDrain(f.output(listening = ListeningHint.QUESTION))
-        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.QUESTION, 15_000L)), f.listening.outputs)
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.QUESTION, QUESTION_WAIT_MS)), f.listening.outputs)
         assertTrue(f.stage.isListeningWindowOpen())
 
-        f.advance(14_999)
+        f.advance(QUESTION_WAIT_MS - 1)
         assertTrue(f.stage.isListeningWindowOpen())
         f.advance(1)
         assertFalse(f.stage.isListeningWindowOpen())
@@ -1081,9 +1083,12 @@ class StageTest {
             ),
             turnToken = token,
         )
-        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)), f.listening.outputs)
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)), f.listening.outputs)
 
-        f.advance(25_000)
+        f.advance(CARD_WAIT_MS - 1)
+        assertTrue(f.surface.hidden.isEmpty())
+        assertTrue(f.stage.isListeningWindowOpen())
+        f.advance(1)
         assertEquals(listOf("k1"), hiddenIds(f))
         assertEquals(ListeningOutput.Close, f.listening.outputs.last())
         assertFalse(f.stage.isListeningWindowOpen())
@@ -1095,6 +1100,168 @@ class StageTest {
         assertTrue(f.stage.drainEvents().isEmpty())
     }
 
+    // --- Longer wait after a question ---
+
+    @Test
+    fun `the longer wait doubles the question and card windows and leaves the follow-up alone`() {
+        val policy = ListeningPolicy()
+        val cases = listOf(
+            // hint, visible kind, long wait, expected mode and window (owner values)
+            Triple(ListeningHint.QUESTION, null, false) to (ListeningMode.QUESTION to 15_000L),
+            Triple(ListeningHint.QUESTION, null, true) to (ListeningMode.QUESTION to 30_000L),
+            Triple(ListeningHint.STATEMENT, VisibleCardKind.LIST, false) to (ListeningMode.CARD to 30_000L),
+            Triple(ListeningHint.STATEMENT, VisibleCardKind.LIST, true) to (ListeningMode.CARD to 60_000L),
+            Triple(ListeningHint.QUESTION, VisibleCardKind.CONFIRMATION, true) to (ListeningMode.CARD to 60_000L),
+            Triple(ListeningHint.STATEMENT, null, true) to (ListeningMode.FOLLOW_UP to 8_000L),
+        )
+        for ((input, expected) in cases) {
+            val (hint, kind, longWait) = input
+            assertEquals(
+                "$input",
+                ListeningPlan.Listen(expected.first, expected.second),
+                policy.plan(hint, kind, 8, longAnswerWait = longWait),
+            )
+        }
+    }
+
+    @Test
+    fun `with the longer wait off the windows are 15s and 30s and the list card keeps its own time`() {
+        val question = Fixture()
+        question.settings.setQuestionLongWait(false)
+        question.runToDrain(question.output(listening = ListeningHint.QUESTION))
+        assertEquals(
+            listOf(ListeningOutput.Listen(ListeningMode.QUESTION, AssistantBudgets.QUESTION_LISTEN_MS)),
+            question.listening.outputs,
+        )
+
+        val card = Fixture()
+        card.settings.setQuestionLongWait(false)
+        card.speech.enabled = false
+        val token = card.stage.onTurnStarted(TurnOrigin.VOICE)
+        card.stage.onTurnOutput(
+            card.output(surfaces = listOf(SurfaceRequest.Show(listCard(), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+        assertEquals(
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, AssistantBudgets.CARD_LISTEN_MS)),
+            card.listening.outputs,
+        )
+        card.advance(25_000)
+        assertEquals("card time 15 s plus 10 s for a list, not stretched", listOf("k1"), hiddenIds(card))
+    }
+
+    @Test
+    fun `a changed wait setting applies to the next window`() {
+        val f = Fixture()
+        f.runToDrain(f.output(listening = ListeningHint.QUESTION))
+        f.settings.setQuestionLongWait(false)
+        f.runToDrain(f.output(turnId = 2L, listening = ListeningHint.QUESTION))
+
+        assertEquals(
+            listOf(QUESTION_WAIT_MS, AssistantBudgets.QUESTION_LISTEN_MS),
+            f.listening.outputs.filterIsInstance<ListeningOutput.Listen>().map { it.windowMs },
+        )
+    }
+
+    @Test
+    fun `a confirmation card stays up as long as its answer window and reports the longer ring`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(directConfirmationCard("k9"), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+
+        assertEquals(CARD_WAIT_MS, ring(f).totalMs)
+        assertEquals(CARD_WAIT_MS, ring(f).remainingMs)
+        f.advance(CARD_WAIT_MS - 1)
+        assertTrue("the card may not expire before the window ends", f.surface.hidden.isEmpty())
+        f.advance(1)
+        assertEquals(listOf("k9" to CardHideReason.EXPIRED), f.surface.hidden.toList())
+    }
+
+    @Test
+    fun `a list card still attaching is kept for the whole answer window`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        f.surface.deferAttach = true
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(surfaces = listOf(SurfaceRequest.Show(listCard("k1"), SurfaceAnchor.FINAL_REPLY))),
+            turnToken = token,
+        )
+
+        f.advance(30_000)
+        assertTrue("the pending card must not expire at its own 25 s", f.surface.hidden.isEmpty())
+        f.surface.fireAttached("k1")
+        f.advance(CARD_WAIT_MS - 30_000 - 1)
+        assertEquals("k1", f.stage.visibleCard()?.id)
+        f.advance(1)
+        assertEquals(listOf("k1"), hiddenIds(f))
+    }
+
+    @Test
+    fun `an entity card after a question keeps its card time`() {
+        val f = Fixture()
+        f.speech.enabled = false
+        val token = f.stage.onTurnStarted(TurnOrigin.VOICE)
+        f.stage.onTurnOutput(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(entityCard(), SurfaceAnchor.FINAL_REPLY)),
+            ),
+            turnToken = token,
+        )
+
+        f.advance(15_000)
+        assertEquals(listOf("k1"), hiddenIds(f))
+    }
+
+    @Test
+    fun `a window restarted after the driver spoke keeps its card up just as long`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(listCard(), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+        f.advance(40_000)
+        f.stage.onDriverSpeaking(true)
+        f.advance(30_000)
+        f.stage.onDriverSpeaking(false)
+
+        // 70 s in: the cap of twice the window leaves 50 s of the restarted one.
+        f.advance(50_000 - 1)
+        assertTrue("20 s were left on the card, the window has 50 s again", f.surface.hidden.isEmpty())
+        assertTrue(f.stage.isListeningWindowOpen())
+        f.advance(1)
+        assertEquals(listOf("k1"), hiddenIds(f))
+        assertFalse(f.stage.isListeningWindowOpen())
+    }
+
+    @Test
+    fun `speech still going at the cap ends the window and its card together`() {
+        val f = Fixture()
+        f.runToDrain(
+            f.output(
+                listening = ListeningHint.QUESTION,
+                surfaces = listOf(SurfaceRequest.Show(listCard(), SurfaceAnchor.FINAL_REPLY)),
+            ),
+        )
+        f.advance(40_000)
+        f.stage.onDriverSpeaking(true)
+
+        f.advance(2 * CARD_WAIT_MS - 40_000 - 1)
+        assertTrue(f.stage.isListeningWindowOpen())
+        f.advance(1)
+
+        assertFalse(f.stage.isListeningWindowOpen())
+        assertEquals(listOf("k1"), hiddenIds(f))
+        f.stage.onDriverSpeaking(false)
+        assertFalse("nothing restarts past the cap", f.stage.isListeningWindowOpen())
+    }
     // --- Cards off ---
 
     @Test
@@ -1376,7 +1543,7 @@ class StageTest {
             ),
             turnToken = token,
         )
-        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)), f.listening.outputs)
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)), f.listening.outputs)
 
         // The card-tap interrupt (retainListening = true): no output, window still open.
         f.stage.interrupt(retainListening = true)
@@ -1453,13 +1620,13 @@ class StageTest {
                 surfaces = listOf(SurfaceRequest.Show(directConfirmationCard("k9"), SurfaceAnchor.FINAL_REPLY)),
             ),
         )
-        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)), f.listening.outputs)
+        assertEquals(listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)), f.listening.outputs)
 
         assertTrue(f.stage.closeConfirmed("k9"))
 
         assertEquals(
             listOf(
-                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS),
                 ListeningOutput.Cancel,
             ),
             f.listening.outputs,
@@ -1483,7 +1650,7 @@ class StageTest {
 
         assertEquals(
             listOf(
-                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS),
                 ListeningOutput.Cancel,
             ),
             f.listening.outputs,
@@ -1508,7 +1675,7 @@ class StageTest {
         assertEquals("k9", closed?.id)
         assertEquals(
             listOf(
-                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS),
                 ListeningOutput.Close,
             ),
             f.listening.outputs,
@@ -1952,7 +2119,7 @@ class StageTest {
         )
 
         assertEquals(
-            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)),
             f.listening.outputs.toList(),
         )
         assertNull("visibleCard stays confirmed-only until Attached", f.stage.visibleCard())
@@ -1962,7 +2129,7 @@ class StageTest {
         assertEquals("k1", f.stage.visibleCard()?.id)
         assertEquals(
             "attaching the list card does not demote or re-plan the CARD window",
-            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)),
             f.listening.outputs.toList(),
         )
     }
@@ -1982,7 +2149,7 @@ class StageTest {
         )
 
         assertEquals(
-            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)),
             f.listening.outputs.toList(),
         )
         assertNull(f.stage.visibleCard())
@@ -2005,7 +2172,7 @@ class StageTest {
         )
 
         assertEquals(
-            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)),
             f.listening.outputs.toList(),
         )
         assertNull(f.stage.visibleCard())
@@ -2029,7 +2196,7 @@ class StageTest {
         handle.fireDrained()
 
         assertEquals(
-            listOf(ListeningOutput.Listen(ListeningMode.CARD, 30_000L)),
+            listOf(ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS)),
             f.listening.outputs.toList(),
         )
         assertNull(f.stage.visibleCard())
@@ -2057,7 +2224,7 @@ class StageTest {
             "k1", f.stage.visibleCard()?.id)
         assertEquals(
             listOf(
-                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS),
                 ListeningOutput.Cancel,
                 ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
             ),
@@ -2070,7 +2237,7 @@ class StageTest {
         assertEquals(
             "attaching the entity must not close the follow-up window the pending kind planned",
             listOf(
-                ListeningOutput.Listen(ListeningMode.CARD, 30_000L),
+                ListeningOutput.Listen(ListeningMode.CARD, CARD_WAIT_MS),
                 ListeningOutput.Cancel,
                 ListeningOutput.Listen(ListeningMode.FOLLOW_UP, 8_000L),
             ),
@@ -2487,6 +2654,10 @@ class StageTest {
     }
 
     companion object {
+        private val QUESTION_WAIT_MS =
+            AssistantBudgets.answerWindowMs(AssistantBudgets.QUESTION_LISTEN_MS, longWait = true)
+        private val CARD_WAIT_MS =
+            AssistantBudgets.answerWindowMs(AssistantBudgets.CARD_LISTEN_MS, longWait = true)
         const val WALL_EPOCH_MS: Long = 1_700_000_000_000L
     }
 }

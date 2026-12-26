@@ -6,9 +6,7 @@ import com.bydmate.app.assistant.core.TurnTrace
 data class InitiativeDeliveryOptions(
     /**
      * False for a P1 item while "be quiet" is on and "Speak reminders while quiet" is off: a
-     * reminder card shows silently, and an [Initiative.readOut] is handled silently (marked
-     * played and recorded through its `onDelivered(true)` callback, without speech and without
-     * asking "Reply?"), so being quiet never turns a read-out into a failed delivery.
+     * reminder card shows silently.
      */
     val speak: Boolean = true,
     /** True for a P1 reminder delivered at the next start after the car was off: "Earlier reminder" wording. */
@@ -27,9 +25,9 @@ data class InitiativeDeliveryResult(
     /** True when the deliverer itself marked the delivery late. */
     val late: Boolean = false,
     /**
-     * Non-null when the deliverer skipped the item without speech or follow-up (for example a
-     * read-out whose AV-16 validity guard failed, or a read-out the Stage could not speak); the
-     * engine removes it and records `dropped` with this reason instead of `delivered`.
+     * Non-null when the deliverer skipped the item without speech or follow-up (for example an
+     * item whose validity guard failed); the engine removes it and records `dropped` with this
+     * reason instead of `delivered`.
      */
     val skippedReason: String? = null,
     /**

@@ -1,7 +1,9 @@
 package com.bydmate.app.voice.online
 
+import com.bydmate.app.voice.RecordingPlayback
 import com.bydmate.app.voice.StreamProgress
 import com.bydmate.app.voice.TtsEngine
+import com.bydmate.app.voice.VoiceRecording
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Collections
@@ -88,7 +90,20 @@ class RecordingTtsEngine : TtsEngine {
 
     override fun playPcm(samples: FloatArray, sampleRate: Int): Boolean {
         playPcmCalls += samples to sampleRate
+        playLog += "speech"
         return playPcmResult
+    }
+
+    /** What reached the speaker, in order: `speech` per unary PCM, `recording` per recording. */
+    val playLog: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    val recordings: MutableList<VoiceRecording> = Collections.synchronizedList(mutableListOf())
+    @Volatile var recordingResult = RecordingPlayback.PLAYED
+
+    override fun playRecording(recording: VoiceRecording, onAudioStarted: (() -> Unit)?): RecordingPlayback {
+        recordings += recording
+        playLog += "recording"
+        if (recordingResult == RecordingPlayback.PLAYED) onAudioStarted?.invoke()
+        return recordingResult
     }
 
     override fun playPcmStream(chunks: BlockingQueue<FloatArray>, sampleRate: Int): Boolean {
@@ -165,6 +180,11 @@ class RecordingTtsEngine : TtsEngine {
  *  boundaries, and (when the owner asks) reports start/end/drained per message on finish. */
 @Suppress("TooManyFunctions") // one recording stub per SpeechQueue member
 class RecordingSpeechQueue(private val owner: RecordingTtsEngine) : TtsEngine.SpeechQueue {
+    companion object {
+        /** Stands for a queued recording in [enqueued]. */
+        const val RECORDING = "<recording>"
+    }
+
     val enqueued: MutableList<String> = Collections.synchronizedList(mutableListOf())
     val boundaries = AtomicInteger(0)
     @Volatile var finished = false
@@ -175,6 +195,13 @@ class RecordingSpeechQueue(private val owner: RecordingTtsEngine) : TtsEngine.Sp
     override fun enqueue(text: String): Boolean {
         enqueued += text
         synchronized(segments) { segments.last() += text }
+        return true
+    }
+
+    override fun enqueueRecording(recording: VoiceRecording): Boolean {
+        synchronized(segments) { segments.last() += RECORDING }
+        enqueued += RECORDING
+        owner.recordings += recording
         return true
     }
 

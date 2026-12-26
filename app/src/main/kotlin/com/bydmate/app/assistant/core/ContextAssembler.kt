@@ -128,6 +128,9 @@ fun interface UnreadThreadsSource {
     /** Returns the threads known at [nowMs] (wall-clock ms), in any order. */
     fun unread(nowMs: Long): List<Entity.Thread>
 
+    /** Like [unread], including what a running message exchange keeps from the model. */
+    fun unreadOfAllChats(nowMs: Long): List<Entity.Thread> = unread(nowMs)
+
     companion object {
         /** Source with no threads. */
         val None: UnreadThreadsSource = UnreadThreadsSource { emptyList() }
@@ -446,7 +449,8 @@ class ContextAssembler(
         val pending = unreadThreads.unread(nowMs).filter { it.unreadCount > 0 }
         if (pending.isEmpty()) return null
         val shown = pending.take(MAX_UNREAD_THREADS).joinToString(", ") { thread ->
-            val sender = ContextSanitizer.name(thread.sender)
+            // A group title is text others wrote: the ref stands for it.
+            val sender = if (thread.isGroup) "group" else ContextSanitizer.name(thread.sender)
             val app = ContextSanitizer.name(thread.app)
             "${thread.ref.value} $sender ($app, ${thread.unreadCount})"
         }

@@ -4,12 +4,14 @@ import android.util.Log
 import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
+import com.bydmate.app.voice.RecordingPlayback
 import com.bydmate.app.voice.SpeechMessageEvents
 import com.bydmate.app.voice.SpokenTextSanitizer
 import com.bydmate.app.voice.StreamProgress
 import com.bydmate.app.voice.TtsEngine
 import com.bydmate.app.voice.TtsGender
 import com.bydmate.app.voice.VoiceLanguage
+import com.bydmate.app.voice.VoiceRecording
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -85,6 +87,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     private class SpeechQueueHolder { @Volatile var queue: OnlineSpeechQueue? = null }
     private val inFlightLock = Any()
     private val inFlight = mutableListOf<InFlight>()
+
+    /** The online reply or read-out queue started last, kept for [reload] to report it dropped. */
+    @Volatile private var openOnlineQueue: OnlineSpeechQueue? = null
 
     // Consecutive single speak() calls (an automation's "speak" actions) run FIFO and never
     // overlap; a preview, a reply queue or stop() cancels all of them.
@@ -237,8 +242,13 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     }
 
     override fun reload() {
+        // Claimed before the cancel, which silences a queue's events, and delivered once everything is
+        // torn down. A local queue is told by the delegate.
+        val report = openOnlineQueue?.claimInterruption()
+        openOnlineQueue = null
         replaceInFlight(add = null) { true }
         delegate.reload()
+        report?.invoke()
     }
 
     /** Loads the offline model ahead of time always: the online voice may drop mid-reply and the
@@ -330,6 +340,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         val queue = OnlineSpeechQueue(backend, QueueMode.REPLY)
         // A new agent reply drops whatever online speech is still pending.
         replaceInFlight(InFlight(isQueue = true) { queue.cancel() }) { true }
+        openOnlineQueue = queue
         return queue
     }
 
@@ -347,6 +358,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         }
         val queue = OnlineSpeechQueue(backend, QueueMode.REPLY, persistPhrases = false)
         replaceInFlight(InFlight(isQueue = true) { queue.cancel() }) { true }
+        openOnlineQueue = queue
         return queue
     }
 
@@ -541,6 +553,11 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 notifyMessageEnd(mapped)
             }
 
+            override fun onMessageAudioFailed(id: Int) {
+                val mapped = handoffMessageId(id) ?: return
+                notifyMessageFailed(mapped)
+            }
+
             override fun onDrained() = finishMessageAudio()
         }
 
@@ -573,6 +590,15 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 replyStartNs.compareAndSet(0L, startNs)
                 true
             }
+        }
+
+        /** A recording is queued as it is: it never reaches the sanitizer or the provider. */
+        override fun enqueueRecording(recording: VoiceRecording): Boolean = synchronized(sealLock) {
+            val messageId = synchronized(lock) {
+                if (superseded || finished) return false
+                nextMessageId
+            }
+            messages.trySend(QueuedMessage(messageId, "", recording)).isSuccess
         }
 
         override fun endMessage() {
@@ -626,6 +652,9 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 queueJob.cancel()
             }
         }
+
+        /** Null once the queue drained or was cancelled. */
+        fun claimInterruption(): (() -> Unit)? = messageEvents.claimInterruption()
 
         /** stop() or a newer reply cancels the whole queue immediately (even mid-synthesis);
          *  nothing more reaches the local queue and further enqueue() calls are rejected. */
@@ -761,6 +790,11 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             messageEvents.messageEnded(id) { synchronized(lock) { !superseded } }
         }
 
+        private fun notifyMessageFailed(id: Int) {
+            if (mode != QueueMode.REPLY) return
+            messageEvents.messageFailed(id) { synchronized(lock) { !superseded } }
+        }
+
         private fun finishMessageAudio() {
             if (mode != QueueMode.REPLY) return
             if (synchronized(lock) { superseded }) return
@@ -836,8 +870,25 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
             }
 
         private suspend fun playMessage(reply: BoundReply, item: Prefetched): MessageOutcome {
+            val recording = item.message.recording
+            if (recording != null) return playRecording(item.message.messageId, recording)
             if (item.cached != null) return playCached(reply, item)
             return if (reply.bound.capabilities == null) playUnary(reply, item.message) else playStreaming(reply, item)
+        }
+
+        /** A recording that fails is reported and the reply goes on with its next message. */
+        private suspend fun playRecording(messageId: Int, recording: VoiceRecording): MessageOutcome {
+            currentCoroutineContext().ensureActive()
+            if (!beginPlayback()) return MessageOutcome.Terminal
+            // cancel() marks the queue before it stops the delegate, so a stop from here on is not lost.
+            val result = delegate.playRecordingIfWanted(recording, isWanted = { !isStopped() }) {
+                notifySpeechStart(recordTtfa = false)
+                notifyMessageStart(messageId)
+            }
+            if (isStopped()) return MessageOutcome.Terminal
+            if (result == RecordingPlayback.PLAYED) notifyMessageEnd(messageId) else notifyMessageFailed(messageId)
+            // Rate 0: the recording's track has another rate, so no pause is rendered after it.
+            return MessageOutcome.Played(rate = 0)
         }
 
         private suspend fun playCached(reply: BoundReply, item: Prefetched): MessageOutcome {
@@ -1220,6 +1271,7 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
         }
 
         private fun resolveMessage(bound: BoundSpeech, gender: TtsGender, message: QueuedMessage): Prefetched {
+            if (message.recording != null) return Prefetched(message, null, null)
             val cached = if (persistPhrases) cachedPcm(phraseKey(bound, gender, message.text)) else null
             if (cached != null) {
                 Log.i(TAG, "online message cached: backend=${bound.backendId} chars=${message.text.length} tier=${cached.tier}")
@@ -1364,7 +1416,8 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
                 if (!handed.add(message.messageId)) return
                 synchronized(handoffLock) { handoffMessageIds += message.messageId }
                 if (handOffCount > 0) local.endMessage()
-                local.enqueue(message.text)
+                val recording = message.recording
+                if (recording != null) local.enqueueRecording(recording) else local.enqueue(message.text)
                 handOffCount++
             }
             handOff(startMessage)
@@ -1439,8 +1492,11 @@ class TtsRouter @Suppress("LongParameterList") constructor( // DI-provided lambd
     }
 }
 
-/** One sealed output message: the full sanitized text sent in ONE online request. */
-private data class QueuedMessage(val messageId: Int, val text: String)
+/**
+ * One sealed output message: the full sanitized text sent in ONE online request, or a
+ * [recording] (with blank [text]) that is only played and costs no request.
+ */
+private data class QueuedMessage(val messageId: Int, val text: String, val recording: VoiceRecording? = null)
 
 private enum class QueueMode { REPLY, SINGLE, PREVIEW }
 

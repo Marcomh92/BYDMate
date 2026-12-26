@@ -85,6 +85,55 @@ class PhraseCatalog {
     fun messageAnotherAlphabet(language: VoiceLanguage): String =
         assistantPhrases(language).anotherAlphabet
 
+    /** `<sender> sent a photo.` for a message that is only a picture. */
+    fun photoSent(language: VoiceLanguage, sender: String): String =
+        fill(assistantPhrases(language).photoSent, SENDER to sender)
+
+    /** `<sender> sent a photo in <group>.` */
+    fun photoSentInGroup(language: VoiceLanguage, sender: String, group: String): String =
+        fill(assistantPhrases(language).photoSentInGroup, SENDER to sender, GROUP to group)
+
+    /** `<sender> sent a voice message in <group>.` */
+    fun voiceMessageSentInGroup(language: VoiceLanguage, sender: String, group: String): String =
+        fill(assistantPhrases(language).voiceMessageSentInGroup, SENDER to sender, GROUP to group)
+
+    /** The voice message couldn't be fetched over the link to the phone. */
+    fun recordingNotFetched(language: VoiceLanguage): String = assistantPhrases(language).recordingNotFetched
+
+    /** `<sender> sent a voice message.`, spoken before the recording is played. */
+    fun voiceMessageSent(language: VoiceLanguage, sender: String): String =
+        fill(assistantPhrases(language).voiceMessageSent, SENDER to sender)
+
+    /** `Message from <sender>. Shall I read it?` offered for a new message. */
+    fun readOffer(language: VoiceLanguage, sender: String): String =
+        fill(assistantPhrases(language).readOffer, SENDER to sender)
+
+    /** `Shall I continue?` asked after the first part of a long message. */
+    fun continuePrompt(language: VoiceLanguage): String = assistantPhrases(language).continuePrompt
+
+    /** Shall I continue with the message from {sender}? after another chat was spoken of. */
+    fun continuePromptFrom(language: VoiceLanguage, sender: String): String =
+        fill(assistantPhrases(language).continuePromptFrom, SENDER to sender)
+
+    /** Reply to {sender}? after another chat was spoken of. */
+    fun replyPromptTo(language: VoiceLanguage, sender: String): String =
+        fill(assistantPhrases(language).replyPromptTo, SENDER to sender)
+
+    /** The voice message can't be provided by this phone or its companion app version. */
+    fun recordingUnsupported(language: VoiceLanguage): String = assistantPhrases(language).recordingUnsupported
+
+    /** The companion app has no access to voice notes; tells the driver to allow it there. */
+    fun recordingNoAccess(language: VoiceLanguage): String = assistantPhrases(language).recordingNoAccess
+
+    /** The phone found no recording that belongs to the message. */
+    fun recordingNotFound(language: VoiceLanguage): String = assistantPhrases(language).recordingNotFound
+
+    /** The recording is not downloaded on the phone yet. */
+    fun recordingNotDownloaded(language: VoiceLanguage): String = assistantPhrases(language).recordingNotDownloaded
+
+    /** The recording arrived but could not be played. */
+    fun recordingUnplayable(language: VoiceLanguage): String = assistantPhrases(language).recordingUnplayable
+
     /** `Reply?` asked after a message read-out (Section 4.6.4). */
     fun replyPrompt(language: VoiceLanguage): String = assistantPhrases(language).replyPrompt
 

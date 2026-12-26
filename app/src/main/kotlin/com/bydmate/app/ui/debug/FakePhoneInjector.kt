@@ -2,6 +2,10 @@
 
 package com.bydmate.app.ui.debug
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -44,9 +48,14 @@ import com.bydmate.app.phonelink.LinkDebugOptions
 import com.bydmate.app.phonelink.LinkTrace
 import com.bydmate.app.phonelink.LinkTraceEntry
 import com.bydmate.app.phonelink.PhoneCallState
+import com.bydmate.app.phonelink.PhoneMediaKind
 import com.bydmate.app.ui.theme.BydTheme
+import com.bydmate.app.voice.online.WavCodec
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.io.ByteArrayOutputStream
 import javax.inject.Inject
+import kotlin.math.PI
+import kotlin.math.sin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -99,6 +108,23 @@ class FakePhoneInjectorViewModel @Inject constructor(
         fakePhone.injectMessage(title = FAKE_CONTACT_NAME, text = text, senderName = FAKE_CONTACT_NAME, senderNumber = FAKE_NUMBER)
     }
 
+    /** Injects a message of the fake contact with a generated picture, recording or long text. */
+    fun injectSample(sample: FakeSample) {
+        val (bytes, kind, mime) = when (sample) {
+            FakeSample.IMAGE -> Triple(testPicture(), PhoneMediaKind.IMAGE, "image/png")
+            FakeSample.VOICE_MESSAGE -> Triple(testRecording(), PhoneMediaKind.AUDIO, "audio/wav")
+            FakeSample.LONG_TEXT -> return injectMessage(longTestText())
+        }
+        fake?.injectMediaMessage(
+            title = FAKE_CONTACT_NAME,
+            bytes = bytes,
+            kind = kind,
+            mime = mime,
+            senderName = FAKE_CONTACT_NAME,
+            senderNumber = FAKE_NUMBER,
+        )
+    }
+
     /** Injects a ringing call state. */
     fun injectRinging() {
         fake?.injectCallState(PhoneCallState.RINGING, number = FAKE_NUMBER, name = FAKE_CONTACT_NAME)
@@ -141,6 +167,43 @@ class FakePhoneInjectorViewModel @Inject constructor(
         private const val TRACE_SHOWN = 20
     }
 }
+
+/** The media and long-text messages the injector can generate. */
+enum class FakeSample { IMAGE, VOICE_MESSAGE, LONG_TEXT }
+
+private const val PICTURE_WIDTH = 800
+private const val PICTURE_HEIGHT = 600
+private const val BEEP_COUNT = 4
+private const val BEEP_HZ = 440
+private const val BEEP_SAMPLE_RATE = 16_000
+private const val BEEP_AMPLITUDE = 0.4f
+
+// About 1800 characters, past the longest part read in one go.
+private const val LONG_TEXT_SENTENCES = 40
+
+private fun testPicture(): ByteArray {
+    val bitmap = Bitmap.createBitmap(PICTURE_WIDTH, PICTURE_HEIGHT, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    canvas.drawColor(Color.BLUE)
+    val paint = Paint().apply { color = Color.YELLOW }
+    canvas.drawCircle(PICTURE_WIDTH / 2f, PICTURE_HEIGHT / 2f, PICTURE_HEIGHT / 3f, paint)
+    val output = ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
+    bitmap.recycle()
+    return output.toByteArray()
+}
+
+/** One 440 Hz beep in each of [BEEP_COUNT] seconds, as WAV. */
+private fun testRecording(): ByteArray {
+    val samples = FloatArray(BEEP_COUNT * BEEP_SAMPLE_RATE) { index ->
+        val isBeep = index % BEEP_SAMPLE_RATE < BEEP_SAMPLE_RATE / 2
+        if (isBeep) BEEP_AMPLITUDE * sin(2 * PI * BEEP_HZ * index / BEEP_SAMPLE_RATE).toFloat() else 0f
+    }
+    return WavCodec.encodeWav(samples, BEEP_SAMPLE_RATE)
+}
+
+private fun longTestText(): String =
+    List(LONG_TEXT_SENTENCES) { "This is sentence ${it + 1} of a long test message." }.joinToString(" ")
 
 /**
  * Debug-only fake-phone injector shown inside the debug chat (plan section 4.3.5).
@@ -203,6 +266,18 @@ internal fun FakePhoneInjectorSection(viewModel: FakePhoneInjectorViewModel = hi
             FakeActionButton(stringResource(R.string.agent_chat_fake_message_send)) {
                 viewModel.injectMessage(messageText)
                 messageText = ""
+                viewModel.refreshTrace()
+            }
+            FakeActionButton(stringResource(R.string.agent_chat_fake_image)) {
+                viewModel.injectSample(FakeSample.IMAGE)
+                viewModel.refreshTrace()
+            }
+            FakeActionButton(stringResource(R.string.agent_chat_fake_voice)) {
+                viewModel.injectSample(FakeSample.VOICE_MESSAGE)
+                viewModel.refreshTrace()
+            }
+            FakeActionButton(stringResource(R.string.agent_chat_fake_long_text)) {
+                viewModel.injectSample(FakeSample.LONG_TEXT)
                 viewModel.refreshTrace()
             }
             FakeActionButton(stringResource(R.string.agent_chat_fake_ring)) {

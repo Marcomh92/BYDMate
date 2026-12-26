@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.capabilities.navigation
 
+import android.util.Log
 import com.bydmate.app.assistant.capabilities.CapabilityScope
 import com.bydmate.app.assistant.capabilities.calendar.eventInstanceKey
 import com.bydmate.app.assistant.capabilities.capabilityScope
@@ -24,6 +25,7 @@ import com.bydmate.app.assistant.ports.RouteMode
 import com.bydmate.app.assistant.ports.SavedPlacesPort
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
+import com.bydmate.app.assistant.tools.ToolClock
 import com.bydmate.app.assistant.tools.ToolConcurrency
 import com.bydmate.app.assistant.tools.ToolContext
 import com.bydmate.app.assistant.tools.ToolPolicy
@@ -54,6 +56,7 @@ enum class NavigateStatus {
     NO_LOCATION,
     KEY_MISSING,
     TIMEOUT,
+    OUTCOME_UNKNOWN,
     UNAVAILABLE,
     FAILED,
 }
@@ -83,6 +86,10 @@ enum class NavigateStatus {
  * An event ref routes to its projected place (D-13): at the `busy` detail level the event has
  * no place, so the result is `no_location`, and the route label is always the neutral
  * appointment label (O-3).
+ *
+ * The call returns inside its tool timeout: address lookups stop early enough to leave
+ * [LAUNCH_RESERVE_MS] for the launch, and the launch carries the deadline. `timeout` means
+ * nothing was sent to the navigator, `outcome_unknown` that it was sent but not confirmed.
  */
 @Suppress("LongParameterList") // injected tool collaborators; the optional calendar projection ports default to null in direct tests
 class NavigateTool @Inject constructor(
@@ -135,15 +142,18 @@ class NavigateTool @Inject constructor(
 
     override suspend fun execute(args: ValidatedArgs, ctx: ToolContext): ToolResult {
         val startedAtMs = System.currentTimeMillis()
+        val startedTickMs = ToolClock.System.nowMs()
         val scope = ctx.capabilityScope() ?: return ToolResult.internalError()
         val rawTo = args.string("to")?.trim().orEmpty()
         if (rawTo.isEmpty()) return ToolResult.invalidArgs("Parameter \"to\" must not be blank.")
+        val deadlineMs = startedAtMs + TOOL_TIMEOUT_MS - POST_LAUNCH_SAFETY_MS
         val resolver = DestinationResolver(
             scope, routeLauncher, memory, savedPlaces, contacts,
             language = settings::voiceLanguage,
             navigatorId = settings::routeNavigator,
             eventDetail = eventDetailLookup(settings, calendarCache),
             zone = { phoneTime?.calendarZone() ?: ZoneId.systemDefault() },
+            resolveByMs = startedTickMs + TOOL_TIMEOUT_MS - POST_LAUNCH_SAFETY_MS - LAUNCH_RESERVE_MS,
         )
         val mode = parseMode(args.enumValue("mode"))
         var stopRef: String? = null
@@ -173,7 +183,7 @@ class NavigateTool @Inject constructor(
             via = via.destinations,
             app = args.string("app")?.trim()?.takeIf { it.isNotEmpty() },
             approximate = destinationApproximate || via.approximate,
-            postLaunchDeadlineMs = startedAtMs + TOOL_TIMEOUT_MS - POST_LAUNCH_SAFETY_MS,
+            postLaunchDeadlineMs = deadlineMs,
             sourceRef = sourceRef,
             contentOrigin = routeOrigin(
                 mode,
@@ -182,7 +192,8 @@ class NavigateTool @Inject constructor(
             ),
         )
         scope.screenCards.closeForAction()
-        return launchResult(routeLauncher.launch(request), destination, destinationApproximate, via, stopRef)
+        val outcome = routeLauncher.launchTimed(request, startedTickMs)
+        return launchResult(outcome, destination, destinationApproximate, via, stopRef)
     }
 
     /**
@@ -367,6 +378,11 @@ class NavigateTool @Inject constructor(
             hint = "The configured navigator cannot do this. Tell the driver plainly.",
         )
         RouteLaunchFailure.NOT_FOUND -> ToolResult.fail(NavigateStatus.NOT_FOUND)
+        RouteLaunchFailure.TIMEOUT -> ToolResult.fail(NavigateStatus.TIMEOUT, hint = TIMEOUT_HINT)
+        RouteLaunchFailure.OUTCOME_UNKNOWN -> ToolResult.fail(
+            NavigateStatus.OUTCOME_UNKNOWN,
+            hint = OUTCOME_UNKNOWN_HINT,
+        )
         RouteLaunchFailure.UNAVAILABLE -> ToolResult.fail(NavigateStatus.UNAVAILABLE)
         RouteLaunchFailure.FAILED -> ToolResult.fail(NavigateStatus.FAILED)
     }
@@ -377,6 +393,18 @@ class NavigateTool @Inject constructor(
 
         /** Margin kept before [TOOL_TIMEOUT_MS] so the tool returns its result instead of timing out. */
         const val POST_LAUNCH_SAFETY_MS = 500L
+
+        /** Part of the deadline address lookups leave for the split exit and the launch. */
+        const val LAUNCH_RESERVE_MS = 4_000L
+
+
+        const val TIMEOUT_HINT =
+            "Nothing was sent to the navigation app because it took too long. Tell the driver and " +
+                "offer to try again."
+
+        const val OUTCOME_UNKNOWN_HINT =
+            "The request was sent to the navigation app but not confirmed in time, so it may have " +
+                "worked. Do not say it failed or succeeded; check route_status before retrying."
 
         /** D2.6: Maps guides a route the app did not start and does not expose its destination. */
         const val NEEDS_FINAL_DESTINATION_HINT =
@@ -392,6 +420,24 @@ class NavigateTool @Inject constructor(
             "Google Maps guides one stop at a time; the next leg starts automatically when you arrive."
     }
 }
+
+/** Launches [request] and logs, without content, how long resolving since [startedTickMs] and the launch took. */
+private suspend fun RouteLauncherPort.launchTimed(
+    request: RouteLaunchRequest,
+    startedTickMs: Long,
+): RouteLaunchOutcome {
+    val launchedTickMs = ToolClock.System.nowMs()
+    val outcome = launch(request)
+    Log.i(
+        TIMING_TAG,
+        "navigate step: resolve=${launchedTickMs - startedTickMs}ms " +
+            "launch=${ToolClock.System.nowMs() - launchedTickMs}ms mode=${request.mode}",
+    )
+    return outcome
+}
+
+/** Logged under RouteStarter so the LogRecorder allowlist keeps the timing line. */
+private const val TIMING_TAG = "RouteStarter"
 
 /**
  * True when [typed] repeats [location]: two or more words that all occur in it, the same text

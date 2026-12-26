@@ -116,6 +116,9 @@
     <string name="agent_chat_fake_hide" tools:ignore="MissingTranslation">Скрыть</string>
     <string name="agent_chat_fake_message_text" tools:ignore="MissingTranslation">Текст сообщения</string>
     <string name="agent_chat_fake_message_send" tools:ignore="MissingTranslation">Отправить сообщение</string>
+    <string name="agent_chat_fake_image" tools:ignore="MissingTranslation">Фото</string>
+    <string name="agent_chat_fake_voice" tools:ignore="MissingTranslation">Голосовое сообщение</string>
+    <string name="agent_chat_fake_long_text" tools:ignore="MissingTranslation">Длинный текст</string>
     <string name="agent_chat_fake_ring" tools:ignore="MissingTranslation">Входящий звонок</string>
     <string name="agent_chat_fake_idle" tools:ignore="MissingTranslation">Звонок завершён</string>
     <string name="agent_chat_fake_missed" tools:ignore="MissingTranslation">Пропущенный звонок</string>

@@ -11,6 +11,7 @@ import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.ModelViews
 import com.bydmate.app.assistant.entities.Provenance
 import com.bydmate.app.assistant.ports.CONTACTS_LOADING_HINT
+import com.bydmate.app.assistant.ports.CONTACTS_UNAVAILABLE_HINT
 import com.bydmate.app.assistant.ports.ContactDetailsOutcome
 import com.bydmate.app.assistant.ports.ContactDetailsRecord
 import com.bydmate.app.assistant.ports.ContactMatch
@@ -192,7 +193,7 @@ class ContactDetailsTool @Inject constructor(
             hint = PERMISSION_HINT,
         )
         PortFailure.TIMEOUT -> ToolResult.fail(ContactDetailsStatus.TIMEOUT)
-        PortFailure.UNAVAILABLE -> ToolResult.fail(ContactDetailsStatus.UNAVAILABLE)
+        PortFailure.UNAVAILABLE -> ToolResult.fail(ContactDetailsStatus.UNAVAILABLE, hint = CONTACTS_UNAVAILABLE_HINT)
         else -> ToolResult.fail(ContactDetailsStatus.FAILED)
     }
 

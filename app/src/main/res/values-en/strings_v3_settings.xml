@@ -112,6 +112,9 @@
     <string name="settings_v3_messages_sound_hint" tools:ignore="MissingTranslation">Short chime on a new message.</string>
     <string name="settings_v3_messages_auto_read_title" tools:ignore="MissingTranslation">Read automatically</string>
     <string name="settings_v3_messages_auto_read_hint" tools:ignore="MissingTranslation">Read new messages aloud without a tap.</string>
+    <string name="settings_v3_messages_offer_aloud_title" tools:ignore="MissingTranslation">Ask aloud</string>
+    <string name="settings_v3_messages_offer_aloud_hint" tools:ignore="MissingTranslation">With automatic reading off, the assistant asks aloud whether to read a new message.</string>
+    <string name="settings_v3_messages_read_chars_full" tools:ignore="MissingTranslation">Full message</string>
     <string name="settings_v3_messages_offline_voice_title" tools:ignore="MissingTranslation">Read with the offline voice</string>
     <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Read messages with the local voice, so the text is not sent to the online voice provider. When you ask about a message, the AI model sees its text and the answer, including quoted text, is spoken by your chosen voice (online if that voice is online).</string>
     <string name="settings_v3_messages_main_hint" tools:ignore="MissingTranslation">Show notifications and read phone messages aloud. Applies from the next conversation.</string>
@@ -126,7 +129,7 @@
     <string name="settings_v3_messages_ai_always" tools:ignore="MissingTranslation">Always</string>
     <string name="settings_v3_messages_ai_never" tools:ignore="MissingTranslation">Never</string>
     <string name="settings_v3_messages_read_chars_title" tools:ignore="MissingTranslation">Read up to</string>
-    <string name="settings_v3_messages_read_chars_hint" tools:ignore="MissingTranslation">How many characters of a message to read aloud.</string>
+    <string name="settings_v3_messages_read_chars_hint" tools:ignore="MissingTranslation">How many characters of a message to read at a time. If there is more, the assistant asks whether to continue.</string>
     <string name="settings_v3_messages_groups_title" tools:ignore="MissingTranslation">Group chats</string>
     <string name="settings_v3_messages_groups_hint" tools:ignore="MissingTranslation">How group-chat messages appear on the strip.</string>
     <string name="settings_v3_messages_group_show" tools:ignore="MissingTranslation">Show</string>

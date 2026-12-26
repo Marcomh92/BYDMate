@@ -18,35 +18,29 @@ import com.bydmate.app.assistant.entities.EntityLevel
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.entities.EntityStore
 import com.bydmate.app.assistant.entities.Provenance
-import com.bydmate.app.assistant.initiative.Initiative
 import com.bydmate.app.assistant.initiative.InitiativeEngine
-import com.bydmate.app.assistant.initiative.InitiativeKind
-import com.bydmate.app.assistant.initiative.InitiativePriority
-import com.bydmate.app.assistant.initiative.InitiativeReadOut
+import com.bydmate.app.assistant.ports.MessageAnswerPort
 import com.bydmate.app.assistant.ports.MessagesPort
 import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.ReplyTarget
 import com.bydmate.app.assistant.ports.ThreadMessageLine
-import com.bydmate.app.assistant.stage.MessageReadOutStart
-import com.bydmate.app.assistant.stage.PhraseCatalog
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.capabilities.messages.MessageTextCleanup
 import com.bydmate.app.phonelink.LinkContentGate
 import com.bydmate.app.phonelink.LinkContentHolder
 import com.bydmate.app.phonelink.LinkMessagesSource
 import com.bydmate.app.phonelink.LinkResult
+import com.bydmate.app.phonelink.PhoneMedia
 import com.bydmate.app.phonelink.PhoneMessageSender
 import com.bydmate.app.phonelink.PhoneMessageThread
 import com.bydmate.app.phonelink.PhoneMessagesRemoved
 import com.bydmate.app.phonelink.PhoneRemovedReason
 import com.bydmate.app.ui.assistant.strip.Notifier
 import com.bydmate.app.ui.assistant.strip.StripSpec
-import com.bydmate.app.voice.TtsVoiceCatalog
 import com.bydmate.app.voice.VoiceLanguage
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Provider
 import kotlinx.coroutines.CancellationException
@@ -64,7 +58,7 @@ enum class ThreadState(val wire: String) {
 }
 
 /**
- * The head unit's messages inbox and read-out driver (Section 4.6, AV-16, AV-18).
+ * The head unit's messages inbox (Section 4.6, AV-16).
  *
  * Threads live in memory only: `messages.posted` adds new messages, `messages.removed` drops a
  * thread whose phone notification left, and the connect-time `messages.active` catch-up becomes
@@ -74,30 +68,28 @@ enum class ThreadState(val wire: String) {
  * "not played" event).
  *
  * Every thread gets one ref `t<n>` for the service lifetime; entities are snapshots put into the
- * turn's [EntityStore] by the tools. [unread] feeds `<context unread>`. All phone content is
- * cleared by [clearLinkContent] through [LinkContentGate] (ignition off, 10 minutes link down,
- * unpairing) and by [pruneLinkContent] when older than two hours; threads also expire after
- * `messages_keep_min`.
+ * turn's [EntityStore] by the tools. All phone content is cleared by [clearLinkContent] through
+ * [LinkContentGate] (ignition off, 10 minutes link down, unpairing) and by [pruneLinkContent]
+ * when older than two hours; threads also expire after `messages_keep_min`.
  *
- * A read-out is spoken through [Stage.announceMessageReadOut] with a `sender · app` dialog
- * placeholder (the message text never shows on screen), marked played, recorded as an event,
- * optionally marked read on the phone (`messages_play_marks_read`) and followed by a template
- * SYSTEM `message_played` turn asking "Reply?". Automatic reading (`messages_auto_read`) submits
- * the same read-out as a P1 initiative so the hold rules decide when it is spoken; queued
- * read-outs are cancelled when the inbox is cleared (AV-16).
+ * What is shown, asked and read, and when, is decided by the message queue ([MessageExchange]):
+ * one chat at a time. While a chat has the floor, [unread] and the new-message events hold the
+ * other chats back (Q-13); [list] always shows all.
  *
- * Strip batches carry the sender, app, count and time only; the link contract sends no app
- * icon, so the strip's optional icon slot stays empty.
+ * @param registerAnswers hands the voice layer the taker of yes/no answers, before the first
+ *   question is asked.
+ * @param withdrawQuestion stops a spoken question whose offer is gone and closes its window.
+ * @param elapsedMs monotonic milliseconds for the queue's timeouts.
  */
-@Suppress("TooManyFunctions", "LongParameterList", "LargeClass") // one inbox service: ingestion, strip, read-out and clearing
+@Suppress("TooManyFunctions", "LongParameterList", "LargeClass") // one inbox service: ingestion, port, removal and clearing
 class MessagesService internal constructor(
     private val settings: AssistantSettings,
     private val linkMessages: LinkMessagesSource,
     private val notifier: Notifier,
-    private val stage: Stage,
+    stage: Stage,
     private val contentGate: LinkContentGate,
     private val engine: Provider<AssistantEngine>,
-    private val initiatives: Provider<InitiativeEngine>,
+    initiatives: Provider<InitiativeEngine>,
     private val scope: CoroutineScope? = null,
     /** Phone-aligned clock (D-4): message timestamps, keep-unread expiry and last-off compare in phone time (LNK-7/MSG-06). */
     private val phoneTime: PhoneTimeSource,
@@ -107,6 +99,9 @@ class MessagesService internal constructor(
      * messages as allowed for direct test calls; Hilt always injects the singleton.
      */
     private val phoneContent: PhoneContentAccess? = null,
+    registerAnswers: (MessageAnswerPort) -> Unit = {},
+    withdrawQuestion: () -> Unit = {},
+    elapsedMs: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
 ) : MessagesPort, UnreadThreadsSource, LinkContentHolder {
 
     /** True while the driver allows phone messages (D-1). */
@@ -114,7 +109,6 @@ class MessagesService internal constructor(
 
     private val lock = Any()
     private val startLock = Any()
-    private val phrases = PhraseCatalog()
     private val seq = AtomicLong()
 
     @Volatile
@@ -123,14 +117,30 @@ class MessagesService internal constructor(
     private val threadsByRef = LinkedHashMap<EntityRef, InboxThread>()
     private val refByThreadId = HashMap<String, EntityRef>()
     private val seenKeys = HashSet<MessageKey>()
-    private val markedReadByUs = HashSet<String>()
-    private val messageInitiativeIds = LinkedHashSet<String>()
-    /** Ids registered but possibly not yet submitted; removing one revokes that submit. */
-    private val pendingSubmitIds = HashSet<String>()
-    private val autoReadIdByRef = HashMap<EntityRef, String>()
-    private val autoReadInFlightByRef = HashMap<EntityRef, String>()
-    private val autoReadFollowUpRefs = HashSet<EntityRef>()
+    private val markedReadByUs = HashMap<String, Set<String>>()
+    private val repliedByUs = HashMap<String, Set<String>>()
+
+    /** Content dropped for its age and not reported to the queue yet. */
+    private val expired = ArrayList<Expired>()
+
+    /** Events and strips of a chat (null: of no single chat) that wait for the floor (Q-13). */
+    private val waitingForFloor = ArrayList<Pair<String?, () -> Unit>>()
     private var nextThreadOrdinal = 0
+
+    private val exchange = MessageExchange(
+        inbox = inboxView(),
+        settings = settings,
+        stage = stage,
+        notifier = notifier,
+        engine = engine,
+        initiatives = initiatives,
+        linkMessages = linkMessages,
+        scope = scope,
+        phoneTime = phoneTime,
+        elapsedMs = elapsedMs,
+        registerAnswers = registerAnswers,
+        withdrawQuestion = withdrawQuestion,
+    )
 
     /**
      * Starts collecting `messages.posted`, `messages.removed` and `messages.active` and registers
@@ -156,42 +166,60 @@ class MessagesService internal constructor(
 
     /**
      * Returns the unplayed, undismissed threads for `<context unread>`, oldest chats first
-     * (MSG-17). Keep-unread expiry is judged on the phone clock, not on [nowMs], so a caller
-     * with a wrong clock can never delete the inbox (D-4).
+     * (MSG-17); while a chat has the floor only that one (Q-13). Keep-unread expiry is judged on
+     * the phone clock, not on [nowMs], so a caller with a wrong clock can never delete the inbox
+     * (D-4).
      */
-    override fun unread(nowMs: Long): List<Entity.Thread> = synchronized(lock) {
-        pruneExpiredLocked(phoneTime.phoneNowMs())
-        if (!allowsMessages()) return@synchronized emptyList()
-        threadsByRef.values
-            .filter { it.state == ThreadState.NEW || it.state == ThreadState.NOTIFIED }
-            .sortedWith(compareBy<InboxThread> { it.lastAtMs }.thenBy { it.ref.value })
-            .map { snapshotLocked(it, includeMessages = false, turnId = 0L) }
+    override fun unread(nowMs: Long): List<Entity.Thread> = unreadThreads(exchange.floorChatKey)
+
+    override fun unreadOfAllChats(nowMs: Long): List<Entity.Thread> = unreadThreads(onlyRef = null)
+
+    private fun unreadThreads(onlyRef: String?): List<Entity.Thread> {
+        val threads = synchronized(lock) {
+            pruneExpiredLocked(phoneTime.phoneNowMs())
+            if (!allowsMessages()) return@synchronized emptyList()
+            threadsByRef.values
+                .filter { it.state == ThreadState.NEW || it.state == ThreadState.NOTIFIED }
+                .filter { onlyRef == null || it.ref.value == onlyRef }
+                .sortedWith(compareBy<InboxThread> { it.lastAtMs }.thenBy { it.ref.value })
+                .map { snapshotLocked(it, includeMessages = false, turnId = 0L) }
+        }
+        reportExpired()
+        return threads
     }
 
     /**
      * Lists the inbox threads newest first, putting each snapshot into [entities] so cards and
      * later refs resolve. Threads older than `messages_keep_min` are dropped first.
      */
-    override fun list(entities: EntityStore, turnId: Long): List<Entity.Thread> = synchronized(lock) {
-        pruneExpiredLocked(phoneTime.phoneNowMs())
-        if (!allowsMessages()) return@synchronized emptyList()
-        threadsByRef.values
-            .sortedWith(compareByDescending<InboxThread> { it.lastAtMs }.thenBy { it.ref.value })
-            .map { rec ->
-                val entity = snapshotLocked(rec, includeMessages = true, turnId = turnId)
-                entities.put(entity)
-                entity
-            }
+    override fun list(entities: EntityStore, turnId: Long): List<Entity.Thread> {
+        val threads = synchronized(lock) {
+            pruneExpiredLocked(phoneTime.phoneNowMs())
+            if (!allowsMessages()) return@synchronized emptyList()
+            threadsByRef.values
+                .sortedWith(compareByDescending<InboxThread> { it.lastAtMs }.thenBy { it.ref.value })
+                .map { rec ->
+                    val entity = snapshotLocked(rec, includeMessages = true, turnId = turnId)
+                    entities.put(entity)
+                    entity
+                }
+        }
+        reportExpired()
+        return threads
     }
 
     /** Returns the current snapshot of [ref], puts it into [entities], or null when it isn't in the inbox. */
-    override fun resolve(ref: EntityRef, entities: EntityStore, turnId: Long): Entity.Thread? = synchronized(lock) {
-        pruneExpiredLocked(phoneTime.phoneNowMs())
-        if (!allowsMessages()) return@synchronized null
-        val rec = threadsByRef[ref] ?: return@synchronized null
-        val entity = snapshotLocked(rec, includeMessages = true, turnId = turnId)
-        entities.put(entity)
-        entity
+    override fun resolve(ref: EntityRef, entities: EntityStore, turnId: Long): Entity.Thread? {
+        val thread = synchronized(lock) {
+            pruneExpiredLocked(phoneTime.phoneNowMs())
+            if (!allowsMessages()) return@synchronized null
+            val rec = threadsByRef[ref] ?: return@synchronized null
+            val entity = snapshotLocked(rec, includeMessages = true, turnId = turnId)
+            entities.put(entity)
+            entity
+        }
+        reportExpired()
+        return thread
     }
 
     /** Model-facing masked message texts of thread [ref] (`messages{text}`), or null when absent. */
@@ -215,7 +243,7 @@ class MessagesService internal constructor(
                     text = MessageTextCleanup.forModel(message.text, language, maskCodes, shortCode),
                 )
             }
-        }
+        }.also { reportExpired() }
 
     /** The facts needed to build a reply proposal for thread [ref], or null when it isn't in the inbox. */
     override fun replyTarget(ref: EntityRef): ReplyTarget? = synchronized(lock) {
@@ -232,148 +260,30 @@ class MessagesService internal constructor(
             groupTitle = if (rec.group) ContextSanitizer.title(rec.title) else null,
             canReply = rec.canReply,
         )
-    }
+    }.also { reportExpired() }
 
     /**
-     * Speaks thread [ref]'s unplayed messages aloud (or its stored messages when nothing is
-     * unplayed). Once the audio finished, marks them played, records the `played` event, marks
-     * the thread read on the phone when `messages_play_marks_read` is on and asks "Reply?"
-     * through a template SYSTEM turn; an interrupted read-out stays unread. Returns false when
-     * [ref] isn't in the inbox, no readable text remains, or the Stage could not speak the
-     * read-out (spoken output off); in those cases nothing is marked played and no event is
-     * recorded. True means the read-out was handed to the Stage for speech.
+     * Reads thread [ref] aloud on the driver's request: it takes the floor at once, goes on where
+     * the last part stopped, else reads the unplayed messages, else the stored ones again.
+     * Returns false when [ref] isn't in the inbox, nothing of it can be said or speech is
+     * unavailable. True means the read-out was handed to speech or its recording is being
+     * fetched; messages count as played only once they were heard.
      */
-    override fun readAloud(ref: EntityRef): Boolean = readAloudAll(listOf(ref), skipHandled = false)
+    override fun readAloud(ref: EntityRef): Boolean = allowsMessages() && exchange.requestRead(ref.value)
 
     /**
-     * Speaks several threads in order as one read-out, for the earlier-messages summary strip
-     * (Section 4.6.1): each thread keeps its own read-out frame and length cap. Play
-     * ([interruptFirst]) interrupts a running turn or read-out first (MSG-03); handled threads
-     * are skipped when [skipHandled]. When no thread is left to read (handled or expired) nothing
-     * is interrupted and Play only removes the stale strips. Nothing speakable announces
-     * `PhraseCatalog.nothingToReadAloud` (MSG-15), and a missing forced offline voice announces
-     * `PhraseCatalog.offlineVoiceMissing` (SET-12). Returns false when none of the threads has
-     * readable messages or the Stage could not speak.
-     */
-    private fun readAloudAll(
-        refs: List<EntityRef>,
-        skipHandled: Boolean = true,
-        interruptFirst: Boolean = false,
-    ): Boolean {
-        if (!allowsMessages()) return false
-        val plans = synchronized(lock) {
-            pruneExpiredLocked(phoneTime.phoneNowMs())
-            readPlansLocked(refs, skipHandled)
-        }
-        if (plans.isEmpty()) {
-            if (interruptFirst) refs.forEach(::hideMessageStrip)
-            return false
-        }
-        if (interruptFirst) stage.interruptForMessagePlay()
-        val language = settings.voiceLanguage()
-        val readable = readablePlans(plans, language)
-        if (readable.isEmpty()) {
-            // MSG-15: nothing speakable remains (for example only emojis); say so instead of silence.
-            runCatching { stage.announceAppPhrase(phrases.nothingToReadAloud(language)) }
-            return false
-        }
-        return announceReadOut(readable, language)
-    }
-
-    private fun readPlansLocked(refs: List<EntityRef>, skipHandled: Boolean): List<ReadPlan> =
-        refs.mapNotNull { ref ->
-            val rec = threadsByRef[ref] ?: return@mapNotNull null
-            if (skipHandled && (rec.state == ThreadState.DISMISSED || rec.state == ThreadState.HANDLED_ON_PHONE)) {
-                return@mapNotNull null
-            }
-            val unplayed = rec.messages.filter { !it.played }
-            val target = if (skipHandled) unplayed else unplayed.ifEmpty { rec.messages }
-            if (target.isEmpty()) null else readPlanLocked(rec, target)
-        }
-
-    private fun readablePlans(plans: List<ReadPlan>, language: VoiceLanguage): List<Pair<ReadPlan, ReadOutText>> =
-        plans.mapNotNull { plan ->
-            val text = buildReadOut(plan, language)
-            if (text.spoken.isBlank()) null else plan to text
-        }
-
-    private fun announceReadOut(readable: List<Pair<ReadPlan, ReadOutText>>, language: VoiceLanguage): Boolean {
-        val spoken = readable.joinToString(" ") { it.second.spoken }
-        val displayed = readable.map { it.second.displayed }.distinct().joinToString(", ")
-        val committedDone = AtomicBoolean(false)
-        // A message replaced by the "another alphabet" phrase was never read: it stays unread.
-        val readPlans = readable.filterNot { it.second.anotherAlphabet }.map { it.first }
-        val onDrained = {
-            if (committedDone.compareAndSet(false, true)) {
-                val committed = commitReadOuts(readPlans)
-                committed.forEach { plan ->
-                    recordPlayedEvent(plan.ref, plan.messages.map { it.text }, plan.sender)
-                    if (settings.messagesPlayMarksRead() && plan.canMarkRead) markReadOnPhone(plan.threadId)
-                }
-                committed.filter { it.canReply }.lastOrNull()?.let(::askReply)
-            }
-        }
-        return when (stage.announceMessageReadOutOutcome(spoken, displayed, onDrained = onDrained)) {
-            MessageReadOutStart.STARTED -> true
-            MessageReadOutStart.OFFLINE_VOICE_MISSING -> {
-                // SET-12: tell the driver instead of silently falling back to an online voice.
-                announceOfflineVoiceMissing(language)
-                false
-            }
-            MessageReadOutStart.SPEECH_UNAVAILABLE -> {
-                // SET-12: with the offline voice forced, a read-out that could not start means the
-                // local voice is unavailable; announce it rather than staying silent. With spoken
-                // output off nothing is missing.
-                if (settings.messagesOfflineVoice() && settings.ttsEnabled()) announceOfflineVoiceMissing(language)
-                false
-            }
-        }
-    }
-
-    /** SET-12: announces that the forced offline voice is missing; the phrase never carries message text. */
-    private fun announceOfflineVoiceMissing(language: VoiceLanguage) {
-        runCatching { stage.announceAppPhrase(phrases.offlineVoiceMissing(language)) }
-    }
-
-    /**
-     * Marks the announced read-out plans played, dropping any thread cleared while speech
-     * started. A thread becomes [ThreadState.PLAYED] only when all its messages are played, so
-     * a message that arrived during the announcement stays unread.
-     */
-    private fun commitReadOuts(plans: List<ReadPlan>): List<ReadPlan> = synchronized(lock) {
-        plans.mapNotNull { plan ->
-            val rec = threadsByRef[plan.ref] ?: return@mapNotNull null
-            markPlayedLocked(rec, plan.messages.map { it.key }.toSet())
-            advancePlayedStateLocked(rec)
-            plan
-        }
-    }
-
-    private fun markPlayedLocked(rec: InboxThread, keys: Set<MessageKey>): Boolean {
-        var changed = false
-        for (message in rec.messages) {
-            if (message.key !in keys || message.played) continue
-            message.played = true
-            changed = true
-        }
-        return changed
-    }
-
-    private fun advancePlayedStateLocked(rec: InboxThread) {
-        if (rec.state in PLAYBACK_STATES && rec.messages.all { it.played }) {
-            rec.state = ThreadState.PLAYED
-        }
-    }
-
-    private fun allPlayedLocked(rec: InboxThread): Boolean =
-        rec.messages.isNotEmpty() && rec.messages.all { it.played }
-
-    /**
-     * Dismisses thread [ref] from the screen and unread list and records the `dismissed` event:
-     * the thread stays in the inbox with state [ThreadState.DISMISSED] (listable, unread count
-     * zero) until keep expiry or AV-16 clearing. Returns false when [ref] isn't in the inbox.
+     * Dismisses thread [ref] from the screen, the unread list and the queue and records the
+     * `dismissed` event: the thread stays in the inbox with state [ThreadState.DISMISSED]
+     * (listable, unread count zero) until keep expiry or AV-16 clearing. Returns false when
+     * [ref] isn't in the inbox.
      */
     override fun dismiss(ref: EntityRef): Boolean {
+        if (!markDismissed(ref)) return false
+        exchange.onDismissed(ref.value)
+        return true
+    }
+
+    private fun markDismissed(ref: EntityRef): Boolean {
         if (!allowsMessages()) return false
         val first = synchronized(lock) {
             pruneExpiredLocked(phoneTime.phoneNowMs())
@@ -382,52 +292,56 @@ class MessagesService internal constructor(
             val changed = rec.state != ThreadState.DISMISSED
             if (rec.state != ThreadState.REPLIED) rec.state = ThreadState.DISMISSED
             changed
-        } ?: return false
+        }
+        reportExpired()
+        if (first == null) return false
         hideMessageStrip(ref)
+        dropWaiting(ref)
         if (first) recordEvent(ConversationEvents.messageDismissed(ref), phoneTime.phoneNowMs(), ContentOrigin.PHONE)
         return true
     }
 
-    /** Marks thread [ref] replied after a successful `messages.reply`; clears its unread count. */
+    /**
+     * Marks thread [ref] replied after a successful `messages.reply`. Messages that arrived after
+     * the last read-out stay unread; otherwise the unread count is cleared and the chat leaves
+     * the queue.
+     */
     override fun markReplied(ref: EntityRef): Boolean {
-        val marked = synchronized(lock) {
-            if (!allowsMessages()) return@synchronized false
-            val rec = threadsByRef[ref] ?: return@synchronized false
-            rec.messages.forEach { it.played = true }
-            rec.state = ThreadState.REPLIED
-            true
-        }
-        if (marked) hideMessageStrip(ref)
-        return marked
+        val allAnswered = synchronized(lock) {
+            if (!allowsMessages()) return@synchronized null
+            val rec = threadsByRef[ref] ?: return@synchronized null
+            rec.messages
+                .filter { rec.presentedSeq == 0L || it.seq <= rec.presentedSeq }
+                .forEach { it.played = true }
+            repliedByUs[rec.threadId] = rec.messages.filter { it.played }.map { it.id }.toSet()
+            val answered = allPlayedLocked(rec)
+            if (answered) rec.state = ThreadState.REPLIED
+            answered
+        } ?: return false
+        if (!allAnswered) return true
+        hideMessageStrip(ref)
+        exchange.onDismissed(ref.value)
+        return true
     }
 
     /**
      * Drops all inbox content (ignition off, 10 minutes link down, unpairing, messages switched
-     * off) and its queued read-outs, and stops a read-out phrase that is still speaking (plan
-     * D-1/MSG-02): message bodies never keep playing after the content was cleared. The stopped
-     * read-out stays unread (MSG-03).
+     * off): the queue is emptied, the message card withdrawn, a read-out or recording stopped and
+     * media dropped (plan D-1/MSG-02, Q-8).
      */
     override fun clearLinkContent() {
-        val ids = synchronized(lock) {
+        synchronized(lock) {
             threadsByRef.clear()
             refByThreadId.clear()
             seenKeys.clear()
             markedReadByUs.clear()
-            autoReadIdByRef.clear()
-            autoReadInFlightByRef.clear()
-            autoReadFollowUpRefs.clear()
-            val queued = messageInitiativeIds.toList()
-            messageInitiativeIds.clear()
-            pendingSubmitIds.clear()
-            queued
+            repliedByUs.clear()
+            expired.clear()
+            waitingForFloor.clear()
         }
         hideAllMessageStrips()
-        runCatching { stage.stopMessageReadOut() }
-            .onFailure { error -> Log.w(TAG, "read-out stop failed: ${error.javaClass.simpleName}") }
-        ids.forEach { id ->
-            runCatching { initiatives.get().cancel(id, REASON_LINK_CONTENT_CLEARED) }
-                .onFailure { error -> Log.w(TAG, "read-out cancel failed: ${error.javaClass.simpleName}") }
-        }
+        runCatching { exchange.onCleared() }
+            .onFailure { error -> Log.w(TAG, "queue clearing failed: ${error.javaClass.simpleName}") }
     }
 
     private fun hideMessageStrip(ref: EntityRef) {
@@ -454,13 +368,27 @@ class MessagesService internal constructor(
                 }
                 if (rec.messages.isEmpty()) {
                     iterator.remove()
+                    expired.add(Expired(rec.ref, emptyList()))
                     if (refByThreadId[rec.threadId] == rec.ref) refByThreadId.remove(rec.threadId)
                 } else {
                     rec.lastAtMs = rec.messages.maxOf { it.tsMs }
+                    if (removed.isNotEmpty()) expired.add(Expired(rec.ref, removed.map { it.id }))
                 }
             }
             seenKeys.removeIf { key -> nowWallMs - key.tsMs > maxAgeMs }
         }
+        reportExpired()
+    }
+
+    /** Tells the queue what aged out, outside the inbox lock. */
+    private fun reportExpired() {
+        val due = synchronized(lock) { expired.toList().also { expired.clear() } }
+        if (due.isEmpty()) return
+        val report = {
+            due.forEach { exchange.onRemoved(it.ref.value, QueueRemovalReason.EXPIRED, it.messageIds) }
+        }
+        val background = scope
+        if (background == null) report() else background.launch { safely(report) }
     }
 
     private fun onPosted(thread: PhoneMessageThread) {
@@ -479,6 +407,7 @@ class MessagesService internal constructor(
         val result = synchronized(lock) {
             var total = 0
             val senders = LinkedHashSet<String>()
+            val modelSenders = LinkedHashSet<String>()
             val refs = LinkedHashSet<EntityRef>()
             val texts = ArrayList<String>()
             var latestMs = 0L
@@ -486,11 +415,12 @@ class MessagesService internal constructor(
                 val batch = backlogBatchLocked(thread, lastOff) ?: continue
                 total += batch.messageCount
                 senders += batch.sender.ifBlank { "?" }
+                modelSenders += modelName(batch).ifBlank { "?" }
                 refs += batch.ref
                 texts += batch.texts
                 latestMs = maxOf(latestMs, batch.lastAtMs)
             }
-            BacklogBatch(total, senders.toList(), refs.toList(), texts, latestMs)
+            BacklogBatch(total, senders.toList(), modelSenders.toList(), refs.toList(), texts, latestMs)
         }
         if (result.count <= 0) return
         notifyBacklog(result)
@@ -512,9 +442,9 @@ class MessagesService internal constructor(
         backlog: Boolean,
     ): NewMessageBatch? {
         val rec = threadForLocked(thread)
-        val before = rec.messages.size
         val eligible = storeMessagesLocked(thread, rec, lastOff)
-        if (rec.messages.size > before) markedReadByUs.remove(thread.threadId)
+        // What our own mark_read or reply covered is kept: a message that arrives before the echo
+        // stays unread, also if the phone marked it read with the others. Better heard twice.
         if (eligible.isNotEmpty()) {
             rec.state = if (backlog) ThreadState.NOTIFIED else ThreadState.NEW
             return newBatchLocked(rec, eligible)
@@ -555,7 +485,16 @@ class MessagesService internal constructor(
                 message.from.ifBlank { thread.sender?.name ?: thread.title },
                 ContextSanitizer.MAX_NAME_CHARS,
             )
-            val stored = StoredMessage(key, message.tsMs, from, message.text, played = seenBeforeOff)
+            val stored = StoredMessage(
+                seq = seq.incrementAndGet(),
+                key = key,
+                tsMs = message.tsMs,
+                from = from,
+                text = message.text,
+                truncated = message.truncated,
+                media = message.media,
+                played = seenBeforeOff,
+            )
             rec.messages.add(stored)
             rec.lastAtMs = maxOf(rec.lastAtMs, message.tsMs)
             if (!seenBeforeOff) eligible.add(stored)
@@ -570,40 +509,50 @@ class MessagesService internal constructor(
             appLabel = rec.appLabel,
             group = rec.group,
             messageCount = eligible.size,
-            unreadCount = rec.messages.count { !it.played },
             lastAtMs = rec.lastAtMs,
             texts = eligible.map { it.text },
         )
 
     private fun notifyNew(batch: NewMessageBatch) {
         if (!allowsMessages() || isCarOff()) return
-        val groupMode = if (batch.group) settings.messagesGroups() else MessagesGroups.SHOW
-        if (batch.group && groupMode == MessagesGroups.IGNORE) {
-            // "Ignore" suppresses both the strip and automatic reading for the group.
-            recordNewEvent(batch)
-            return
-        }
-        // No app icon on the strip: the link contract sends labels only, not icons.
-        val spec = StripSpec.message(
-            settings = settings,
-            sender = batch.sender,
-            app = batch.appLabel,
-            count = batch.unreadCount,
-            time = formatTime(batch.lastAtMs),
-            ref = batch.ref.value,
-            onPlay = ({ readAloudAll(listOf(batch.ref), skipHandled = false, interruptFirst = true) }),
-            onDismiss = ({ dismiss(batch.ref) }),
-            onExpire = ({}),
-            throttleChime = batch.group,
-        )
-        val effective = if (batch.group && groupMode == MessagesGroups.SILENT) spec.copy(chime = false) else spec
-        notifier.show(effective)
-        recordNewEvent(batch)
-        if (settings.messagesAutoRead()) submitAutoRead(batch.ref)
+        // "Ignore" keeps the group out of the queue: no strip, no question, no read-out.
+        val isIgnored = batch.group && settings.messagesGroups() == MessagesGroups.IGNORE
+        if (!isIgnored) exchange.onArrived(batch.ref.value)
+        whenPresentable(batch.ref.value) { recordNewEvent(batch) }
     }
 
+    /** Runs [action] now, or once [chatKey] has the floor or nobody has it (Q-13). */
+    private fun whenPresentable(chatKey: String?, action: () -> Unit) {
+        synchronized(lock) {
+            val floor = exchange.floorChatKey
+            if (floor != null && floor != chatKey) {
+                waitingForFloor.add(chatKey to action)
+                return
+            }
+        }
+        action()
+    }
+
+    /** A chat that was read or dismissed no longer tells the model about its new messages. */
+    private fun dropWaiting(ref: EntityRef) {
+        synchronized(lock) { waitingForFloor.removeAll { it.first == ref.value } }
+    }
+
+    private fun onFloorChanged(floor: String?) {
+        val due = synchronized(lock) {
+            val ready = waitingForFloor.filter { floor == null || it.first == floor }
+            waitingForFloor.removeAll(ready.toSet())
+            ready
+        }
+        due.forEach { safely(it.second) }
+    }
+
+    /** A group title is text others wrote, so an event line names a group by its ref. */
+    private fun modelName(batch: NewMessageBatch): String =
+        if (batch.group) batch.ref.value else ContextSanitizer.name(batch.sender)
+
     private fun recordNewEvent(batch: NewMessageBatch) {
-        val base = ConversationEvents.newMessage(batch.ref, ContextSanitizer.name(batch.sender), batch.appLabel)
+        val base = ConversationEvents.newMessage(batch.ref, modelName(batch), batch.appLabel)
         val line = when (settings.messagesAiText()) {
             MessagesAiText.ALWAYS -> withEventText(base, batch.texts, batch.sender)
             else -> base
@@ -620,25 +569,42 @@ class MessagesService internal constructor(
 
     private fun notifyBacklog(batch: BacklogBatch) {
         if (!allowsMessages() || isCarOff()) return
-        val modelSenders = batch.senders.joinToString(",") { ContextSanitizer.name(it) }
+        val modelSenders = batch.modelSenders.joinToString(",")
         val base = ConversationEvents.backlogMessages(batch.count, modelSenders)
         val line = when (settings.messagesAiText()) {
             MessagesAiText.ALWAYS -> withEventText(base, batch.texts, null)
             else -> base
         }
-        recordEvent(line, phoneTime.phoneNowMs(), eventOrigin(base, line))
+        val atMs = phoneTime.phoneNowMs()
+        whenPresentable(null) { recordEvent(line, atMs, eventOrigin(base, line)) }
         val spec = StripSpec.earlierMessages(
             settings = settings,
             sender = batch.senders.joinToString(", "),
+            screenSender = batch.modelSenders.joinToString(", "),
             count = batch.count,
             time = formatTime(batch.latestMs),
             ref = null,
-            onPlay = ({ readAloudAll(batch.refs, interruptFirst = true) }),
+            onPlay = ({ playBacklog(batch.refs) }),
             onDismiss = ({ batch.refs.forEach { dismiss(it) } }),
             onExpire = ({}),
         )
-        notifier.show(spec)
-        if (settings.messagesAutoRead()) batch.refs.forEach(::submitAutoRead)
+        whenPresentable(null) { notifier.show(spec) }
+        if (settings.messagesAutoRead()) batch.refs.forEach { exchange.onArrived(it.value) }
+    }
+
+    /** Play on the summary strip queues its chats in order, skipping handled ones (Q-12). */
+    private fun playBacklog(refs: List<EntityRef>) {
+        val waiting = synchronized(lock) {
+            refs.filter { ref ->
+                val rec = threadsByRef[ref] ?: return@filter false
+                rec.state !in HANDLED_STATES && !allPlayedLocked(rec)
+            }
+        }
+        if (waiting.isEmpty()) {
+            refs.forEach(::hideMessageStrip)
+            return
+        }
+        exchange.onPlayTapped(waiting.map { it.value })
     }
 
     private fun withEventText(base: String, texts: List<String>, sender: String?): String {
@@ -660,184 +626,18 @@ class MessagesService internal constructor(
         return if (clean.isEmpty()) base else "$base: $clean"
     }
 
-    private fun submitAutoRead(ref: EntityRef) {
-        if (!allowsMessages()) return
-        val plan = synchronized(lock) {
-            val rec = threadsByRef[ref] ?: return@synchronized null
-            if (rec.state == ThreadState.DISMISSED || rec.state == ThreadState.HANDLED_ON_PHONE) {
-                return@synchronized null
-            }
-            val target = rec.messages.filter { !it.played }
-            if (target.isEmpty()) return@synchronized null
-            readPlanLocked(rec, target)
-        } ?: return
-        val language = settings.voiceLanguage()
-        val text = buildReadOut(plan, language)
-        if (text.anotherAlphabet || text.spoken.isBlank()) return
-        val keys = plan.messages.map { it.key }.toSet()
-        val id = "auto-read-${ref.value}-${seq.incrementAndGet()}"
-        val initiative = Initiative(
-            id = id,
-            kind = InitiativeKind.MESSAGE_READING,
-            text = "",
-            priority = InitiativePriority.P1,
-            readOut = InitiativeReadOut(
-                spoken = text.spoken,
-                displayed = text.displayed,
-                onDelivered = { silent -> completeAutoRead(ref, keys, id, silent) },
-                isStillValid = { hasUnplayed(ref, keys) },
-            ),
-        )
-        val engine = initiatives.get()
-        if (!replacePendingAutoRead(ref, engine)) return
-        synchronized(lock) {
-            if (!hasUnplayedLocked(ref, keys)) return
-            autoReadFollowUpRefs.remove(ref)
-            autoReadIdByRef[ref] = id
-            registerInitiativeLocked(id)
-        }
-        submitRegistered(engine, initiative)
+    private fun markPlayedLocked(rec: InboxThread, ids: Set<String>) {
+        rec.messages.filter { it.id in ids }.forEach { it.played = true }
     }
 
-    private fun registerInitiativeLocked(id: String) {
-        messageInitiativeIds.add(id)
-        pendingSubmitIds.add(id)
-    }
-
-    /**
-     * Submits a registered [initiative] without holding the inbox lock: the engine calls back into
-     * the inbox, so submitting under the lock can deadlock. When the registration was revoked
-     * meanwhile (inbox cleared or read-out superseded) the initiative is cancelled again, so
-     * clearing never misses one (AV-16).
-     */
-    private fun submitRegistered(engine: InitiativeEngine, initiative: Initiative) {
-        val accepted = engine.submit(initiative)
-        val revoked = synchronized(lock) {
-            val wasRevoked = !pendingSubmitIds.remove(initiative.id)
-            if (!accepted) {
-                messageInitiativeIds.remove(initiative.id)
-                autoReadIdByRef.values.remove(initiative.id)
-            }
-            wasRevoked
-        }
-        if (!accepted || !revoked) return
-        runCatching { engine.cancel(initiative.id, REASON_SUBMIT_REVOKED) }
-            .onFailure { error -> Log.w(TAG, "revoked submit cancel failed: ${error.javaClass.simpleName}") }
-    }
-
-    /**
-     * MSG-09: one pending auto-read per chat. A queued read-out is cancelled and replaced with
-     * the current unplayed set; while audio is already being spoken the new message waits for a
-     * follow-up read-out after that audio drains, so earlier messages are never repeated.
-     */
-    private fun replacePendingAutoRead(ref: EntityRef, engine: InitiativeEngine): Boolean {
-        var previous: String? = null
-        synchronized(lock) {
-            val id = autoReadIdByRef[ref] ?: return true
-            if (autoReadInFlightByRef[ref] == id) {
-                autoReadFollowUpRefs.add(ref)
-                return false
-            }
-            previous = id
-            autoReadIdByRef.remove(ref)
-            messageInitiativeIds.remove(id)
-            pendingSubmitIds.remove(id)
-        }
-        val replacedId = previous ?: return true
-        runCatching { engine.cancel(replacedId, REASON_AUTO_READ_SUPERSEDED) }
-            .onFailure { error -> Log.w(TAG, "auto-read supersede failed: ${error.javaClass.simpleName}") }
-        return true
-    }
-
-    private fun hasUnplayed(ref: EntityRef, keys: Set<MessageKey>): Boolean = synchronized(lock) {
-        hasUnplayedLocked(ref, keys)
-    }
-
-    private fun hasUnplayedLocked(ref: EntityRef, keys: Set<MessageKey>): Boolean {
-        val rec = threadsByRef[ref] ?: return false
-        if (rec.state == ThreadState.DISMISSED || rec.state == ThreadState.HANDLED_ON_PHONE) return false
-        return rec.messages.any { it.key in keys && !it.played }
-    }
-
-    private fun completeAutoRead(ref: EntityRef, keys: Set<MessageKey>, id: String, silent: Boolean) {
-        if (!allowsMessages()) return
-        if (silent) {
-            finishAutoRead(ref, keys, id, silent = true)
-            return
-        }
-        synchronized(lock) {
-            if (autoReadIdByRef[ref] == id) autoReadInFlightByRef[ref] = id
-        }
-        // MSG-03: mark played, record and mark read only after the read-out audio finished; an
-        // interrupted read-out never drains, so its messages stay unread. Its interrupted
-        // callback clears the in-flight auto-read state instead, so a later auto-read is not
-        // blocked and a queued follow-up can run (MSG-09).
-        val attached = runCatching {
-            stage.attachReadOutDrained(
-                callback = { finishAutoRead(ref, keys, id, silent = false) },
-                onInterrupted = { onAutoReadInterrupted(ref, id) },
-            )
-        }.getOrDefault(false)
-        if (!attached) {
-            synchronized(lock) {
-                if (autoReadInFlightByRef[ref] == id) autoReadInFlightByRef.remove(ref)
-            }
-            scheduleAutoReadFollowUp(ref)
+    private fun advancePlayedStateLocked(rec: InboxThread) {
+        if (rec.state in PLAYBACK_STATES && rec.messages.all { it.played }) {
+            rec.state = ThreadState.PLAYED
         }
     }
 
-    /**
-     * A read-out that stopped before draining (barge-in, session end, another phrase or messages
-     * switched off) never marks its messages played (MSG-03); this clears the in-flight
-     * auto-read state so future auto-reads are not blocked and a message that arrived meanwhile
-     * still gets its follow-up read-out (MSG-09).
-     */
-    private fun onAutoReadInterrupted(ref: EntityRef, id: String) {
-        if (!allowsMessages()) return
-        synchronized(lock) {
-            messageInitiativeIds.remove(id)
-            if (autoReadInFlightByRef[ref] == id) autoReadInFlightByRef.remove(ref)
-            if (autoReadIdByRef[ref] == id) autoReadIdByRef.remove(ref)
-        }
-        scheduleAutoReadFollowUp(ref)
-    }
-
-    private fun finishAutoRead(ref: EntityRef, keys: Set<MessageKey>, id: String, silent: Boolean) {
-        if (!allowsMessages()) return
-        val completed = completeAutoReadStateLocked(ref, keys, id) ?: return
-        val done = completed.first
-        recordPlayedEvent(ref, completed.second, done.sender)
-        // Under "be quiet" the read-out was handled silently: marked played and recorded, but
-        // nothing spoken, nothing marked read and no "Reply?" question (Section 4.8.4, MSG-19).
-        if (!silent) markReadAndAskReply(done)
-        scheduleAutoReadFollowUp(ref)
-    }
-
-    private fun scheduleAutoReadFollowUp(ref: EntityRef) {
-        val again = synchronized(lock) { autoReadFollowUpRefs.remove(ref) }
-        if (again && settings.messagesAutoRead()) submitAutoRead(ref)
-    }
-
-    private fun completeAutoReadStateLocked(
-        ref: EntityRef,
-        keys: Set<MessageKey>,
-        id: String,
-    ): Pair<ReadPlan, List<String>>? = synchronized(lock) {
-        messageInitiativeIds.remove(id)
-        if (autoReadIdByRef[ref] == id) autoReadIdByRef.remove(ref)
-        if (autoReadInFlightByRef[ref] == id) autoReadInFlightByRef.remove(ref)
-        val rec = threadsByRef[ref] ?: return@synchronized null
-        if (!markPlayedLocked(rec, keys)) return@synchronized null
-        advancePlayedStateLocked(rec)
-        val plan = readPlanLocked(rec, emptyList()).copy(canMarkRead = rec.canMarkRead)
-        val texts = rec.messages.filter { it.key in keys }.map { it.text }
-        plan to texts
-    }
-
-    private fun markReadAndAskReply(plan: ReadPlan) {
-        if (settings.messagesPlayMarksRead() && plan.canMarkRead) markReadOnPhone(plan.threadId)
-        if (isReplyStillValid(plan.ref)) askReply(plan)
-    }
+    private fun allPlayedLocked(rec: InboxThread): Boolean =
+        rec.messages.isNotEmpty() && rec.messages.all { it.played }
 
     private fun recordPlayedEvent(ref: EntityRef, texts: List<String>, sender: String) {
         val base = ConversationEvents.messagePlayed(ref)
@@ -845,55 +645,17 @@ class MessagesService internal constructor(
             MessagesAiText.ALWAYS -> withEventText(base, texts, sender)
             else -> base
         }
-        val origin = if (line == base) ContentOrigin.PHONE else ContentOrigin.THIRD_PARTY
-        recordEvent(line, phoneTime.phoneNowMs(), origin)
+        recordEvent(line, phoneTime.phoneNowMs(), eventOrigin(base, line))
     }
-
-    private fun askReply(plan: ReadPlan) {
-        val language = settings.voiceLanguage()
-        val modelSender = ContextSanitizer.name(plan.sender.ifBlank { "?" })
-        // A chat title is text others wrote, so it stays out of the trusted trigger text.
-        val summary = if (plan.group) {
-            "The app read the group chat messages aloud and asked whether to reply."
-        } else {
-            "The app read $modelSender's new ${plan.appLabel} messages aloud and asked whether to reply."
-        }
-        val id = "message-reply-${plan.ref.value}-${seq.incrementAndGet()}"
-        val deadlineMs = phoneTime.phoneNowMs() + REPLY_ASK_TTL_MS
-        val initiative = Initiative(
-            id = id,
-            kind = InitiativeKind.MESSAGE_READING,
-            text = phrases.replyPrompt(language),
-            triggerText = ContextSanitizer.clean(summary, MAX_TRIGGER_CHARS),
-            triggerAttributes = mapOf("ref" to plan.ref.value),
-            priority = InitiativePriority.P1,
-            expiresAtMs = deadlineMs,
-            // The engine never drops a P1 item by age, so the deadline is part of the validity.
-            isStillValid = { phoneTime.phoneNowMs() < deadlineMs && isReplyStillValid(plan.ref) },
-            // Sender and app names only, no message text: phone content that doesn't taint.
-            origin = ContentOrigin.PHONE,
-        )
-        val engine = initiatives.get()
-        synchronized(lock) {
-            val rec = threadsByRef[plan.ref] ?: return
-            if (!isReplyStillValidLocked(rec)) return
-            registerInitiativeLocked(id)
-        }
-        submitRegistered(engine, initiative)
-    }
-
-    private fun isReplyStillValid(ref: EntityRef): Boolean = synchronized(lock) {
-        threadsByRef[ref]?.let(::isReplyStillValidLocked) == true
-    }
-
-    private fun isReplyStillValidLocked(rec: InboxThread): Boolean =
-        rec.canReply && rec.state !in NO_REPLY_STATES
 
     @Suppress("TooGenericExceptionCaught")
     private fun markReadOnPhone(threadId: String) {
         if (!settings.messagesPlayMarksRead() || !allowsMessages()) return
         val background = scope ?: return
-        synchronized(lock) { markedReadByUs.add(threadId) }
+        synchronized(lock) {
+            val covered = refByThreadId[threadId]?.let { threadsByRef[it] }?.messages.orEmpty()
+            markedReadByUs[threadId] = covered.map { it.id }.toSet()
+        }
         background.launch {
             val result = try {
                 linkMessages.markRead(threadId)
@@ -911,23 +673,66 @@ class MessagesService internal constructor(
 
     private fun onRemoved(removed: PhoneMessagesRemoved) {
         if (!allowsMessages()) return
-        val event = synchronized(lock) {
+        val floor = exchange.floorChatKey
+        val outcome = synchronized(lock) {
             val ref = refByThreadId[removed.threadId] ?: return@synchronized null
             val rec = threadsByRef[ref] ?: return@synchronized null
-            val removedByUs = markedReadByUs.remove(removed.threadId) == true
-            val applied = applyRemovedLocked(rec, removed.reason, removedByUs)
-            Pair(ref, applied)
+            val readByUs = markedReadByUs.remove(removed.threadId)
+            val removedByUs = readByUs != null
+            val echoedIds = echoedIdsLocked(rec, removed.reason, readByUs, floor)
+            val isOwnEcho = echoedIds != null
+            // The app's own reading or reply must not hide messages that arrived meanwhile.
+            val keepsState = isOwnEcho && !allPlayedLocked(rec)
+            val applied = if (keepsState) null else applyRemovedLocked(rec, removed.reason, removedByUs)
+            Removal(ref, applied, isOwnEcho, keepsState, echoedIds?.toList() ?: rec.messages.map { it.id })
+        } ?: return
+        if (!outcome.keepsState) hideMessageStrip(outcome.ref)
+        if (!outcome.isOwnEcho) dropWaiting(outcome.ref)
+        // Naming the messages spares any that the phone had not sent when the chat left it. An
+        // echo names only what our action covered; an empty list would drop the whole chat.
+        if (!outcome.isOwnEcho || outcome.messageIds.isNotEmpty()) {
+            exchange.onRemoved(outcome.ref.value, queueReason(removed.reason), outcome.messageIds)
         }
-        if (event != null) {
-            hideMessageStrip(event.first)
-            when (val applied = event.second) {
-                is RemovedEvent.Read ->
-                    recordEvent(ConversationEvents.messageReadOnPhone(applied.ref), phoneTime.phoneNowMs(), ContentOrigin.PHONE)
-                is RemovedEvent.Dismissed ->
-                    recordEvent(ConversationEvents.messageDismissed(applied.ref), phoneTime.phoneNowMs(), ContentOrigin.PHONE)
-                null -> Unit
-            }
+        outcome.applied?.let(::recordRemovedEvent)
+    }
+
+    private fun recordRemovedEvent(removed: RemovedEvent) {
+        val line = when (removed) {
+            is RemovedEvent.Read -> ConversationEvents.messageReadOnPhone(removed.ref)
+            is RemovedEvent.Dismissed -> ConversationEvents.messageDismissed(removed.ref)
         }
+        recordEvent(line, phoneTime.phoneNowMs(), ContentOrigin.PHONE)
+    }
+
+    /**
+     * The messages the app's own `mark_read` or reply covered, when this removal push follows
+     * from it; null when the phone removed the chat itself. A reply can be reported before
+     * [markReplied] ran; messages newer than the last read-out on the floor chat then show that
+     * it was the app's.
+     */
+    private fun echoedIdsLocked(
+        rec: InboxThread,
+        reason: PhoneRemovedReason,
+        readByUs: Set<String>?,
+        floor: String?,
+    ): Set<String>? = when (reason) {
+        PhoneRemovedReason.READ, PhoneRemovedReason.OTHER -> readByUs
+        PhoneRemovedReason.REPLIED -> repliedByUs.remove(rec.threadId) ?: unreportedReplyLocked(rec, floor)
+        PhoneRemovedReason.DISMISSED -> null
+    }
+
+    private fun unreportedReplyLocked(rec: InboxThread, floor: String?): Set<String>? {
+        if (rec.presentedSeq == 0L || floor != rec.ref.value) return null
+        val hasNewer = rec.messages.any { !it.played && it.seq > rec.presentedSeq }
+        if (!hasNewer) return null
+        return rec.messages.filter { it.seq <= rec.presentedSeq }.map { it.id }.toSet()
+    }
+
+    private fun queueReason(reason: PhoneRemovedReason): QueueRemovalReason = when (reason) {
+        PhoneRemovedReason.READ -> QueueRemovalReason.READ
+        PhoneRemovedReason.OTHER -> QueueRemovalReason.OTHER
+        PhoneRemovedReason.DISMISSED -> QueueRemovalReason.DISMISSED
+        PhoneRemovedReason.REPLIED -> QueueRemovalReason.ANSWERED
     }
 
     /**
@@ -960,168 +765,76 @@ class MessagesService internal constructor(
         }
     }
 
-    private fun readPlanLocked(rec: InboxThread, target: List<StoredMessage>): ReadPlan = ReadPlan(
+    /** The inbox as the queue's execution sees it. */
+    private fun inboxView(): ExchangeInbox = object : ExchangeInbox {
+        override fun chat(chatKey: String): ChatSnapshot? {
+            val ref = EntityRef.parseOrNull(chatKey) ?: return null
+            val snapshot = synchronized(lock) {
+                pruneExpiredLocked(phoneTime.phoneNowMs())
+                if (!allowsMessages()) return@synchronized null
+                threadsByRef[ref]?.let(::chatSnapshotLocked)
+            }
+            reportExpired()
+            return snapshot
+        }
+
+        override fun onPresented(chatKey: String, messageIds: Set<String>) = withThread(chatKey) { rec ->
+            val newest = rec.messages.filter { it.id in messageIds }.maxOfOrNull { it.seq } ?: return@withThread
+            rec.presentedSeq = maxOf(rec.presentedSeq, newest)
+        }
+
+        override fun onReadOut(chatKey: String, readIds: Set<String>, playedIds: Set<String>) {
+            var played: PlayedRead? = null
+            withThread(chatKey) { rec ->
+                markPlayedLocked(rec, playedIds)
+                advancePlayedStateLocked(rec)
+                val texts = rec.messages.filter { it.id in readIds }.map { it.text }
+                played = PlayedRead(rec.ref, texts, displaySenderLocked(rec))
+            }
+            val done = played ?: return
+            recordPlayedEvent(done.ref, done.texts, done.sender)
+        }
+
+        override fun markReadOnPhone(chatKey: String) {
+            var threadId: String? = null
+            withThread(chatKey) { rec -> if (rec.canMarkRead && allPlayedLocked(rec)) threadId = rec.threadId }
+            threadId?.let { this@MessagesService.markReadOnPhone(it) }
+        }
+
+        override fun onDeclined(chatKey: String, messageIds: Set<String>) = withThread(chatKey) { rec ->
+            markPlayedLocked(rec, messageIds)
+            advancePlayedStateLocked(rec)
+        }
+
+        override fun onRefused(chatKey: String) {
+            EntityRef.parseOrNull(chatKey)?.let(::markDismissed)
+        }
+
+        override fun onFloorChanged(chatKey: String?) = this@MessagesService.onFloorChanged(chatKey)
+
+        override fun formatTime(atMs: Long): String? = this@MessagesService.formatTime(atMs)
+    }
+
+    private fun withThread(chatKey: String, block: (InboxThread) -> Unit) {
+        val ref = EntityRef.parseOrNull(chatKey) ?: return
+        synchronized(lock) { threadsByRef[ref]?.let(block) }
+    }
+
+    private fun chatSnapshotLocked(rec: InboxThread): ChatSnapshot = ChatSnapshot(
         ref = rec.ref,
-        threadId = rec.threadId,
         sender = displaySenderLocked(rec),
         appLabel = rec.appLabel,
-        group = rec.group,
+        isGroup = rec.group,
         title = rec.title,
         canReply = rec.canReply,
-        canMarkRead = rec.canMarkRead,
         senderName = rec.senderName,
         senderNumber = rec.senderNumber,
         senderE164 = rec.senderE164,
-        messages = target.map { ReadCopy(it.key, it.from, it.text) },
+        isSilentGroup = rec.group && settings.messagesGroups() == MessagesGroups.SILENT,
+        messages = rec.messages.map {
+            ChatMessage(it.id, it.from, it.text, it.tsMs, it.truncated, it.media, it.played)
+        },
     )
-
-    private fun buildReadOut(plan: ReadPlan, language: VoiceLanguage): ReadOutText {
-        val displayed = displayedPlaceholder(plan)
-        val cleaned = cleanMessages(plan, language)
-        if (cleaned.isEmpty()) return ReadOutText(spoken = "", displayed = displayed, anotherAlphabet = false)
-        // SET-12: with the offline-voice setting on (or the offline TTS source selected),
-        // read-outs use the local engine only when the assistant language has a local voice.
-        val usesLocalVoice = hasLocalVoice(language) && (settings.messagesOfflineVoice() || isOfflineTtsSource())
-        if (usesLocalVoice && cleaned.any { LocalVoiceScript.cannotRead(language, it.second) }) {
-            return ReadOutText(
-                spoken = phrases.messageAnotherAlphabet(language),
-                displayed = displayed,
-                anotherAlphabet = true,
-            )
-        }
-        val cap = settings.messagesReadChars().coerceAtLeast(1)
-        val body = if (plan.group) {
-            buildGroupBody(plan, cleaned.map { it.first.from to it.second }, cap, language)
-        } else {
-            buildSingleBody(cleaned.map { it.second }, cap, language)
-        }
-        return ReadOutText(frame(plan, body, language), displayed, anotherAlphabet = false)
-    }
-
-    /**
-     * Cleans each message for speech (URLs to "a link", code masking, shared sanitizer); a
-     * message that cleans to nothing (for example only emojis) is dropped.
-     */
-    private fun cleanMessages(plan: ReadPlan, language: VoiceLanguage): List<Pair<ReadCopy, String>> {
-        val maskCodes = settings.messagesMaskCodes()
-        val senderInfo = PhoneMessageSender(plan.senderName, plan.senderNumber, plan.senderE164)
-        return plan.messages.mapNotNull { message ->
-            val shortCode = if (plan.group) {
-                MessageTextCleanup.isShortCodeSender(message.from, null)
-            } else {
-                MessageTextCleanup.isShortCodeSender(message.from, senderInfo)
-            }
-            val text = MessageTextCleanup.forReadOut(message.text, language, maskCodes, shortCode)
-            if (text.isEmpty()) null else message to text
-        }
-    }
-
-    private fun frame(plan: ReadPlan, body: String, language: VoiceLanguage): String =
-        if (plan.group) {
-            body
-        } else {
-            phrases.messageReadOut(
-                language,
-                sender = plan.sender.ifBlank { "?" },
-                app = plan.appLabel.ifBlank { "?" },
-                text = body,
-            )
-        }
-
-    private fun buildSingleBody(texts: List<String>, cap: Int, language: VoiceLanguage): String {
-        val out = StringBuilder()
-        var remaining = cap
-        var cut = false
-        var index = 0
-        while (index < texts.size && !cut) {
-            val text = texts[index++]
-            if (remaining <= 0) {
-                cut = true
-            } else {
-                if (text.length > remaining) cut = true
-                val part = cutText(text, remaining)
-                if (out.isNotEmpty() && part.isNotEmpty()) out.append(' ')
-                out.append(part)
-                remaining -= part.length + 1
-            }
-        }
-        return appendRest(out.toString(), cut, language)
-    }
-
-    private fun buildGroupBody(
-        plan: ReadPlan,
-        texts: List<Pair<String, String>>,
-        cap: Int,
-        language: VoiceLanguage,
-    ): String {
-        val runs = ArrayList<Pair<String, StringBuilder>>()
-        var remaining = cap
-        var cut = false
-        var index = 0
-        while (index < texts.size && !cut) {
-            val (rawSender, text) = texts[index++]
-            if (remaining <= 0) {
-                cut = true
-            } else {
-                val sender = rawSender.ifBlank { plan.sender }.ifBlank { "?" }
-                if (text.length > remaining) cut = true
-                val part = cutText(text, remaining)
-                appendGroupPart(runs, sender, part)
-                remaining -= part.length + 1
-            }
-        }
-        if (cut) appendGroupRest(runs, phrases.messageRestOnPhone(language))
-        val group = plan.title.ifBlank { "?" }
-        return runs.joinToString(" ") { (sender, text) ->
-            phrases.groupMessageReadOut(language, sender, group, text.toString())
-        }
-    }
-
-    private fun appendGroupPart(runs: MutableList<Pair<String, StringBuilder>>, sender: String, part: String) {
-        val existing = runs.lastOrNull()?.takeIf { it.first == sender }?.second
-        if (existing == null) {
-            runs.add(sender to StringBuilder(part))
-            return
-        }
-        if (existing.isNotEmpty() && part.isNotEmpty()) existing.append(' ')
-        existing.append(part)
-    }
-
-    private fun appendGroupRest(runs: MutableList<Pair<String, StringBuilder>>, rest: String) {
-        val last = runs.lastOrNull()?.second
-        if (last == null) {
-            runs.add("?" to StringBuilder(rest))
-            return
-        }
-        if (last.isNotEmpty()) last.append(' ')
-        last.append(rest)
-    }
-
-    private fun displayedPlaceholder(plan: ReadPlan): String {
-        val who = if (plan.group) plan.title else plan.sender
-        val name = ContextSanitizer.name(who).ifBlank { "?" }
-        val app = plan.appLabel.ifBlank { "?" }
-        return "$name \u00b7 $app"
-    }
-
-    private fun appendRest(body: String, cut: Boolean, language: VoiceLanguage): String {
-        if (!cut) return body
-        val rest = phrases.messageRestOnPhone(language)
-        return if (body.isEmpty()) rest else "$body $rest"
-    }
-
-    private fun cutText(text: String, maxChars: Int): String {
-        if (maxChars <= 0) return ""
-        if (text.length <= maxChars) return text
-        var end = maxChars
-        if (end > 0 && Character.isHighSurrogate(text[end - 1])) end -= 1
-        return text.substring(0, end).trimEnd()
-    }
-
-    private fun hasLocalVoice(language: VoiceLanguage): Boolean = TtsVoiceCatalog.ALL.any { it.speaks(language) }
-
-    private fun isOfflineTtsSource(): Boolean =
-        settings.ttsSource().trim().equals(TTS_SOURCE_OFFLINE, ignoreCase = true)
 
     private fun applyMetaLocked(rec: InboxThread, thread: PhoneMessageThread) {
         rec.app = thread.app.trim()
@@ -1191,7 +904,9 @@ class MessagesService internal constructor(
             val rec = iterator.next()
             // The ref stays mapped for the conversation: a thread that posts again after its
             // keep expiry reuses the same t<n>, so refs stay stable within the conversation.
-            if (nowMs - rec.lastAtMs > keepMs) iterator.remove()
+            if (nowMs - rec.lastAtMs <= keepMs) continue
+            iterator.remove()
+            expired.add(Expired(rec.ref, emptyList()))
         }
     }
 
@@ -1216,13 +931,19 @@ class MessagesService internal constructor(
 
     private data class MessageKey(val threadId: String, val tsMs: Long, val text: String)
 
+    /** [key] holds the text and never leaves this class; the queue only sees [id]. */
     private class StoredMessage(
+        val seq: Long,
         val key: MessageKey,
         val tsMs: Long,
         val from: String,
         val text: String,
+        val truncated: Boolean,
+        val media: PhoneMedia?,
         var played: Boolean,
-    )
+    ) {
+        val id: String = "m$seq"
+    }
 
     private class InboxThread(val ref: EntityRef, val threadId: String) {
         var app: String = ""
@@ -1237,6 +958,9 @@ class MessagesService internal constructor(
         val messages = ArrayList<StoredMessage>()
         var state: ThreadState = ThreadState.NEW
         var lastAtMs: Long = 0L
+
+        /** [StoredMessage.seq] of the newest message a read-out started on; 0 before the first. */
+        var presentedSeq: Long = 0L
     }
 
     private data class NewMessageBatch(
@@ -1245,7 +969,6 @@ class MessagesService internal constructor(
         val appLabel: String,
         val group: Boolean,
         val messageCount: Int,
-        val unreadCount: Int,
         val lastAtMs: Long,
         val texts: List<String>,
     )
@@ -1253,29 +976,25 @@ class MessagesService internal constructor(
     private data class BacklogBatch(
         val count: Int,
         val senders: List<String>,
+        /** [senders] as event lines name them. */
+        val modelSenders: List<String>,
         val refs: List<EntityRef>,
         val texts: List<String>,
         val latestMs: Long,
     )
 
-    private data class ReadCopy(val key: MessageKey, val from: String, val text: String)
+    /** [messageIds] is empty when the whole chat aged out. */
+    private class Expired(val ref: EntityRef, val messageIds: List<String>)
 
-    private data class ReadPlan(
+    private class PlayedRead(val ref: EntityRef, val texts: List<String>, val sender: String)
+
+    private class Removal(
         val ref: EntityRef,
-        val threadId: String,
-        val sender: String,
-        val appLabel: String,
-        val group: Boolean,
-        val title: String,
-        val canReply: Boolean,
-        val canMarkRead: Boolean,
-        val senderName: String?,
-        val senderNumber: String?,
-        val senderE164: String?,
-        val messages: List<ReadCopy>,
+        val applied: RemovedEvent?,
+        val isOwnEcho: Boolean,
+        val keepsState: Boolean,
+        val messageIds: List<String>,
     )
-
-    private data class ReadOutText(val spoken: String, val displayed: String, val anotherAlphabet: Boolean)
 
     private sealed interface RemovedEvent {
         data class Read(val ref: EntityRef) : RemovedEvent
@@ -1287,48 +1006,12 @@ class MessagesService internal constructor(
         const val TOOL_NAME = "messages"
         const val BACKEND = "messages_inbox"
         const val MAX_EVENT_TEXT_CHARS = 500
-        const val MAX_TRIGGER_CHARS = 160
-        const val TTS_SOURCE_OFFLINE = "offline"
-        const val REASON_LINK_CONTENT_CLEARED = "link_content_cleared"
-        const val REASON_AUTO_READ_SUPERSEDED = "auto_read_superseded"
-        const val REASON_SUBMIT_REVOKED = "message_initiative_revoked"
-        const val REPLY_ASK_TTL_MS = 30_000L
+        const val NANOS_PER_MILLI = 1_000_000L
 
         val PLAYBACK_STATES = setOf(ThreadState.NEW, ThreadState.NOTIFIED, ThreadState.PLAYED)
-        val NO_REPLY_STATES = setOf(ThreadState.REPLIED, ThreadState.DISMISSED, ThreadState.HANDLED_ON_PHONE)
+        val HANDLED_STATES = setOf(ThreadState.DISMISSED, ThreadState.HANDLED_ON_PHONE)
 
         val TIME_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH)
-    }
-}
-
-/**
- * Script check for forced-local read-outs (Section 4.6.4): a message in a script the local
- * assistant voice can't read (for example Cyrillic with a Dutch voice) is replaced by the
- * "another alphabet" phrase instead of being spoken by the wrong voice.
- */
-internal object LocalVoiceScript {
-
-    fun cannotRead(language: VoiceLanguage, text: String): Boolean {
-        var index = 0
-        while (index < text.length) {
-            val codePoint = text.codePointAt(index)
-            index += Character.charCount(codePoint)
-            val script = Character.UnicodeScript.of(codePoint)
-            if (Character.isLetter(codePoint) && isOtherScript(script) && !allowed(language, script)) return true
-        }
-        return false
-    }
-
-    /** Scripts that carry letters (COMMON, INHERITED and UNKNOWN are punctuation, digits or marks). */
-    private fun isOtherScript(script: Character.UnicodeScript): Boolean =
-        script != Character.UnicodeScript.COMMON && script != Character.UnicodeScript.INHERITED &&
-            script != Character.UnicodeScript.UNKNOWN
-
-    private fun allowed(language: VoiceLanguage, script: Character.UnicodeScript): Boolean = when (script) {
-        Character.UnicodeScript.LATIN -> true
-        Character.UnicodeScript.CYRILLIC -> language == VoiceLanguage.RU || language == VoiceLanguage.UK
-        Character.UnicodeScript.ARABIC -> language == VoiceLanguage.AR
-        else -> false
     }
 }

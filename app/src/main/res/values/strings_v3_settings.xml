@@ -112,6 +112,9 @@
     <string name="settings_v3_messages_sound_hint" tools:ignore="MissingTranslation">Короткий сигнал при новом сообщении.</string>
     <string name="settings_v3_messages_auto_read_title" tools:ignore="MissingTranslation">Читать автоматически</string>
     <string name="settings_v3_messages_auto_read_hint" tools:ignore="MissingTranslation">Озвучивать новые сообщения без нажатия.</string>
+    <string name="settings_v3_messages_offer_aloud_title" tools:ignore="MissingTranslation">Спрашивать голосом</string>
+    <string name="settings_v3_messages_offer_aloud_hint" tools:ignore="MissingTranslation">Если автоматическое чтение выключено, ассистент спрашивает вслух, прочитать ли новое сообщение.</string>
+    <string name="settings_v3_messages_read_chars_full" tools:ignore="MissingTranslation">Всё сообщение</string>
     <string name="settings_v3_messages_offline_voice_title" tools:ignore="MissingTranslation">Офлайн-голос для чтения</string>
     <string name="settings_v3_messages_offline_voice_hint" tools:ignore="MissingTranslation">Читать сообщения локальным голосом: текст не уходит онлайн-голосу. Когда вы спрашиваете о сообщении, ИИ-модель видит его текст, а ответ, включая цитаты, произносит выбранный голос (онлайн, если это онлайн-голос).</string>
     <string name="settings_v3_messages_main_hint" tools:ignore="MissingTranslation">Показывать уведомления и читать сообщения телефона вслух. Применяется со следующего разговора.</string>
@@ -126,7 +129,7 @@
     <string name="settings_v3_messages_ai_always" tools:ignore="MissingTranslation">Всегда</string>
     <string name="settings_v3_messages_ai_never" tools:ignore="MissingTranslation">Никогда</string>
     <string name="settings_v3_messages_read_chars_title" tools:ignore="MissingTranslation">Читать до</string>
-    <string name="settings_v3_messages_read_chars_hint" tools:ignore="MissingTranslation">Сколько символов сообщения озвучивать.</string>
+    <string name="settings_v3_messages_read_chars_hint" tools:ignore="MissingTranslation">Сколько символов сообщения читать за раз. Если осталось ещё, ассистент спрашивает, продолжать ли.</string>
     <string name="settings_v3_messages_groups_title" tools:ignore="MissingTranslation">Групповые чаты</string>
     <string name="settings_v3_messages_groups_hint" tools:ignore="MissingTranslation">Как показывать сообщения из групповых чатов.</string>
     <string name="settings_v3_messages_group_show" tools:ignore="MissingTranslation">Показывать</string>

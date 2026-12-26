@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.golden
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import android.content.Context
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.VisibleStripKind
@@ -234,7 +235,7 @@ class GoldenIncomingCallTest {
         assertEquals(listOf("Anna de Vries is calling. Answer?"), f.phrases)
         val window = f.windows.single()
         assertEquals(ListeningMode.QUESTION, window.mode)
-        assertEquals(20_000L, window.windowMs)
+        assertEquals(AssistantBudgets.answerWindowMs(AssistantBudgets.RING_ANSWER_LISTEN_MS, longWait = true), window.windowMs)
         assertTrue(port.current().ringing)
 
         // The real matcher: a non-answer utterance matches nothing (bridge fall-through), the

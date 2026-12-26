@@ -8,6 +8,26 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+## [5.0.0-fork.5] - 2026-12-26
+
+Voice messages and pictures need the new version of BYDMate Link on the phone. An older phone app keeps working without them. Checked on an emulator, not yet in the car.
+
+### Added
+- Voice assistant: while a message is read aloud, its text is on a card that you can scroll, together with a picture sent with it.
+- Voice assistant: a WhatsApp voice message can be played, by tapping Play or by asking. This needs access to the voice notes folder, given in the phone app. When it is not clear which recording belongs to the message, the assistant says so.
+- Voice assistant: the assistant asks aloud whether to read a new message. Can be switched off in the settings.
+- Voice assistant: after its question the assistant waits twice as long for your answer, also for reading a message and answering a call. Can be switched off in the settings.
+
+### Changed
+- Voice assistant: messages wait while the assistant is busy and are handled one person at a time, including the question whether to reply.
+- Voice assistant: "Read up to" is now 300, 600 or 1200 characters or the full message. When more is left, the assistant asks whether to continue.
+- Contacts and call history come only from the phone paired in the phone link, when there is one.
+
+### Fixed
+- Contacts are loaded from the phone in advance, and a slow phone gets more time, so the first lookup no longer fails.
+- Adding a stop no longer takes long without an answer, and the assistant says so when it is not sure that the stop was added.
+- Pairing with the phone no longer hangs on "waiting for phone".
+
 ## [5.0.0-fork.4] - 2026-12-25
 
 ### Added

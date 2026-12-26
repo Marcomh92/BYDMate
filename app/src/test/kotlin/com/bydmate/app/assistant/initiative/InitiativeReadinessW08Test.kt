@@ -31,7 +31,7 @@ import org.junit.Test
  * HAR-03 (a held card never replaces a visible list/confirmation, whatever the hold reason,
  * and a later spoken "ja" still confirms), HAR-04 (a driver utterance cancels a running SYSTEM
  * round and holds are re-checked right before speaking, the item returning to the queue),
- * HAR-08 (a paused item never blocks the items behind it; an unspeakable read-out is settled
+ * HAR-08 (a paused item never blocks the items behind it
  * with a reason) and HAR-13 (the bounded, content-free initiative decisions log).
  *
  * Engine-level cases run the real [InitiativeEngine] over a recording deliverer on a virtual
@@ -361,52 +361,6 @@ class InitiativeReadinessW08Test {
             h.engine.diagnostics.snapshot().filterIsInstance<InitiativeDecision.Held>()
                 .any { it.id == "paused" && it.reason == "deferred" },
         )
-    }
-
-    @Test
-    fun `HAR-08 an unspeakable read-out is settled with the not_speakable reason`() {
-        val h = P2Harness()
-        try {
-            h.bridge.attachSession(h.port)
-            lateinit var engineRef: InitiativeEngine
-            val frontEngine = AssistantEngine(h.turnRunner, initiativeEngine = Lazy { engineRef })
-            val deliverer = SystemTurnDeliverer(
-                engine = frontEngine,
-                stage = h.stage,
-                voiceBridge = h.bridge,
-            )
-            engineRef = InitiativeEngine(
-                deliverer = deliverer,
-                trace = TurnTrace(ActionOrigin.SYSTEM) { h.mono.nowMs() },
-                clock = { h.mono.nowMs() },
-                holdInputs = { InitiativeHoldInputs() },
-                signals = FakeCarSignals().apply { powered(h.mono.nowMs()) },
-            )
-            engineRef.onSignalEvent(CarSignalEvent.Start(h.mono.nowMs(), firstDriveOfDay = false))
-            engineRef.submit(
-                Initiative(
-                    id = "readout-blank",
-                    kind = InitiativeKind.MESSAGE_READING,
-                    text = "",
-                    createdAtMs = h.mono.nowMs(),
-                    readOut = InitiativeReadOut(spoken = "", displayed = "Anna · WhatsApp"),
-                ),
-            )
-
-            val tick = h.scope.async { engineRef.tick() }
-            P2Harness.awaitTrue { tick.isCompleted }
-            assertEquals("readout-blank", runBlocking { tick.await() }?.id)
-            assertTrue(
-                "the unspeakable read-out is settled, not left blocking the queue",
-                engineRef.pendingSnapshot().isEmpty(),
-            )
-            assertTrue(
-                engineRef.diagnostics.snapshot().filterIsInstance<InitiativeDecision.Dropped>()
-                    .any { it.id == "readout-blank" && it.reason == "not_speakable" },
-            )
-        } finally {
-            h.close()
-        }
     }
 
     // ---------------------------------------------------------------- expiry and gap (C2, IR-D4)

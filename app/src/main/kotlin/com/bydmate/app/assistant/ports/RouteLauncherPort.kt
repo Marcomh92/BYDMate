@@ -26,9 +26,11 @@ data class RouteLaunchRequest(
      */
     val approximate: Boolean = false,
     /**
-     * Optional wall-clock deadline (epoch milliseconds) by which post-launch enrichment must
-     * finish: destination re-geocoding and range assessment share the remaining time and are
-     * skipped once it has passed. Null uses the service's own 2 s budgets.
+     * Optional wall-clock deadline (epoch milliseconds) by which the launch returns: its waits
+     * are clamped to it, destination re-geocoding and range assessment share the remaining time
+     * and are skipped once it has passed, and a launch still running then ends as
+     * [RouteLaunchFailure.TIMEOUT] or [RouteLaunchFailure.OUTCOME_UNKNOWN] (a tracked `add_stop`
+     * stays [RouteLaunchOutcome.StopAdded]). Null uses the service's own budgets.
      */
     val postLaunchDeadlineMs: Long? = null,
     /**
@@ -64,6 +66,12 @@ enum class RouteLaunchFailure {
 
     /** The destination could not be resolved. */
     NOT_FOUND,
+
+    /** The deadline passed before anything was sent to the navigator. */
+    TIMEOUT,
+
+    /** The request was sent but the deadline passed before it was known to have worked. */
+    OUTCOME_UNKNOWN,
 
     /** The port is bound to the placeholder stub. */
     UNAVAILABLE,

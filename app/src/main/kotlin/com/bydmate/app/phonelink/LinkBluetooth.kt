@@ -122,20 +122,6 @@ class AndroidLinkBluetooth(private val context: Context) : LinkBluetooth {
         return null
     }
 
-    /**
-     * Checks the car's side of the phone's audio profiles (sink and headset client), not the
-     * phone's own HEADSET/A2DP roles, which a head unit never takes (LNK-1). Unknown or
-     * unsupported profiles read as not connected, so the hint stays null rather than false.
-     */
-    @SuppressLint("MissingPermission")
-    private fun isCarAudioProfileConnected(adapter: BluetoothAdapter): Boolean =
-        isProfileConnected(adapter, PROFILE_A2DP_SINK) || isProfileConnected(adapter, PROFILE_HEADSET_CLIENT)
-
-    @SuppressLint("MissingPermission")
-    private fun isProfileConnected(adapter: BluetoothAdapter, profile: Int): Boolean =
-        runCatching { adapter.getProfileConnectionState(profile) }
-            .getOrDefault(BluetoothProfile.STATE_DISCONNECTED) == BluetoothProfile.STATE_CONNECTED
-
     @SuppressLint("MissingPermission")
     override fun openRfcomm(address: String): LinkTransportConnection {
         val adapter = adapter() ?: throw IOException("Bluetooth unavailable")
@@ -196,13 +182,26 @@ class AndroidLinkBluetooth(private val context: Context) : LinkBluetooth {
 
     companion object {
         private const val TAG = "LinkBluetooth"
-
-        // BluetoothProfile.A2DP_SINK (11) and HEADSET_CLIENT (16) are hidden from the public SDK,
-        // so the car-side profile ids are spelled out here (same values on API 29 and later).
-        private const val PROFILE_A2DP_SINK = 11
-        private const val PROFILE_HEADSET_CLIENT = 16
     }
 }
+
+// BluetoothProfile.A2DP_SINK (11) and HEADSET_CLIENT (16) are hidden from the public SDK,
+// so the car-side profile ids are spelled out here (same values on API 29 and later).
+private const val PROFILE_A2DP_SINK = 11
+private const val PROFILE_HEADSET_CLIENT = 16
+
+/**
+ * Checks the car's side of a phone's audio profiles (sink and headset client), not the phone's own
+ * HEADSET/A2DP roles, which a head unit never takes (LNK-1). Unknown or unsupported profiles read
+ * as not connected. It doesn't tell which phone is connected.
+ */
+internal fun isCarAudioProfileConnected(adapter: BluetoothAdapter): Boolean =
+    isProfileConnected(adapter, PROFILE_A2DP_SINK) || isProfileConnected(adapter, PROFILE_HEADSET_CLIENT)
+
+@SuppressLint("MissingPermission")
+private fun isProfileConnected(adapter: BluetoothAdapter, profile: Int): Boolean =
+    runCatching { adapter.getProfileConnectionState(profile) }
+        .getOrDefault(BluetoothProfile.STATE_DISCONNECTED) == BluetoothProfile.STATE_CONNECTED
 
 /** RFCOMM socket wrapper; closing it unblocks any pending read. */
 internal class RfcommTransportConnection(private val socket: BluetoothSocket) : LinkTransportConnection {

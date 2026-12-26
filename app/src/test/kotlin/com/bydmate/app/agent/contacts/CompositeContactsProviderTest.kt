@@ -11,11 +11,13 @@ import io.mockk.mockk
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -54,12 +56,19 @@ class CompositeContactsProviderTest {
         var detailsCalls = 0
         var searchDelayMs: Long = 0L
 
+        /** Like a blocking provider query: cancelling the lookup does not end it. */
+        var ignoresCancellation = false
+
         /** Deadline handed to the deadline-aware search, for D1.2 passthrough asserts. */
         var lastDeadlineMs: Long? = null
 
         override suspend fun search(query: String, limit: Int, includeAddresses: Boolean): Result<List<Contact>> {
             searchCalls++
-            if (searchDelayMs > 0) delay(searchDelayMs)
+            if (ignoresCancellation) {
+                withContext(NonCancellable) { delay(searchDelayMs) }
+            } else if (searchDelayMs > 0) {
+                delay(searchDelayMs)
+            }
             searchError?.let { throw it }
             return searchResult
         }
@@ -193,14 +202,100 @@ class CompositeContactsProviderTest {
         }
     }
 
-    @Test fun `pbap is never consulted when the primary layers already rank a match`() {
+    @Test fun `pbap starts with the other layers but its hit is unused when they rank a match`() {
         primary.searchResult = Result.success(listOf(contact(42, "Иван Основной", phone("+79161234567"))))
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Loaded(listOf(contact(0, "Иван PBAP", phone("+79162222222"))))
         runBlocking {
             val result = composite.search("Иван")
             assertEquals(listOf(42L), result.getOrThrow().map { it.id })
         }
         coVerify(exactly = 1) { vendor.load(any()) }
-        coVerify(exactly = 0) { pbap.load(any()) }
+        coVerify(exactly = 1) { pbap.load(any()) }
+    }
+
+    @Test fun `a phonebook still loading does not delay a ranked match`() = runTest {
+        primary.searchResult = Result.success(listOf(contact(42, "Иван Основной", phone("+79161234567"))))
+        coEvery { pbap.load(any()) } coAnswers {
+            delay(60_000L)
+            ContactsLayerOutcome.Loaded(emptyList())
+        }
+        val local = CompositeContactsProvider(
+            context, primary, vendor, pbap,
+            StandardTestDispatcher(testScheduler),
+        ).also { it.nowMs = { now } }
+
+        val result = local.search("Иван")
+
+        assertEquals(listOf(42L), result.getOrThrow().map { it.id })
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
+    @Test fun `a cold phonebook loads beside the other layers, not after them`() = runTest {
+        primary.searchDelayMs = 2_000L
+        coEvery { vendor.load(any()) } coAnswers {
+            delay(2_000L)
+            ContactsLayerOutcome.Loaded(emptyList())
+        }
+        coEvery { pbap.load(any()) } coAnswers {
+            delay(3_000L)
+            ContactsLayerOutcome.Loaded(listOf(contact(0, "Иван PBAP", phone("+79161234567"))))
+        }
+        val local = CompositeContactsProvider(
+            context, primary, vendor, pbap,
+            StandardTestDispatcher(testScheduler),
+        ).also { it.nowMs = { now } }
+
+        val result = local.search("Иван")
+
+        assertEquals(listOf("Иван PBAP"), result.getOrThrow().map { it.name })
+        assertEquals(3_000L, testScheduler.currentTime)
+    }
+
+    @Test fun `a phonebook that could not be fetched is unavailable, never not found`() {
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Failed(PhonebookUnavailable())
+        runBlocking {
+            val result = composite.searchWithDeadline("Иван", 8, false, Long.MAX_VALUE)
+            val failure = result as ContactsSearchResult.Failure
+            assertTrue("${failure.error}", failure.error is PhonebookUnavailable)
+        }
+    }
+
+    @Test fun `while a provider query hangs no second one is started`() = runTest {
+        primary.searchDelayMs = 60_000L
+        primary.ignoresCancellation = true
+        val local = CompositeContactsProvider(
+            context, primary, vendor, pbap,
+            StandardTestDispatcher(testScheduler),
+        ).also { it.nowMs = { now } }
+
+        val first = local.search("Иван")
+        val same = local.search("Иван")
+        val other = local.search("Пётр")
+
+        assertEquals(1, primary.searchCalls)
+        assertTrue(listOf(first, same, other).all { it.isFailure })
+
+        testScheduler.advanceTimeBy(60_000L)
+        testScheduler.runCurrent()
+        primary.ignoresCancellation = false
+        primary.searchDelayMs = 0L
+        assertTrue(local.search("Иван").isSuccess)
+        assertEquals("a finished query makes room for the next", 2, primary.searchCalls)
+    }
+
+    @Test fun `a provider query that ignores cancellation is left after three seconds`() = runTest {
+        primary.searchDelayMs = 60_000L
+        primary.ignoresCancellation = true
+        coEvery { pbap.load(any()) } returns ContactsLayerOutcome.Loaded(listOf(contact(0, "Иван PBAP", phone("+79161234567"))))
+        val local = CompositeContactsProvider(
+            context, primary, vendor, pbap,
+            StandardTestDispatcher(testScheduler),
+        ).also { it.nowMs = { now } }
+
+        val result = local.search("Иван")
+
+        assertEquals(listOf("Иван PBAP"), result.getOrThrow().map { it.name })
+        assertEquals(3_000L, testScheduler.currentTime)
     }
 
     @Test fun `pbap answers only when provider layers rank nothing`() {
@@ -381,7 +476,6 @@ class CompositeContactsProviderTest {
         assertTrue(result.isSuccess)
         assertEquals(listOf(42L), result.getOrThrow().map { it.id })
         assertEquals(2_500L, testScheduler.currentTime)
-        coVerify(exactly = 0) { pbap.load(any()) }
     }
 
     // D1.2: provider and vendor layers start together, so both delaying 1 s costs ~1 s of
@@ -562,8 +656,7 @@ class CompositeContactsProviderTest {
     }
 
     // Review follow-up precedence edge: a cancelled vendor fetch must not mask a ranked
-    // primary hit either — the answered lookup returns its Matches and PBAP is never
-    // consulted.
+    // primary hit either — the answered lookup returns its Matches.
     @Test fun `ranked primary hit is returned while the vendor fetch was cancelled`() {
         primary.searchResult = Result.success(listOf(contact(42, "Иван Основной", phone("+79161234567"))))
         coEvery { vendor.load(any()) } returns ContactsLayerOutcome.Failed(CancellationException("vendor fetch cancelled"))
@@ -572,7 +665,6 @@ class CompositeContactsProviderTest {
             val matches = (result as ContactsSearchResult.Matches).contacts
             assertEquals(listOf(42L), matches.map { it.id })
         }
-        coVerify(exactly = 0) { pbap.load(any()) }
     }
 
     // Review follow-up precedence edge: a cancelled PBAP fetch is loading-like through the
@@ -587,9 +679,8 @@ class CompositeContactsProviderTest {
         }
     }
 
-    // D1.2: a ranked vendor hit returns at once; PBAP (which would report Loading) is never
-    // consulted, so Loading cannot mask an answered lookup.
-    @Test fun `ranked vendor hit returns without consulting a loading pbap layer`() {
+    // A loading PBAP layer cannot mask a lookup the vendor layer answered.
+    @Test fun `ranked vendor hit is returned although the pbap layer is loading`() {
         coEvery { vendor.load(any()) } returns ContactsLayerOutcome.Loaded(
             listOf(contact(0, "Иван Вендор", phone("+79161234567"))),
         )
@@ -599,7 +690,6 @@ class CompositeContactsProviderTest {
             val matches = (result as ContactsSearchResult.Matches).contacts
             assertEquals(listOf("Иван Вендор"), matches.map { it.name })
         }
-        coVerify(exactly = 0) { pbap.load(any()) }
     }
 
     @Test fun `primary permission denial is not masked by layer hits`() {

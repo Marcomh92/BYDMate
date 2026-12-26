@@ -15,10 +15,18 @@ import com.bydmate.app.assistant.core.AssistantSettings
  * Without the permission every provider read would only fail, and with the assistant off the
  * prewarm would fetch contacts no session can use.
  */
-internal suspend fun contactsPrewarmAllowed(context: Context, settings: AssistantSettings): Boolean {
+internal suspend fun contactsPrewarmAllowed(context: Context, settings: AssistantSettings): Boolean =
+    contactsPrewarmBlocker(context, settings) == null
+
+/** Content-free log reason why [contactsPrewarmAllowed] is false; null when it is true. */
+internal suspend fun contactsPrewarmBlocker(context: Context, settings: AssistantSettings): String? {
     val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
         PackageManager.PERMISSION_GRANTED
-    if (!granted) return false
-    if (!settings.voiceEnabled()) return false
-    return settings.agentEnabled() || !settings.voiceLanguage().offline
+    if (!granted) return CONTACTS_PERMISSION_MISSING
+    if (!settings.voiceEnabled()) return "voice_off"
+    if (!settings.agentEnabled() && settings.voiceLanguage().offline) return "assistant_off"
+    return null
 }
+
+/** The [contactsPrewarmBlocker] reason for a missing `READ_CONTACTS` grant. */
+internal const val CONTACTS_PERMISSION_MISSING = "no_contacts_permission"

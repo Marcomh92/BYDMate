@@ -41,6 +41,30 @@ class PbapObexClientTest {
 
     private fun bodyOf(packet: ByteArray): ByteArray = packet.copyOfRange(3, packet.size)
 
+    // ---- refused access ----
+
+    private fun exchange(vararg responses: ByteArray): PbapObexClient {
+        val client = PbapObexClient()
+        val input = ByteArrayInputStream(responses.fold(ByteArray(0)) { all, next -> all + next })
+        assertNull(client.fetchPhonebook(input, ByteArrayOutputStream()))
+        return client
+    }
+
+    private val connected = frame(0xA0, byteArrayOf(0x10, 0x00, 0x40, 0x00))
+
+    @Test fun `unauthorized or forbidden means the phone refuses contacts access`() {
+        for (code in listOf(0xC1, 0xC3)) {
+            assertTrue("connect $code", exchange(frame(code, ByteArray(4))).accessRefused)
+            assertTrue("get $code", exchange(connected, frame(code, ByteArray(0))).accessRefused)
+        }
+    }
+
+    @Test fun `other rejections and a broken exchange are not a refusal`() {
+        assertEquals(false, exchange(connected, frame(0xC4, ByteArray(0))).accessRefused)
+        assertEquals(false, exchange(frame(0xD3, ByteArray(4))).accessRefused)
+        assertEquals(false, exchange(connected).accessRefused)
+    }
+
     // ---- packet builders ----
 
     @Test fun `connect packet carries version flags bounded size and the pbap target`() {

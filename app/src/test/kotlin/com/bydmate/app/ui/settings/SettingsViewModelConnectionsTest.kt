@@ -1387,6 +1387,39 @@ class SettingsViewModelConnectionsTest {
         assertEquals(30, voicePrefs.getInt(AssistantSettings.KEY_CARD_SECONDS, -1))
     }
 
+    @Test fun `long wait and spoken offer toggles load on by default and persist off`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertTrue(vm.uiState.value.assistantQuestionLongWait)
+        assertTrue(vm.uiState.value.messagesOfferAloud)
+
+        vm.setAssistantQuestionLongWait(false)
+        vm.setMessagesOfferAloud(false)
+
+        assertFalse(vm.uiState.value.assistantQuestionLongWait)
+        assertFalse(vm.uiState.value.messagesOfferAloud)
+        assertFalse(AssistantSettings(voicePrefs).questionLongWait())
+        assertFalse(AssistantSettings(voicePrefs).messagesOfferAloud())
+        val reloaded = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse(reloaded.uiState.value.assistantQuestionLongWait)
+        assertFalse(reloaded.uiState.value.messagesOfferAloud)
+    }
+
+    @Test fun `read-out length loads a stored old value as its new choice and keeps the full message`() = runTest {
+        val voicePrefs = clearedVoicePrefs()
+        voicePrefs.edit().putInt(AssistantSettings.KEY_MESSAGES_READ_CHARS, 800).commit()
+        val vm = buildViewModel()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(1200, vm.uiState.value.messagesReadChars)
+
+        vm.setMessagesReadChars(AssistantSettings.MESSAGES_READ_CHARS_FULL)
+
+        assertEquals(AssistantSettings.MESSAGES_READ_CHARS_FULL, vm.uiState.value.messagesReadChars)
+        assertEquals(AssistantSettings.MESSAGES_READ_CHARS_FULL, AssistantSettings(voicePrefs).messagesReadChars())
+    }
+
     @Test fun `assistant boolean setters persist through AssistantSettings and update state`() = runTest {
         val voicePrefs = clearedVoicePrefs()
         val vm = buildViewModel()

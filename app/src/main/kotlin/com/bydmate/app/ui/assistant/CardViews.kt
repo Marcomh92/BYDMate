@@ -64,6 +64,7 @@ import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.InfoCardButton
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
+import com.bydmate.app.assistant.cards.MessageCard
 import com.bydmate.app.ui.overlay.CardCloseRing
 import com.bydmate.app.ui.overlay.CardPauseButton
 import com.bydmate.app.ui.theme.BydTheme
@@ -514,8 +515,8 @@ internal fun EntityCardView(
 /**
  * Draws [card] with the template of its kind. Stateless: ring progress, resolved strings, the
  * title line budget, the hoisted image state/slot height and the window [hooks] come in, and taps
- * leave through the per-kind callbacks. Only entity and info cards forward the image slot
- * parameters.
+ * leave through the per-kind callbacks. Only entity, info and message cards forward the image
+ * slot parameters.
  */
 @Composable
 internal fun AssistantCardView(
@@ -571,6 +572,16 @@ internal fun AssistantCardView(
             titleMaxLines = titleMaxLines,
             onButtonTap = onConfirmationButton,
             onClose = onClose,
+            hooks = hooks,
+        )
+        is MessageCard -> MessageCardView(
+            card = card,
+            ringProgress = ringProgress,
+            strings = strings,
+            titleMaxLines = titleMaxLines,
+            onClose = onClose,
+            imageState = imageState,
+            imageSlotHeight = imageSlotHeight,
             hooks = hooks,
         )
     }

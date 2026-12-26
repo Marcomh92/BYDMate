@@ -82,8 +82,10 @@ import com.bydmate.app.util.appLocalizedContext
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Fullscreen viewer of one card image in its own `TYPE_APPLICATION_OVERLAY` window, attached on
@@ -113,7 +115,14 @@ internal class CardImageViewer(private val context: Context) {
      * Otherwise [onClosed] is called exactly once when the viewer closes; callbacks of replaced
      * images are kept and called at that same moment.
      */
-    fun show(imageRef: String, contentDescription: String?, onClosed: () -> Unit): Boolean {
+    fun show(imageRef: String, contentDescription: String?, onClosed: () -> Unit): Boolean =
+        show(ViewerSource.Ref(imageRef), contentDescription, onClosed)
+
+    /** [show] for a picture held in memory, such as a message's; it is decoded here and never cached. */
+    fun show(bytes: ByteArray, onClosed: () -> Unit): Boolean =
+        show(ViewerSource.Bytes(bytes), contentDescription = null, onClosed)
+
+    private fun show(source: ViewerSource, contentDescription: String?, onClosed: () -> Unit): Boolean {
         if (window == null) {
             window = attachWindow() ?: return false
         }
@@ -121,7 +130,7 @@ internal class CardImageViewer(private val context: Context) {
         nextRequestId += 1
         val description = contentDescription?.trim()
             ?.takeIf { it.isNotEmpty() && !it.contains("://") && !it.startsWith("data:", ignoreCase = true) }
-        request.value = ViewerRequest(nextRequestId, imageRef, description)
+        request.value = ViewerRequest(nextRequestId, source, description)
         return true
     }
 
@@ -193,7 +202,16 @@ internal class CardImageViewer(private val context: Context) {
     }
 }
 
-private data class ViewerRequest(val id: Int, val imageRef: String, val description: String?)
+/** Where the viewer's picture comes from. */
+private sealed interface ViewerSource {
+    /** A registered card image, fetched again at fullscreen size. */
+    data class Ref(val imageRef: String) : ViewerSource
+
+    /** A picture already in memory. */
+    class Bytes(val bytes: ByteArray) : ViewerSource
+}
+
+private data class ViewerRequest(val id: Int, val source: ViewerSource, val description: String?)
 
 private class ViewerWindow(
     private val windowManager: WindowManager,
@@ -226,7 +244,7 @@ private fun ViewerContent(request: ViewerRequest, onClose: () -> Unit) {
     val gestures = remember { ViewerGestureState(scope) { currentOnClose() } }
     val configuration = LocalConfiguration.current
     val display = remember(configuration) { readViewerDisplay(context) }
-    val image by rememberViewerImage(request.imageRef, display.size)
+    val image by rememberViewerImage(request.source, display.size)
     val imageSize = rememberUpdatedState(image.bitmap?.let { PixelSize(it.width, it.height) } ?: PixelSize(0, 0))
     val padding = with(LocalDensity.current) {
         PaddingValues(
@@ -318,24 +336,39 @@ private fun ViewerCloseButton(onClick: () -> Unit, modifier: Modifier = Modifier
 }
 
 /**
- * Shows the cached card bitmap of [imageRef] at once, then replaces it with the fullscreen decode
- * sized for [displaySize]; a failed decode keeps the card bitmap. The fullscreen bitmap is only
- * referenced by this composition, so it becomes collectable when the viewer closes.
+ * Loads the picture of [source] decoded for [displaySize]. A registered image shows its cached
+ * card bitmap at once and keeps it when the fullscreen decode fails. The fullscreen bitmap is
+ * only referenced by this composition, so it becomes collectable when the viewer closes.
  */
 @Composable
-private fun rememberViewerImage(imageRef: String, displaySize: PixelSize): State<ViewerImage> {
+private fun rememberViewerImage(source: ViewerSource, displaySize: PixelSize): State<ViewerImage> {
     val context = LocalContext.current
-    val image = remember(imageRef) { mutableStateOf(ViewerImage(null, isLoading = true)) }
-    LaunchedEffect(imageRef) {
-        val loader = CardImageLoaderHolder.get(context)
-        val preview = loader?.cached(imageRef)
-        image.value = ViewerImage(preview, isLoading = true)
+    val image = remember(source) { mutableStateOf(ViewerImage(null, isLoading = true)) }
+    LaunchedEffect(source) {
         val bounds = ViewerDecodeSize.bounds(displaySize.width, displaySize.height)
-        val full = loader?.loadFullscreen(imageRef, bounds)
-        image.value = ViewerImage(full ?: preview, isLoading = false)
+        image.value = when (source) {
+            is ViewerSource.Bytes -> ViewerImage(decodeViewerBytes(source.bytes, bounds), isLoading = false)
+            is ViewerSource.Ref -> {
+                val loader = CardImageLoaderHolder.get(context)
+                val preview = loader?.cached(source.imageRef)
+                image.value = ViewerImage(preview, isLoading = true)
+                val full = loader?.loadFullscreen(source.imageRef, bounds)
+                ViewerImage(full ?: preview, isLoading = false)
+            }
+        }
     }
     return image
 }
+
+@Suppress("TooGenericExceptionCaught", "SwallowedException") // decode failures are an unavailable image
+private suspend fun decodeViewerBytes(bytes: ByteArray, bounds: PixelSize): ImageBitmap? =
+    withContext(Dispatchers.Default) {
+        try {
+            CardImageDecoder.decodeFullscreen(bytes, bounds)
+        } catch (ignored: RuntimeException) {
+            null
+        }
+    }
 
 /** Zoom, pan and swipe-to-close state of one shown image; animations run in [scope]. */
 private class ViewerGestureState(

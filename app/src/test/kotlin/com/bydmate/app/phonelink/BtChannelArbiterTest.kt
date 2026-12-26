@@ -98,6 +98,63 @@ class BtChannelArbiterTest {
         assertTrue("second link setup must wait for the bound, took ${elapsedMs} ms", elapsedMs >= 150)
     }
 
+    /** Returns once [thread] is parked in a bounded wait, or has ended. */
+    private fun awaitParkedOrDone(thread: Thread) {
+        while (thread.state != Thread.State.TIMED_WAITING && thread.state != Thread.State.TERMINATED) {
+            Thread.yield()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun `a waiting link setup goes before a new PBAP attempt`() {
+        val arbiter = BtChannelArbiter(pbapWaitForLinkMs = 20_000, linkWaitForPbapMs = 20_000)
+        val running = arbiter.acquirePbapSetup()
+        val linkAcquired = CountDownLatch(1)
+        val releaseLink = CountDownLatch(1)
+        val link = Thread {
+            arbiter.acquireLinkSetup().use {
+                linkAcquired.countDown()
+                releaseLink.await()
+            }
+        }
+        link.start()
+        awaitParkedOrDone(link)
+        val pbapAcquired = AtomicBoolean(false)
+        val next = Thread { arbiter.acquirePbapSetup().use { pbapAcquired.set(true) } }
+        next.start()
+        awaitParkedOrDone(next)
+        assertFalse("a new PBAP attempt must not overtake the waiting link", pbapAcquired.get())
+
+        running.close()
+        assertTrue(linkAcquired.await(5, TimeUnit.SECONDS))
+        awaitParkedOrDone(next)
+        assertFalse("PBAP still waits while the link connects", pbapAcquired.get())
+
+        releaseLink.countDown()
+        next.join(5_000)
+        link.join(5_000)
+        assertTrue(pbapAcquired.get())
+    }
+
+    @Test(timeout = 30_000)
+    fun `an interrupted link wait no longer holds PBAP back`() {
+        val arbiter = BtChannelArbiter(pbapWaitForLinkMs = 60_000, linkWaitForPbapMs = 60_000)
+        val running = arbiter.acquirePbapSetup()
+        val link = Thread { runCatching { arbiter.acquireLinkSetup() } }
+        link.start()
+        awaitParkedOrDone(link)
+        link.interrupt()
+        link.join(5_000)
+        running.close()
+        val acquired = AtomicBoolean(false)
+        val next = Thread { arbiter.acquirePbapSetup().use { acquired.set(true) } }
+        next.isDaemon = true
+        next.start()
+        next.join(5_000)
+
+        assertTrue("no link is waiting any more", acquired.get())
+    }
+
     @Test
     fun `production wait bounds are 10 s for PBAP and 30 s for the link`() {
         assertEquals(10_000L, BtChannelArbiter.PBAP_WAIT_FOR_LINK_MS)

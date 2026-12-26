@@ -39,6 +39,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -529,11 +530,11 @@ class RoutePlanStarterTest {
         )
     }
 
-    // Bounded restore: a native preview with an active split whose restore hangs past the
-    // remaining deadline is cut off at the bound and still maps to preview_shown with the
-    // preview plan committed. Timeline on the advancing clock: 750 ms settle + 1000 ms
-    // restore delay leave 8250 ms of the 10 s deadline for the hanging restore.
-    @Test fun `native preview with a slow split restore times out at the deadline and commits the plan`() = runTest {
+    // Bounded restore: a restore still running at the deadline is not waited for and is not a
+    // failure, so a confirmed Start stays Started with the plan committed; the pair comes back
+    // later. Timeline on the advancing clock: 750 ms settle leaves 9250 ms of the 10 s
+    // deadline; the restore delay and the restore run on the restore scope.
+    @Test fun `native start with a slow split restore returns at the deadline as started`() = runTest {
         NavGuidanceHub.reset()
         val f = Fixture(backgroundScope, GoogleMultistopMode.NATIVE)
         f.advanceClockOnWait = true
@@ -542,7 +543,8 @@ class RoutePlanStarterTest {
         var restoreCalls = 0
         f.starter.splitActivePair = { splitPair }
         f.starter.splitExit = { exitCalls++; true }
-        f.starter.splitRestore = { restoreCalls++; delay(60_000L); true }
+        var restored = false
+        f.starter.splitRestore = { restoreCalls++; delay(60_000L); restored = true; true }
 
         val outcome = f.starter.launch(
             RouteLaunchRequest(
@@ -550,19 +552,22 @@ class RoutePlanStarterTest {
                 via = listOf(stopOneCoords),
                 postLaunchDeadlineMs = NOW + 10_000L,
             ),
-        ) as RouteLaunchOutcome.PreviewShown
+        ) as RouteLaunchOutcome.Started
 
         assertEquals("native", outcome.mode)
-        assertEquals(1, outcome.stopCount)
+        assertEquals("Start was really pressed", 1, f.clicks)
         assertEquals("the active split is exited before the launch", 1, exitCalls)
         assertEquals("the hanging restore is attempted exactly once", 1, restoreCalls)
-        assertEquals("only the settle and restore-delay waits run before the bound", 1_750L, f.waits.sum())
-        assertEquals("the restore is cut off at the remaining deadline, not after its 60 s", 8_250L, testScheduler.currentTime)
+        assertTrue("returned at ${testScheduler.currentTime}", testScheduler.currentTime <= 10_300L)
+        assertFalse("the restore is still running at return", restored)
         val tracked = f.state.current()
         assertEquals(GoogleMultistopMode.NATIVE, tracked?.strategy)
         assertEquals("Stop one", tracked?.currentTarget?.label)
         assertEquals(listOf("Home street"), tracked?.remainingStops?.map { it.label })
-        assertEquals(NOW + 121_750L, tracked?.previewDeadlineMs)
+        assertNull(tracked?.previewDeadlineMs)
+        advanceTimeBy(60_000L)
+        runCurrent()
+        assertTrue("the pair still comes back", restored)
     }
 
     // A route that takes Maps 15 s to calculate: the tool reports the preview, the late presser

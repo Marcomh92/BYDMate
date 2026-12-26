@@ -171,7 +171,9 @@ class TranscriptReplayTest {
         }
         val keys = ready?.keys ?: throw AssertionError("handshake did not complete")
         val carToPhone = keys.carToPhoneKeyCopy()
-        val car = CarSession(keys, SessionHelloRequest(carVersion = "3.0.0", carName = root.str("car_name")))
+        // The transcript was recorded with a protocol 1.0 car, so the hello carries its old minor.
+        val hello = SessionHelloRequest(carVersion = "3.0.0", carName = root.str("car_name"), protoMinor = 0)
+        val car = CarSession(keys, hello)
         car.start(NOW)
 
         val replay = Replay()
@@ -326,8 +328,9 @@ class TranscriptReplayTest {
     fun `the transcript exercises every LP9 operation and push`() {
         val main = replaySession(0)
         val unpair = replaySession(1)
+        // messages.media is protocol 1.1 and newer than the recording; LinkMediaDownloadTest covers it.
         assertEquals(
-            Operation.entries.map { it.wire }.toSet(),
+            (Operation.entries - Operation.MESSAGES_MEDIA).map { it.wire }.toSet(),
             (main.requestOps + unpair.requestOps).toSet(),
         )
         val pushOps = main.pushes.mapNotNull { it.second }.map { PushCodec.opOf(it) }.toSet()

@@ -214,7 +214,7 @@ internal fun computeAssistantCardLayout(request: CardPlacementRequest): CardWind
 /** Height cap in pixels of a [kind] card on a screen [screenHeightPx] tall, before the safe area. */
 internal fun cardHeightCapPx(screenHeightPx: Int, kind: VisibleCardKind): Int {
     val fraction = when (kind) {
-        VisibleCardKind.ENTITY, VisibleCardKind.INFO -> ENTITY_INFO_MAX_HEIGHT_FRACTION
+        VisibleCardKind.ENTITY, VisibleCardKind.INFO, VisibleCardKind.MESSAGE -> ENTITY_INFO_MAX_HEIGHT_FRACTION
         VisibleCardKind.LIST, VisibleCardKind.CONFIRMATION -> LIST_CONFIRM_MAX_HEIGHT_FRACTION
     }
     return (screenHeightPx * fraction).roundToInt().coerceAtLeast(0)
@@ -372,7 +372,8 @@ private class CardFrame(
     private fun below(): CardWindowLayout? {
         val anchorBottom = anchor?.bottom ?: maxOf(geometry.dialogBottomY, geometry.pillBottomY)
         val x = (anchor?.x ?: geometry.x).coerceIn(area.left, maxX)
-        val y = anchorBottom + gapPx
+        // An anchor ending above the safe area (the bare-screen fallback) still offers the space below it.
+        val y = maxOf(anchorBottom + gapPx, area.top)
         val maxHeightPx = availableHeight(area.bottom - y) ?: return null
         return layoutAt(CardWindowLayout(x, y, widthPx, maxHeightPx, AssistantCardPosition.BELOW, heightIn(maxHeightPx)))
     }

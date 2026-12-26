@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.services
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
@@ -236,7 +237,7 @@ class CallsReadinessW15Test {
 
         val window = f.windows.single()
         assertEquals(ListeningMode.QUESTION, window.mode)
-        assertEquals(20_000L, window.windowMs)
+        assertEquals(AssistantBudgets.answerWindowMs(AssistantBudgets.RING_ANSWER_LISTEN_MS, longWait = true), window.windowMs)
     }
 
     @Test

@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** JNI-shape-pinned callback: sherpa-onnx native code looks up
  *  invoke([F)Ljava/lang/Integer; via GetMethodID on this exact class. A Kotlin
@@ -288,12 +289,16 @@ class SherpaTtsEngine(
     private val route: () -> AssistantOutputRoute = { AssistantOutputRoute.AUTO },
     // Receives the stream of every track this engine opens (the media policy's source of truth).
     private val speechStream: SpeechStreamRecord? = null,
+    private val recordingDecoder: RecordingDecoder = MediaCodecRecordingDecoder(),
 ) : TtsEngine {
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "tts-worker") }
     @Volatile private var tts: OfflineTts? = null
     @Volatile private var track: AudioTrack? = null
     private val generation = AtomicInteger(0)
+
+    /** The speech queue started last, kept for [reload] to report it dropped. */
+    @Volatile private var openQueue: QueuedSpeech? = null
 
     /** LRU of already-synthesized PCM for the short fixed phrases speak() keeps repeating
      *  (announce keys such as done and not-understood, persona lines): synthesis costs 0.3-0.8 s on DiLink, a hit costs
@@ -359,9 +364,13 @@ class SherpaTtsEngine(
      *  against the currently selected voice. Runs on the worker thread since tts/track
      *  are only ever touched there; bumps generation first so any job already queued
      *  against the old engine is dropped instead of speaking mid-switch. The PCM cache goes
-     *  with them: a voice/model switch invalidates every synthesized sample. */
+     *  with them: a voice/model switch invalidates every synthesized sample. Whatever still
+     *  sounds is stopped as by [stop]; a speech queue among it is then told on the calling
+     *  thread that it was dropped. */
     override fun reload() {
-        generation.incrementAndGet()
+        val report = openQueue?.takeIf { it.isCurrent() }?.claimInterruption()
+        openQueue = null
+        stop()
         marker.preload()
         worker.execute {
             runCatching { tts?.release() }
@@ -370,6 +379,8 @@ class SherpaTtsEngine(
             track = null
             pcmCache.clear()
         }
+        // Last: what the listener speaks now is queued behind the release and gets the new voice.
+        report?.invoke()
     }
 
     /** Pre-creates the engine so the first speak() does not pay the model load. Runs on the
@@ -699,6 +710,116 @@ class SherpaTtsEngine(
         }
     }
 
+    /** Needs no voice model: a recording plays even when the local voice is not downloaded. */
+    override fun playRecording(recording: VoiceRecording, onAudioStarted: (() -> Unit)?): RecordingPlayback =
+        playRecordingIfWanted(recording, isWanted = { true }, onAudioStarted)
+
+    override fun playRecordingIfWanted(
+        recording: VoiceRecording,
+        isWanted: () -> Boolean,
+        onAudioStarted: (() -> Unit)?,
+    ): RecordingPlayback {
+        // Read before asking isWanted: a stop() after the answer changes the generation and fails the swap.
+        val previousGen = generation.get()
+        if (!isWanted() || !generation.compareAndSet(previousGen, previousGen + 1)) {
+            return RecordingPlayback.SUPERSEDED
+        }
+        val myGen = previousGen + 1
+        val outcome = CompletableFuture<RecordingPlayback>()
+        val framesWritten = AtomicLong(0L)
+        worker.execute {
+            if (generation.get() == myGen) _speaking.value = true
+            var result = RecordingPlayback.FAILED // stays when something below throws
+            try {
+                val written = writeRecording(myGen, recording) { _, frames ->
+                    if (framesWritten.getAndAdd(frames.toLong()) == 0L) notifyAudioStarted(onAudioStarted)
+                }
+                track?.let { drainAndPark(it, myGen, it.sampleRate) }
+                result = if (generation.get() == myGen) written else RecordingPlayback.SUPERSEDED
+            } finally {
+                if (generation.get() == myGen) {
+                    pendingTarget = null
+                    _speaking.value = false
+                }
+                // Last: the caller may read the speaking flag as soon as it has the result.
+                outcome.complete(result)
+            }
+        }
+        return awaitRecording(outcome, framesWritten)
+    }
+
+    /**
+     * Waits for a recording of any length: only a playback that wrote nothing new for
+     * [RECORDING_WATCH_MS] counts as hung and has its track stopped.
+     */
+    private fun awaitRecording(
+        outcome: CompletableFuture<RecordingPlayback>,
+        framesWritten: AtomicLong,
+    ): RecordingPlayback {
+        var seenFrames = -1L
+        while (true) {
+            try {
+                return outcome.get(RECORDING_WATCH_MS, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                val frames = framesWritten.get()
+                if (frames == seenFrames) break
+                seenFrames = frames
+            }
+        }
+        Log.w(TAG, "recording write stalled, forcing track stop")
+        val stale = track
+        track = null
+        runCatching { stale?.stop() }
+        worker.execute { runCatching { stale?.release() } }
+        return RecordingPlayback.FAILED
+    }
+
+    /**
+     * Decodes [recording] and streams it into the track, reporting every write to [onWritten]
+     * with the frames it added. Returns once the last frame is written, not yet played. Worker
+     * thread only; every failure is a [RecordingPlayback.FAILED].
+     */
+    private fun writeRecording(
+        myGen: Int,
+        recording: VoiceRecording,
+        onWritten: (AudioTrack, Int) -> Unit,
+    ): RecordingPlayback {
+        if (generation.get() != myGen) return RecordingPlayback.SUPERSEDED
+        return runCatching {
+            recordingDecoder.open(recording, isWanted = { generation.get() == myGen })
+                ?.use { playDecoded(myGen, it, onWritten) }
+                ?: RecordingPlayback.FAILED
+        }.getOrElse {
+            Log.w(TAG, "recording playback failed: ${it.javaClass.simpleName}")
+            RecordingPlayback.FAILED
+        }
+    }
+
+    private fun playDecoded(
+        myGen: Int,
+        stream: RecordingStream,
+        onWritten: (AudioTrack, Int) -> Unit,
+    ): RecordingPlayback {
+        // Earlier speech sounds out first: the speed reset below would reach its buffered tail.
+        awaitWrittenAudio(myGen)
+        if (generation.get() != myGen) return RecordingPlayback.SUPERSEDED
+        val out = ensureTrackForRate(stream.sampleRate, tailOwnerGen = myGen)
+        // Parked, so the pump pre-rolls before play() as it does for any new stream.
+        runCatching { out.pause() }
+        val effectiveSampleRate = applySpeechRate(out, stream.sampleRate, 1f)
+        val result = pumpStreamForTrack(
+            out, myGen, stream.chunks, stream.sampleRate, effectiveSampleRate, System.nanoTime(),
+            // Decoding runs far ahead of playback: with chunks waiting the track is not starving,
+            // however little its buffer holds.
+            audibleUntil = { if (stream.chunks.isEmpty()) audibleUntilMs else Long.MAX_VALUE },
+        ) { written -> onWritten(out, written.toInt()) }
+        return when {
+            generation.get() != myGen -> RecordingPlayback.SUPERSEDED
+            result.played && !stream.isFailed -> RecordingPlayback.PLAYED
+            else -> RecordingPlayback.FAILED
+        }
+    }
+
     /** Runs the DiLink stream pump on [trackOut] and logs its summary. */
     private fun pumpStreamForTrack(
         trackOut: AudioTrack,
@@ -707,6 +828,7 @@ class SherpaTtsEngine(
         sampleRate: Int,
         effectiveSampleRate: Int,
         calledNs: Long,
+        audibleUntil: () -> Long = { audibleUntilMs },
         onWritten: (Long) -> Unit,
     ): StreamPumpResult {
         var firstWrite = true
@@ -725,7 +847,7 @@ class SherpaTtsEngine(
                 if (n > 0) onWritten(n.toLong())
                 n
             },
-            audibleUntil = { audibleUntilMs },
+            audibleUntil = audibleUntil,
             stillCurrent = { generation.get() == myGen },
             now = SystemClock::elapsedRealtime,
             stallMs = STREAM_STALL_MS,
@@ -930,7 +1052,7 @@ class SherpaTtsEngine(
     override fun startQueue(): TtsEngine.SpeechQueue? {
         if (!isReady()) return null
         val myGen = generation.incrementAndGet()
-        return QueuedSpeech(myGen)
+        return QueuedSpeech(myGen).also { openQueue = it }
     }
 
     /** One streamed reply = one queue = one generation bump (at startQueue). Sentences are
@@ -938,6 +1060,7 @@ class SherpaTtsEngine(
      *  WRITE_BLOCKING gives natural backpressure, so sentence N+1 synthesizes while N's tail
      *  is still playing. speaking stays true across sentence boundaries (mic-mute in the
      *  continuous session reads it every frame; a false dip would let ASR hear the reply). */
+    @Suppress("TooManyFunctions") // the SpeechQueue contract plus its worker-thread writers
     private inner class QueuedSpeech(private val myGen: Int) : TtsEngine.SpeechQueue {
         // Worker-thread-confined (single executor), like tts/track. Frames THIS queue wrote --
         // drain/audible targets use the engine-level trackFramesWritten (cumulative over the
@@ -945,9 +1068,9 @@ class SherpaTtsEngine(
         private var totalFramesWritten = 0L
         // Completed by finish()'s worker block once the reply drained (or was superseded).
         private val played = CompletableDeferred<Unit>()
-        // endMessage() requests a pause only once non-blank text was enqueued; the next enqueue()
-        // consumes it and posts the silence write ahead of that sentence's synthesis task. No
-        // trailing pause on finish() and no leading pause before the first enqueued message.
+        // endMessage() requests a pause only once text or a recording was enqueued; the next
+        // enqueue consumes it and posts the silence write ahead of its own task. No trailing
+        // pause on finish() and no leading pause before the first enqueued message.
         private val pausePending = AtomicBoolean(false)
         private val hasEnqueuedText = AtomicBoolean(false)
         @Volatile private var speechStartListener: (() -> Unit)? = null
@@ -962,6 +1085,10 @@ class SherpaTtsEngine(
         private val currentMessageId = AtomicInteger(0)
 
         override suspend fun awaitPlayed() = played.await()
+
+        fun isCurrent(): Boolean = generation.get() == myGen
+
+        fun claimInterruption(): (() -> Unit)? = messageEvents.claimInterruption()
 
         override fun setSpeechStartListener(listener: (() -> Unit)?) {
             speechStartListener = listener
@@ -990,6 +1117,48 @@ class SherpaTtsEngine(
             hasEnqueuedText.set(true)
             worker.execute { synthesizeAndWrite(text, messageId) }
             return true
+        }
+
+        override fun enqueueRecording(recording: VoiceRecording): Boolean {
+            if (generation.get() != myGen) return false
+            val messageId = currentMessageId.get()
+            if (pausePending.getAndSet(false)) {
+                worker.execute { writeInterMessagePause() }
+            }
+            hasEnqueuedText.set(true) // a recording is paused after like text
+            worker.execute { writeQueuedRecording(recording, messageId) }
+            return true
+        }
+
+        /** Streams [recording] into the shared track as message [messageId]. Worker thread only. */
+        private fun writeQueuedRecording(recording: VoiceRecording, messageId: Int) {
+            if (generation.get() != myGen) return
+            _speaking.value = true
+            // Same set-then-recheck as synthesizeAndWrite: a stop() may have landed before the write.
+            if (generation.get() != myGen) {
+                _speaking.value = false
+                return
+            }
+            var isFirstWrite = true
+            val result = writeRecording(myGen, recording) { out, written ->
+                totalFramesWritten += written
+                if (isFirstWrite) notifySpeechStart()
+                isFirstWrite = false
+                val floorAfterMs = audibleUntilMs
+                timeline.onAudioWritten(
+                    messageId = messageId,
+                    write = MessageAudioTimeline.AudioWrite(
+                        track = out,
+                        framesBefore = trackFramesWritten - written,
+                        startFloorMs = floorAfterMs - written * 1000L / out.sampleRate,
+                        written = written,
+                        floorAfterMs = floorAfterMs,
+                    ),
+                )
+            }
+            if (result == RecordingPlayback.FAILED) {
+                messageEvents.messageFailed(messageId) { generation.get() == myGen }
+            }
         }
 
         /** Synthesizes [text] and appends it to the shared track on the worker thread. */
@@ -1606,6 +1775,9 @@ class SherpaTtsEngine(
         // write long before this. Barge-in does not wait for it -- the generation check ends
         // the pump within one poll.
         internal const val STREAM_STALL_MS = 60_000L
+
+        // Longer than the pump's own stall limit, so it only rescues a write that never returns.
+        private const val RECORDING_WATCH_MS = STREAM_STALL_MS + 5_000L
 
         /** What [pumpStream] did. [played] = the stream reached its end marker with every received
          *  frame written, and there was something to write. */

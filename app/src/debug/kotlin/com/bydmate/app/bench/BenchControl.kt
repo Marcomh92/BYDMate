@@ -36,9 +36,13 @@ import kotlinx.coroutines.launch
  * - `messages-off` / `messages-on`: both assistant message switches ("Use the phone for messages"
  *   and "Messages"), for the off-means-off scenario (D-1).
  * - `say` with `text`: the line the scripted recognizer returns next.
+ * - `ptt`: the driver's push-to-talk button.
+ * - `llm-on`: route the assistant's model requests to the scripted model in this process ([BenchLlm]).
+ * - `llm-reply` with `text`, or `tool` and `args` (JSON), and optional `delayMs`: its next answer.
+ * - `llm-watch` with `words` (separated by `|`): name these words when a model request contains them.
  * - `call` with `state` (`ringing`, `offhook`, `idle`, `other`): a simulated phone call push and
  *   the matching call-state port update, so call checks run on the bench without a phone.
- * - `reset`: clear the fake car, queued recognizer lines, the simulated call and the navigation hub.
+ * - `reset`: clear the fake car, queued recognizer lines and model answers, the simulated call and the navigation hub.
  */
 internal class BenchControl(private val entry: BenchEntryPoint) {
     fun execute(command: String, intent: Intent) {
@@ -58,6 +62,10 @@ internal class BenchControl(private val entry: BenchEntryPoint) {
             CMD_MESSAGES_OFF -> setMessages(false)
             CMD_MESSAGES_ON -> setMessages(true)
             CMD_SAY -> say(intent)
+            CMD_PTT -> pushToTalk()
+            CMD_LLM_ON -> scope.launch { BenchLlm.enable(entry.settingsRepository()) }
+            CMD_LLM_REPLY -> llmReply(intent)
+            CMD_LLM_WATCH -> BenchLlm.watch(intent.getStringExtra(EXTRA_WORDS).orEmpty().split('|').filter { it.isNotBlank() })
             CMD_CALL -> call(intent)
             CMD_RESET -> reset()
             else -> Log.w(TAG, "BENCH error unknown-command=${command.ifEmpty { NO_COMMAND }}")
@@ -139,6 +147,22 @@ internal class BenchControl(private val entry: BenchEntryPoint) {
         Log.i(TAG, "BENCH say queued=$queued text=$text")
     }
 
+    private fun pushToTalk() {
+        entry.voiceController().onPttPressed()
+        Log.i(TAG, "BENCH ptt listening=${entry.voiceController().listening.value}")
+    }
+
+    private fun llmReply(intent: Intent) {
+        BenchLlm.queue(
+            BenchLlm.Reply(
+                text = intent.getStringExtra(EXTRA_TEXT),
+                tool = intent.getStringExtra(EXTRA_TOOL),
+                args = intent.getStringExtra(EXTRA_ARGS) ?: "{}",
+                delayMs = intent.getStringExtra(EXTRA_DELAY_MS)?.toLongOrNull() ?: 0L,
+            ),
+        )
+    }
+
     private fun call(intent: Intent) {
         val state = when (intent.getStringExtra(EXTRA_STATE)?.lowercase(Locale.ROOT)) {
             "ringing" -> PhoneCallState.RINGING
@@ -166,6 +190,7 @@ internal class BenchControl(private val entry: BenchEntryPoint) {
     private fun reset() {
         BenchCar.reset()
         BenchVoice.recognizer.clearPending()
+        BenchLlm.clear()
         clearCall()
         Log.i(TAG, "BENCH reset")
     }
@@ -187,12 +212,20 @@ internal class BenchControl(private val entry: BenchEntryPoint) {
         const val CMD_MESSAGES_OFF = "messages-off"
         const val CMD_MESSAGES_ON = "messages-on"
         const val CMD_SAY = "say"
+        const val CMD_PTT = "ptt"
+        const val CMD_LLM_ON = "llm-on"
+        const val CMD_LLM_REPLY = "llm-reply"
+        const val CMD_LLM_WATCH = "llm-watch"
         const val CMD_CALL = "call"
         const val CMD_RESET = "reset"
         const val EXTRA_ADDRESS = "address"
         const val EXTRA_NAME = "name"
         const val EXTRA_TEXT = "text"
         const val EXTRA_STATE = "state"
+        const val EXTRA_TOOL = "tool"
+        const val EXTRA_ARGS = "args"
+        const val EXTRA_DELAY_MS = "delayMs"
+        const val EXTRA_WORDS = "words"
         const val BENCH_CALLER = "Bench caller"
         const val DEFAULT_TCP_ADDRESS = "02:00:00:00:00:01"
         const val DEFAULT_TCP_NAME = "Bench phone"

@@ -1599,6 +1599,8 @@
     <string name="settings_assistant_follow_up_hint" tools:ignore="MissingTranslation">How many seconds the microphone stays open after you speak so you can continue without pressing the button. Off closes it right away.</string>
     <string name="settings_assistant_follow_up_off" tools:ignore="MissingTranslation">Off</string>
     <string name="settings_assistant_follow_up_value" tools:ignore="MissingTranslation">%1$d s</string>
+    <string name="settings_assistant_question_long_wait_label" tools:ignore="MissingTranslation">Wait longer for an answer</string>
+    <string name="settings_assistant_question_long_wait_hint" tools:ignore="MissingTranslation">After the assistant asks a question or announces a call, it waits twice as long for your answer.</string>
     <string name="settings_assistant_silence_threshold_label" tools:ignore="MissingTranslation">Silence threshold</string>
     <string name="settings_assistant_silence_threshold_hint" tools:ignore="MissingTranslation">How many milliseconds of silence to wait after speech before the phrase is finished and sent to the assistant. Lower gives faster answers, but a pause mid-sentence may split the phrase. Applies from the next press of the voice button.</string>
     <string name="settings_assistant_silence_threshold_value" tools:ignore="MissingTranslation">%1$d ms</string>

@@ -26,7 +26,10 @@ import kotlinx.coroutines.launch
  * single-flight jobs, so a prewarm and a concurrent lookup share one fetch and a caller stopping
  * its wait never cancels it. Both triggers first check
  * [contactsPrewarmAllowed] (`READ_CONTACTS` granted and the assistant enabled for voice), so an
- * assistant that cannot read contacts or is switched off never warms them. Triggers:
+ * assistant that cannot read contacts or is switched off never warms them; a missing permission
+ * also drops the kept Bluetooth phonebook. Every skipped prewarm logs its reason. A PBAP
+ * prewarm that delivers no phonebook is retried after [PBAP_RETRY_DELAYS_MS] while the phone
+ * stays connected. Triggers:
  * - a voice session starting to listen while a phone is connected and the caches are absent or
  *   expired (or absent from the vendor side while the vendor layer is not latched absent);
  * - [AssistantBudgets.PBAP_PREWARM_DELAY_MS] after a Bluetooth ACL connect, leaving the head
@@ -36,8 +39,9 @@ import kotlinx.coroutines.launch
  * the source and its receiver) must be created eagerly at app start. An ACL connect drops the
  * vendor cache and clears the vendor-absent latch synchronously before the delayed prewarm is
  * scheduled, and an ACL disconnect cancels the pending and running prewarm, drops the vendor
- * cache and clears the latch; the PBAP source already dropped its own cache and cancelled its
- * own fetch on the same ACL change.
+ * cache and clears the latch; the PBAP source decides for itself what the same ACL change means
+ * for its phonebook and reports only the events that concern the phone, so another phone leaving
+ * doesn't cancel a prewarm while one is still connected.
  *
  * A vendor layer whose completed read returned no contacts is latched absent: proactive
  * prewarming then skips the vendor fetch and treats the vendor layer as satisfied while still
@@ -54,6 +58,7 @@ import kotlinx.coroutines.launch
  * change.
  */
 @Singleton
+@Suppress("TooManyFunctions") // triggers, retry and vendor latch stay with the singleton prewarmer
 class ContactsPrewarmer @Inject constructor(
     @ApplicationContext private val context: Context,
     private val settings: AssistantSettings,
@@ -64,6 +69,7 @@ class ContactsPrewarmer @Inject constructor(
     private val lock = Any()
     private var delayedJob: Job? = null
     private var prewarmJob: Job? = null
+    private var retryJob: Job? = null
 
     // Guarded by [lock]. [vendorAbsentLatched] records that the last completed vendor read
     // returned no contacts; [vendorEpoch] advances on every ACL change so a vendor read still
@@ -87,23 +93,41 @@ class ContactsPrewarmer @Inject constructor(
     }
 
     private suspend fun prewarmIfNeeded() {
-        if (!contactsPrewarmAllowed(context, settings)) return
-        if (!pbap.isPhoneConnected()) return
+        if (isBlocked()) return
         val vendorSatisfied = synchronized(lock) { vendorAbsentLatched || vendor.hasFreshCache() }
-        if (pbap.hasFreshCache() && vendorSatisfied) return
+        if (pbap.hasFreshCache() && vendorSatisfied) {
+            logSkip("fresh_cache")
+            return
+        }
         startPrewarm()
+    }
+
+    /** True, with the reason logged, when no phonebook may or can be read now. */
+    private suspend fun isBlocked(): Boolean {
+        val blocker = contactsPrewarmBlocker(context, settings)
+            ?: "no_phone".takeUnless { pbap.isPhoneConnected() }
+            ?: return false
+        if (blocker == CONTACTS_PERMISSION_MISSING) pbap.clearCache()
+        logSkip(blocker)
+        return true
+    }
+
+    private fun logSkip(reason: String) {
+        Log.i(TAG, "contacts prewarm skipped reason=$reason")
     }
 
     /**
      * Drops the vendor snapshot and clears the vendor-absent latch, advancing the epoch so an
      * in-flight vendor read cannot re-apply a stale result, synchronously on an ACL connect —
      * the head unit may resync its phonebook — then schedules the delayed prewarm; the PBAP
-     * source already dropped its own cache on the same broadcast.
+     * source has already applied the same broadcast to its phonebook.
      */
     private fun onConnected() {
         // Cache first, then epoch and latch, all under [lock]: a prewarm capturing the new
         // epoch must never observe the pre-change cache and re-latch its failure entry.
         synchronized(lock) {
+            retryJob?.cancel()
+            retryJob = null
             vendor.clearCache()
             vendorEpoch++
             vendorAbsentLatched = false
@@ -123,16 +147,40 @@ class ContactsPrewarmer @Inject constructor(
 
     private fun startPrewarm() {
         synchronized(lock) {
-            if (prewarmJob?.isActive == true) return
+            if (prewarmJob?.isActive == true) {
+                logSkip("already_running")
+                return
+            }
             prewarmJob = scope.launch { runPrewarm() }
         }
     }
 
     private suspend fun runPrewarm() {
         coroutineScope {
-            launch { prewarmLayer("pbap") { pbap.load() } }
+            launch { if (!prewarmPbap()) scheduleRetry() }
             launch { prewarmVendorIfNeeded() }
         }
+    }
+
+    private suspend fun prewarmPbap(): Boolean {
+        var delivered = false
+        prewarmLayer("pbap") { delivered = pbap.prewarm() }
+        return delivered
+    }
+
+    private fun scheduleRetry() {
+        synchronized(lock) {
+            if (retryJob?.isActive == true) return
+            retryJob = scope.launch { retryPbap() }
+        }
+    }
+
+    private suspend fun retryPbap() {
+        for (delayMs in PBAP_RETRY_DELAYS_MS) {
+            delay(delayMs)
+            if (isBlocked() || prewarmPbap()) return
+        }
+        Log.i(TAG, "contacts prewarm pbap gave up after ${PBAP_RETRY_DELAYS_MS.size} retries")
     }
 
     private suspend fun prewarmVendorIfNeeded() {
@@ -175,8 +223,10 @@ class ContactsPrewarmer @Inject constructor(
         synchronized(lock) {
             delayedJob?.cancel()
             prewarmJob?.cancel()
+            retryJob?.cancel()
             delayedJob = null
             prewarmJob = null
+            retryJob = null
             // Cache first, then epoch and latch, matching [onConnected].
             vendor.clearCache()
             vendorEpoch++
@@ -186,5 +236,8 @@ class ContactsPrewarmer @Inject constructor(
 
     private companion object {
         const val TAG = "ContactsPrewarmer"
+
+        // Each delay exceeds PbapContactsSource.FAILURE_RETRY_MS, so a retry reaches the phone.
+        val PBAP_RETRY_DELAYS_MS = listOf(31_000L, 60_000L, 120_000L, 300_000L, 300_000L)
     }
 }

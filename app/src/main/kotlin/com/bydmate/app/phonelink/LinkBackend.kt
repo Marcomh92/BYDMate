@@ -35,6 +35,9 @@ sealed interface BackendOutcome {
  */
 interface LinkBackend {
     suspend fun call(capability: String?, op: Operation, body: JsonValue.Obj, write: Boolean): BackendOutcome
+
+    /** The version the phone of the current session reports for [capability], or null when unknown. */
+    fun capabilityVersion(capability: String): Int? = null
 }
 
 /**
@@ -93,6 +96,12 @@ class LinkBackendRouter(
             if (op == Operation.SESSION_UNPAIR) fakeSessionOpen = false
             fakeBackend.call(capability, op, body, write)
         }
+    }
+
+    override fun capabilityVersion(capability: String): Int? {
+        val fakeBackend = fake
+        if (!fakeAvailable || !_fakeActive.value || fakeBackend == null) return real.capabilityVersion(capability)
+        return fakeBackend.capabilityVersion(capability)
     }
 
     /** Applies the session transition of a toggle once the fake mode is still in that state. */

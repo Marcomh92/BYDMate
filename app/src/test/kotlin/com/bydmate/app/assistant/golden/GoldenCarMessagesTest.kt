@@ -59,7 +59,11 @@ class GoldenCarMessagesTest {
 
     private fun GoldenCarHarness.postAndAwaitStrip(text: String) {
         post(text)
-        P2Harness.awaitTrue(deadlineMs = 10_000) { strips.isNotEmpty() }
+        // The message queue hands the strip to the initiative engine; a tick delivers it.
+        P2Harness.awaitTrue(deadlineMs = 10_000) {
+            pumpInitiatives()
+            strips.isNotEmpty()
+        }
     }
 
     private fun GoldenCarHarness.confirm(llm: ScriptedLlm = this.llm) {

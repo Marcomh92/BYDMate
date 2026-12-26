@@ -201,7 +201,7 @@ class CardActionRunner @Inject constructor(
             // Only a successful result carries warnings.
             val reason = warnings.takeIf { it.isNotEmpty() }
                 ?.let { "warnings: ${it.joinToString("; ")}" }
-                ?: "failed: ${result.status}"
+                ?: failureReason(action.toolName, result)
             bridge.startTapTurn(TurnInput.action(card.id, button.label, reason, tappedAction(action)))
             return
         }
@@ -246,6 +246,17 @@ class CardActionRunner @Inject constructor(
             ?.result
             ?: ToolResult.internalError()
         return ActionExecution(result, capability.pendingDial())
+    }
+
+    /**
+     * The `result` of a failed tap for the tap turn: `failed: <status>`, plus the tool's hint for
+     * an unfinished route launch, so the model neither claims a failure it can't know of nor
+     * starts the route a second time.
+     */
+    private fun failureReason(toolName: String, result: ToolResult): String {
+        val reason = "failed: ${result.status}"
+        if (toolName != NAVIGATE_TOOL || result.status !in UNFINISHED_ROUTE_STATUSES) return reason
+        return listOfNotNull(reason, result.hint).joinToString(". ")
     }
 
     private fun announce(toolName: String, result: ToolResult, dial: DialRequest?) {
@@ -422,7 +433,11 @@ class CardActionRunner @Inject constructor(
         val result = execution.result
         val warnings = warningsOf(result, invocation.toolName)
         if (!result.ok || warnings.isNotEmpty()) {
-            val reason = if (!result.ok) "failed: ${result.status}" else "warnings: ${warnings.joinToString("; ")}"
+            val reason = if (!result.ok) {
+                failureReason(invocation.toolName, result)
+            } else {
+                "warnings: ${warnings.joinToString("; ")}"
+            }
             bridge.startTapTurn(TurnInput.action(card.id, buttonLabel, reason, tapped))
             return
         }
@@ -514,6 +529,7 @@ class CardActionRunner @Inject constructor(
         const val NAVIGATE_STOP_ADDED = "stop_added"
         const val NAVIGATE_MULTIPLE = "multiple"
         const val NAVIGATE_PREVIEW_SHOWN = "preview_shown"
+        val UNFINISHED_ROUTE_STATUSES = setOf("timeout", "outcome_unknown")
         const val WARNINGS_KEY = "warnings"
         const val RANGE_OK_KEY = "range_ok"
         val CALL_STARTED_STATUSES = setOf("calling", "dial_opened")

@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.services
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import android.content.Context
 import com.bydmate.app.assistant.capabilities.DialRequest
 import com.bydmate.app.R
@@ -232,7 +233,7 @@ class IncomingCallAnnouncerTest {
         assertEquals(listOf("Anna de Vries is calling. Answer?"), f.phrases)
         val window = f.windows.single()
         assertEquals(ListeningMode.QUESTION, window.mode)
-        assertEquals(20_000L, window.windowMs)
+        assertEquals("the owner's ringing window with the longer wait", 40_000L, window.windowMs)
 
         assertTrue(f.announcer.handle(AnswerIntent.ANSWER))
         // Any callback counts here; the captured one is exercised below (lambda identity
@@ -286,6 +287,24 @@ class IncomingCallAnnouncerTest {
     }
 
     @Test
+    fun `with the longer wait off the ringing window is 20 s`() = runTest {
+        val f = Fixture(backgroundScope)
+        f.canControlFlag = true
+        f.settings.setQuestionLongWait(false)
+        runCurrent()
+
+        f.ringing(name = "Anna de Vries")
+        runCurrent()
+        assertEquals(20_000L, f.windows.single().windowMs)
+        advanceTimeBy(19_999L)
+        runCurrent()
+        verify(exactly = 0) { f.bridge.closeDirectWindow(any()) }
+        advanceTimeBy(2L)
+        runCurrent()
+        verify(exactly = 1) { f.bridge.closeDirectWindow(any()) }
+    }
+
+    @Test
     fun `answer window times out and closes listening but an explicit ringing answer is still taken`() = runTest {
         val f = Fixture(backgroundScope)
         f.canControlFlag = true
@@ -293,7 +312,7 @@ class IncomingCallAnnouncerTest {
 
         f.ringing(name = "Anna de Vries")
         runCurrent()
-        advanceTimeBy(19_999L)
+        advanceTimeBy(AssistantBudgets.answerWindowMs(AssistantBudgets.RING_ANSWER_LISTEN_MS, longWait = true) - 1)
         runCurrent()
         verify(exactly = 0) { f.bridge.closeDirectWindow(any()) }
 

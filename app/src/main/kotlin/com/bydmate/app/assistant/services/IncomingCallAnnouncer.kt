@@ -74,7 +74,8 @@ fun interface BeQuietSink {
  *   ([CallControlService.canControl]) and a microphone that can really open
  *   ([AssistantVoiceBridge.canOpenMicrophone], plan CLL-09), `PhraseCatalog.answerPrompt`
  *   (`Answer?`) is appended and a QUESTION listening window of
- *   [AssistantBudgets.RING_ANSWER_LISTEN_MS] is opened through
+ *   [AssistantBudgets.RING_ANSWER_LISTEN_MS] (doubled by [AssistantBudgets.answerWindowMs]) is
+ *   opened through
  *   [AssistantVoiceBridge.openDirectWindow] only after the announcement finished playing
  *   (plan CLL-01). The window ends when a ringing state leaves ringing, when the voice answer
  *   is consumed, or when its timer elapses. The bridge revokes it — telling this announcer to
@@ -412,6 +413,10 @@ class IncomingCallAnnouncer(
         if (!callsAllowed() || !settings.callsVoiceAnswer()) return
         if (!callControl.canControl() || !bridge.canOpenMicrophone()) return
         val token = Any()
+        val windowMs = AssistantBudgets.answerWindowMs(
+            AssistantBudgets.RING_ANSWER_LISTEN_MS,
+            settings.questionLongWait(),
+        )
         synchronized(lock) {
             val windowClosed = !ringing || ringingGeneration != generation || answerWindowOpen
             if (windowClosed || isCallActiveNow()) return
@@ -419,7 +424,7 @@ class IncomingCallAnnouncer(
             answerWindowToken = token
             cancelAnswerTimerLocked()
             answerTimeoutJob = scope.launch {
-                delay(AssistantBudgets.RING_ANSWER_LISTEN_MS)
+                delay(windowMs)
                 onAnswerWindowTimeout(token)
             }
         }
@@ -427,14 +432,14 @@ class IncomingCallAnnouncer(
             owner = token,
             output = ListeningOutput.Listen(
                 mode = ListeningMode.QUESTION,
-                windowMs = AssistantBudgets.RING_ANSWER_LISTEN_MS,
+                windowMs = windowMs,
                 canOpenSession = true,
             ),
             onRevoked = { onAnswerWindowRevoked(token) },
         )
         // A voice answer handled between the lock above and the registration above cleared this
         // token without finding a direct window to close; close the window just registered so an
-        // already-answered call does not leave the microphone open for the 20 s window.
+        // already-answered call does not leave the microphone open for the whole window.
         val stillOpen = synchronized(lock) { answerWindowOpen && answerWindowToken === token }
         if (!stillOpen) bridge.closeDirectWindow(token)
     }

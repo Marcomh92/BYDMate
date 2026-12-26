@@ -7,6 +7,8 @@ import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
+import com.bydmate.app.assistant.cards.MessageCard
+import com.bydmate.app.assistant.core.ContextSanitizer
 import com.bydmate.app.assistant.core.VisibleCard
 import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.core.VisibleOption
@@ -27,6 +29,15 @@ internal object SurfaceMapper {
             kind = VisibleCardKind.CONFIRMATION,
             title = card.title,
             options = confirmationOptions(card),
+        )
+        // The sender and the thread ref only: message text never reaches `<context screen>`.
+        is MessageCard -> VisibleCard(
+            id = card.id,
+            kind = VisibleCardKind.MESSAGE,
+            // A group's card can carry its title as the author: text others wrote stays out.
+            title = card.content.ref?.value.takeIf { card.content.group != null }
+                ?: ContextSanitizer.name(card.content.sender),
+            ref = card.content.ref,
         )
     }
 

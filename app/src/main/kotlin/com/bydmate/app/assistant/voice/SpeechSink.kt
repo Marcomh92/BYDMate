@@ -5,6 +5,7 @@ import com.bydmate.app.assistant.stage.SpeechEventListener
 import com.bydmate.app.assistant.stage.SpeechQueueHandle
 import com.bydmate.app.assistant.stage.StageSpeech
 import com.bydmate.app.voice.TtsEngine
+import com.bydmate.app.voice.VoiceRecording
 
 /**
  * Production [StageSpeech] over the voice stack's [TtsEngine] (Section 4.10, AV-14).
@@ -28,11 +29,15 @@ import com.bydmate.app.voice.TtsEngine
  * and any speech already playing is stopped. The production binding (`provideStageSpeech`)
  * supplies the "Speak agent replies aloud" toggle through `VoiceGate::ttsEnabled`; there is no
  * enabled default so production cannot leave the toggle unwired.
+ *
+ * [onInterrupted] runs when the voice engine drops the current queue by itself
+ * ([TtsEngine.reload]), after which the Stage's listener receives nothing more.
  */
 class SpeechSink(
     private val tts: TtsEngine,
     private val ttsEnabled: () -> Boolean,
     private val onSpoken: (String) -> Unit = {},
+    private val onInterrupted: () -> Unit = {},
 ) : StageSpeech {
 
     private val lock = Any()
@@ -60,7 +65,7 @@ class SpeechSink(
         val reportSpoken: (String) -> Unit = { text ->
             runCatching { onSpoken(text) }.onFailure { error -> Log.w(TAG, "spoken-text report failed", error) }
         }
-        val fresh = SinkHandle(queue, listener, reportSpoken)
+        val fresh = SinkHandle(queue, listener, reportSpoken, onInterrupted)
         val previous = synchronized(lock) { handle.also { handle = fresh } }
         previous?.detach()
         queue.setMessageListener(fresh.messageListener)
@@ -88,6 +93,7 @@ class SpeechSink(
         private val queue: TtsEngine.SpeechQueue,
         private val listener: SpeechEventListener,
         private val onSpoken: (String) -> Unit,
+        private val onInterrupted: () -> Unit,
     ) : SpeechQueueHandle {
 
         @Volatile
@@ -113,8 +119,16 @@ class SpeechSink(
                     if (active) listener.onMessageAudioEnd(id)
                 }
 
+                override fun onMessageAudioFailed(id: Int) {
+                    if (active) listener.onMessageAudioFailed(id)
+                }
+
                 override fun onDrained() {
                     if (active) listener.onDrained()
+                }
+
+                override fun onInterrupted() {
+                    if (active) this@SinkHandle.onInterrupted()
                 }
             }
 
@@ -145,6 +159,10 @@ class SpeechSink(
             }
             return accepted
         }
+
+        // Nothing is primed for the self-echo filter: a recording has no text of ours.
+        override fun enqueueRecording(recording: VoiceRecording): Boolean =
+            active && queue.enqueueRecording(recording)
 
         override fun endMessage() {
             if (!active) return

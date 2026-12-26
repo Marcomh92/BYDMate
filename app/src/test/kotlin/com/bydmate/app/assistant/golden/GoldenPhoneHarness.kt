@@ -198,13 +198,31 @@ class GoldenMessagesHarness(
         every { show(any()) } answers { specs += firstArg<StripSpec>() }
     }
 
+    /** Submitted items the engine would time: the queue's strips, questions and read-outs. */
+    private val dueActions = mutableListOf<Initiative>()
+
     private val initiatives: InitiativeEngine = mockk {
         every { submit(any()) } answers {
-            submitted += firstArg<Initiative>()
+            val item = firstArg<Initiative>()
+            submitted += item
+            if (item.action != null) dueActions += item
             true
         }
-        every { cancel(any(), any()) } returns true
+        every { cancel(any(), any()) } answers {
+            val id = firstArg<String>()
+            dueActions.removeAll { it.id == id }
+        }
         every { pendingSnapshot() } answers { submitted.toList() }
+        every { currentHoldReason(any()) } returns null
+        every { isBeQuiet() } returns false
+    }
+
+    /** The engine of an idle car: runs what the message queue has waiting. */
+    private fun deliverDue() {
+        while (dueActions.isNotEmpty()) {
+            val item = dueActions.removeAt(0)
+            if (item.isStillValid?.invoke() != false) item.action?.invoke()
+        }
     }
 
     val service: MessagesService = MessagesService(
@@ -240,14 +258,17 @@ class GoldenMessagesHarness(
 
     fun post(thread: PhoneMessageThread) {
         check(postedFlow.tryEmit(thread)) { "posted buffer full" }
+        deliverDue()
     }
 
     fun postActive(threads: List<PhoneMessageThread>) {
         check(activeFlow.tryEmit(threads)) { "active buffer full" }
+        deliverDue()
     }
 
     fun emitRemoved(threadId: String, reason: PhoneRemovedReason) {
         check(removedFlow.tryEmit(PhoneMessagesRemoved(threadId, reason))) { "removed buffer full" }
+        deliverDue()
     }
 
     fun listed() = service.list(EntityStore(), turnId = 1L)
@@ -271,26 +292,30 @@ class RecordingReadOutSpeech : StageSpeech {
     val localFlags: MutableList<Boolean> = mutableListOf()
     val heard: MutableList<String> = mutableListOf()
 
+    /** What went to a queue that was not forced to the local voice. */
+    val heardOnline: MutableList<String> = mutableListOf()
+
     override fun start(listener: SpeechEventListener): SpeechQueueHandle? {
         if (!enabled) return null
         localFlags += false
-        return handle(listener)
+        return handle(listener, local = false)
     }
 
     override fun startReadOut(listener: SpeechEventListener, local: Boolean): SpeechQueueHandle? {
         if (!enabled) return null
         localFlags += local
-        return handle(listener)
+        return handle(listener, local)
     }
 
     override fun stop() = Unit
 
-    private fun handle(listener: SpeechEventListener): SpeechQueueHandle = object : SpeechQueueHandle {
+    private fun handle(listener: SpeechEventListener, local: Boolean): SpeechQueueHandle = object : SpeechQueueHandle {
         private var currentId = 0
         private var started = false
 
         override fun enqueue(text: String): Boolean {
             heard += text
+            if (!local) heardOnline += text
             if (!started) {
                 started = true
                 listener.onMessageAudioStart(currentId)

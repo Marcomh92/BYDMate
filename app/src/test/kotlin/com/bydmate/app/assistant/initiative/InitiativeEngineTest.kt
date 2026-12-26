@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.initiative
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.safety.ActionOrigin
@@ -447,12 +448,13 @@ class InitiativeEngineTest {
     }
 
     @Test
-    fun `list or confirmation hold releases at the thirty second cap`() = runTest {
+    fun `list or confirmation hold releases at the sixty second cap`() = runTest {
         val h = Harness()
         h.engine.submit(h.p1("p1"))
         h.holds = InitiativeHoldInputs(listOrConfirmationVisible = true)
         assertEquals(null, h.engine.tick())
-        h.now += 29_999L
+        assertEquals(60_000L, AssistantBudgets.INITIATIVE_CARD_HOLD_CAP_MS)
+        h.now += AssistantBudgets.INITIATIVE_CARD_HOLD_CAP_MS - 1
         assertEquals(null, h.engine.tick())
         h.now += 1L
         assertEquals("p1", h.engine.tick()?.id)

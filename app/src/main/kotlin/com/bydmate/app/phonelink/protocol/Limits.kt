@@ -1,7 +1,7 @@
 package com.bydmate.app.phonelink.protocol
 
 /**
- * Every numeric bound, size limit and timer of the BYDMate Link Protocol v1.0.
+ * Every numeric bound, size limit and timer of the BYDMate Link Protocol v1.1.
  *
  * The reference is Appendix C (LP.3–LP.14). Timers are in milliseconds on the clock supplied by
  * the caller through each state machine's `nowMs` parameters and `onTick`/`onDeadline` calls
@@ -94,6 +94,7 @@ object Limits {
     const val DEADLINE_MESSAGES_MARK_READ_MS = 3_000L
     const val DEADLINE_MESSAGES_ROUTES_MS = 3_000L
     const val DEADLINE_MESSAGES_APPS_MS = 3_000L
+    const val DEADLINE_MESSAGES_MEDIA_MS = 8_000L
     const val DEADLINE_SMS_SEND_MS = 20_000L
     const val DEADLINE_CONTACTS_LOOKUP_MS = 3_000L
     const val DEADLINE_CALENDAR_CALENDARS_MS = 3_000L
@@ -135,6 +136,12 @@ object Limits {
     const val OP_KEY_MIN_LENGTH = 1
     const val OP_KEY_MAX_LENGTH = 64
     const val OP_KEY_RANDOM_BYTES = 16
+
+    // LP.9 messages.media sizes.
+    /** Most bytes one `messages.media` part carries; also the default `max_bytes`. */
+    const val MEDIA_PART_MAX_BYTES = 131_072
+    const val MEDIA_IMAGE_MAX_BYTES = 1_048_576
+    const val MEDIA_AUDIO_MAX_BYTES = 4_194_304
 
     // LP.9 number rules.
     const val REQUEST_NUMBER_DIGITS_MIN = 3

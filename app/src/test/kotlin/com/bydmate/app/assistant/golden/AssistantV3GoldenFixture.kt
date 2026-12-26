@@ -399,6 +399,8 @@ class AssistantV3GoldenFixture(
 
     init {
         // Applied before any turn runs: the first turn freezes the session system (AV-08).
+        // Spoken output on, as for a driver who gets read-outs and questions.
+        prefs.edit().putBoolean(com.bydmate.app.data.repository.SettingsRepository.KEY_TTS_ENABLED, true).apply()
         configureSettings(settings)
         engine = AssistantEngine(runner)
         messagesHarness.service.start()

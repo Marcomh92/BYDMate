@@ -58,12 +58,53 @@ enum class RouteMatch(val wire: String?) {
 /** `sender` of a one-to-one thread; every field is optional. */
 data class ThreadSender(val name: String? = null, val number: String? = null, val e164: String? = null)
 
+/** `media.kind`; [OTHER] is both a defined value and the fallback for unknown values. */
+enum class MediaKind(val wire: String) {
+    IMAGE(ContractNames.MEDIA_KIND_IMAGE),
+    AUDIO(ContractNames.MEDIA_KIND_AUDIO),
+    OTHER(ContractNames.MEDIA_KIND_OTHER),
+    ;
+
+    companion object {
+        /** Maps a wire value, unknown values to [OTHER]. */
+        fun fromWire(raw: String): MediaKind = entries.firstOrNull { it.wire == raw } ?: OTHER
+    }
+}
+
+/** The `media` object of a message (LP.9, `messages` capability version 2). */
+data class MessageMedia(
+    val mediaId: String,
+    val kind: MediaKind,
+    val mime: String? = null,
+    val durationMs: Long? = null,
+)
+
 /** One message inside a thread. */
 data class ThreadMessage(
     val tsMs: Long,
     val from: String,
     val text: String,
     val truncated: Boolean? = null,
+    val media: MessageMedia? = null,
+)
+
+/** `messages.media` request: one part of the media, starting at [offset]. */
+data class MessagesMediaRequest(
+    val mediaId: String,
+    val offset: Long = 0,
+    val maxBytes: Int = Limits.MEDIA_PART_MAX_BYTES,
+)
+
+/** `messages.media` response: the bytes [data] from [offset] of media that is [totalBytes] long. */
+@Suppress("LongParameterList") // the fields of the LP.9 response; not a data class because of the ByteArray
+class MessagesMediaResponse(
+    val mediaId: String,
+    val kind: MediaKind,
+    val mime: String,
+    val totalBytes: Long,
+    val offset: Long,
+    val data: ByteArray,
+    val durationMs: Long? = null,
 )
 
 /** A conversation notified on the phone (LP.9 Thread object). */
@@ -339,6 +380,56 @@ object MessagesCodecs {
         truncated = obj.boolOrNull(ContractNames.F_TRUNCATED) ?: false,
     )
 
+    /** Encodes `messages.media` request. */
+    fun encodeMediaRequest(request: MessagesMediaRequest): JsonValue.Obj {
+        validateMediaRequest(request)
+        return jsonObject {
+            put(ContractNames.F_MEDIA_ID, request.mediaId)
+            put(ContractNames.F_OFFSET, request.offset)
+            put(ContractNames.F_MAX_BYTES, request.maxBytes)
+        }
+    }
+
+    /** Decodes `messages.media` request. */
+    fun decodeMediaRequest(obj: JsonValue.Obj): MessagesMediaRequest {
+        val request = MessagesMediaRequest(
+            mediaId = obj.requireString(ContractNames.F_MEDIA_ID),
+            offset = obj.longOrNull(ContractNames.F_OFFSET) ?: 0L,
+            maxBytes = obj.intOrNull(ContractNames.F_MAX_BYTES) ?: Limits.MEDIA_PART_MAX_BYTES,
+        )
+        validateMediaRequest(request)
+        return request
+    }
+
+    private fun validateMediaRequest(request: MessagesMediaRequest) {
+        requireValidId(request.mediaId, ContractNames.F_MEDIA_ID)
+        requireRange(request.offset, 0L, Limits.JSON_INT_MAX, ContractNames.F_OFFSET)
+        requireRange(request.maxBytes, 1, Limits.MEDIA_PART_MAX_BYTES, ContractNames.F_MAX_BYTES)
+    }
+
+    /** Encodes `messages.media` response. */
+    fun encodeMediaResponse(response: MessagesMediaResponse): JsonValue.Obj = jsonObject {
+        put(ContractNames.F_MEDIA_ID, response.mediaId)
+        put(ContractNames.F_KIND, response.kind.wire)
+        put(ContractNames.F_MIME, response.mime)
+        put(ContractNames.F_TOTAL_BYTES, response.totalBytes)
+        put(ContractNames.F_OFFSET, response.offset)
+        put(ContractNames.F_DATA, Base64Url.encode(response.data))
+        putIfPresent(ContractNames.F_DURATION_MS, response.durationMs)
+    }
+
+    /** Decodes `messages.media` response; `data` that isn't strict base64url is a field error. */
+    fun decodeMediaResponse(obj: JsonValue.Obj): MessagesMediaResponse = MessagesMediaResponse(
+        mediaId = obj.requireString(ContractNames.F_MEDIA_ID),
+        kind = MediaKind.fromWire(obj.requireString(ContractNames.F_KIND)),
+        mime = obj.requireString(ContractNames.F_MIME),
+        totalBytes = obj.requireLong(ContractNames.F_TOTAL_BYTES),
+        offset = obj.requireLong(ContractNames.F_OFFSET),
+        data = Base64Url.decode(obj.requireString(ContractNames.F_DATA))
+            ?: failField(ContractNames.F_DATA, "not base64url"),
+        durationMs = obj.longOrNull(ContractNames.F_DURATION_MS),
+    )
+
     /** Encodes the `messages.posted` push body. */
     fun encodePostedPush(push: MessagesPostedPush): JsonValue.Obj = jsonObject {
         put(ContractNames.F_THREAD, encodeThread(push.thread))
@@ -380,6 +471,7 @@ object MessagesCodecs {
                 put(ContractNames.F_FROM, message.from)
                 put(ContractNames.F_TEXT, message.text)
                 putIfPresent(ContractNames.F_TRUNCATED, message.truncated)
+                putIfPresent(ContractNames.F_MEDIA, message.media?.let { encodeMedia(it) })
             }
         })
         put(ContractNames.F_CAN_REPLY, thread.canReply)
@@ -410,5 +502,20 @@ object MessagesCodecs {
         from = obj.requireString(ContractNames.F_FROM),
         text = obj.requireString(ContractNames.F_TEXT),
         truncated = obj.boolOrNull(ContractNames.F_TRUNCATED),
+        media = obj.objectOrNull(ContractNames.F_MEDIA)?.let { decodeMedia(it) },
+    )
+
+    private fun encodeMedia(media: MessageMedia): JsonValue.Obj = jsonObject {
+        put(ContractNames.F_MEDIA_ID, media.mediaId)
+        put(ContractNames.F_KIND, media.kind.wire)
+        putIfPresent(ContractNames.F_MIME, media.mime)
+        putIfPresent(ContractNames.F_DURATION_MS, media.durationMs)
+    }
+
+    private fun decodeMedia(obj: JsonValue.Obj): MessageMedia = MessageMedia(
+        mediaId = obj.requireString(ContractNames.F_MEDIA_ID),
+        kind = MediaKind.fromWire(obj.requireString(ContractNames.F_KIND)),
+        mime = obj.stringOrNull(ContractNames.F_MIME),
+        durationMs = obj.longOrNull(ContractNames.F_DURATION_MS),
     )
 }

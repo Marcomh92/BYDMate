@@ -1,5 +1,7 @@
 package com.bydmate.app.assistant.stage
 
+import com.bydmate.app.voice.VoiceRecording
+
 /**
  * Message-level audio events of one speech queue the Stage started, mirroring the P2-U1
  * `TtsEngine.SpeechQueue.MessageListener` contract: message ids start at 0 and advance by one at
@@ -21,6 +23,9 @@ interface SpeechEventListener {
     /** Audio of message [id] finished. */
     fun onMessageAudioEnd(id: Int)
 
+    /** The recording of message [id] could not be played, or not to its end. */
+    fun onMessageAudioFailed(id: Int) {}
+
     /** Every queued message was played; the queue released the speaker. */
     fun onDrained()
 }
@@ -29,6 +34,12 @@ interface SpeechEventListener {
 interface SpeechQueueHandle {
     /** Appends [text] to the current message; returns false when the text was blank or the queue was superseded. */
     fun enqueue(text: String): Boolean
+
+    /**
+     * Makes [recording] the whole of the current message; returns false when the queue was
+     * superseded or cannot play recordings.
+     */
+    fun enqueueRecording(recording: VoiceRecording): Boolean = false
 
     /** Closes the current message: the next [enqueue] starts message id + 1 (INV-409 pause between messages). */
     fun endMessage()

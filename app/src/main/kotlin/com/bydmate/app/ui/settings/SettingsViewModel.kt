@@ -445,6 +445,7 @@ data class SettingsUiState(
     /** Offline model ids locked from deletion: explicit selections and ready Auto baselines. */
     val sttLockedSpecIds: Set<String> = emptySet(),
     val assistantWaitCue: Boolean = true,
+    val assistantQuestionLongWait: Boolean = AssistantSettings.DEFAULT_QUESTION_LONG_WAIT,
     /** Brief or normal replies; model-facing, applies from the next conversation. */
     val assistantReplyStyle: ReplyStyle = ReplyStyle.BRIEF,
     val assistantEarlierToday: Boolean = true,
@@ -499,6 +500,7 @@ data class SettingsUiState(
     val messagesMaskCodes: Boolean = AssistantSettings.DEFAULT_MESSAGES_MASK_CODES,
     val messagesAiText: MessagesAiText = MessagesAiText.ON_REQUEST,
     val messagesReadChars: Int = AssistantSettings.DEFAULT_MESSAGES_READ_CHARS,
+    val messagesOfferAloud: Boolean = AssistantSettings.DEFAULT_MESSAGES_OFFER_ALOUD,
     val messagesGroups: MessagesGroups = MessagesGroups.SHOW,
     val messagesKeepMin: Int = AssistantSettings.DEFAULT_MESSAGES_KEEP_MIN,
     val messagesBacklogMin: Int = AssistantSettings.DEFAULT_MESSAGES_BACKLOG_MIN,
@@ -957,6 +959,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             val sttLocalFallback = assistantSettings.sttLocalFallbackEnabled()
             val sttLockedSpecIds = lockedSttSpecIds(voiceModelDownloads.state.value.asrReady)
             val assistantWaitCue = assistantSettings.waitCueEnabled()
+            val assistantQuestionLongWait = assistantSettings.questionLongWait()
             val captureNavigatorText = loadCaptureNavigatorText()
             val assistantReplyStyle = assistantSettings.replyStyle()
             val assistantEarlierToday = assistantSettings.earlierTodayEnabled()
@@ -1034,6 +1037,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                     sttLocalFallback = sttLocalFallback,
                     sttLockedSpecIds = sttLockedSpecIds,
                     assistantWaitCue = assistantWaitCue,
+                    assistantQuestionLongWait = assistantQuestionLongWait,
                     captureNavigatorText = captureNavigatorText,
                     assistantReplyStyle = assistantReplyStyle,
                     assistantEarlierToday = assistantEarlierToday,
@@ -1106,6 +1110,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 messagesMaskCodes = assistantSettings.messagesMaskCodes(),
                 messagesAiText = assistantSettings.messagesAiText(),
                 messagesReadChars = assistantSettings.messagesReadChars(),
+                messagesOfferAloud = assistantSettings.messagesOfferAloud(),
                 messagesGroups = assistantSettings.messagesGroups(),
                 messagesKeepMin = assistantSettings.messagesKeepMin(),
                 messagesBacklogMin = assistantSettings.messagesBacklogMin(),
@@ -2130,6 +2135,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(assistantWaitCue = enabled) }
     }
 
+    /** Stores `assistant_question_long_wait`. */
+    fun setAssistantQuestionLongWait(enabled: Boolean) {
+        assistantSettings.setQuestionLongWait(enabled)
+        _uiState.update { it.copy(assistantQuestionLongWait = enabled) }
+    }
+
     /**
      * Stores `capture_navigator_text` and starts or stops the in-memory capture ring; the
      * holder owns the 15-minute auto-off, so no timer is scheduled here.
@@ -2381,10 +2392,16 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         _uiState.update { it.copy(messagesAiText = assistantSettings.messagesAiText()) }
     }
 
-    /** Stores `assistant_messages_read_chars`; values outside its choices store the default 400. */
+    /** Stores `assistant_messages_read_chars`; values outside its choices store the default 600. */
     fun setMessagesReadChars(chars: Int) {
         val stored = assistantSettings.setMessagesReadChars(chars)
         _uiState.update { it.copy(messagesReadChars = stored) }
+    }
+
+    /** Stores `assistant_messages_offer_aloud`. */
+    fun setMessagesOfferAloud(enabled: Boolean) {
+        assistantSettings.setMessagesOfferAloud(enabled)
+        _uiState.update { it.copy(messagesOfferAloud = enabled) }
     }
 
     /** Stores `assistant_messages_groups`. */

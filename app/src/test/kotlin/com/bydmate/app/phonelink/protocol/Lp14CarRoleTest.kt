@@ -533,7 +533,9 @@ class Lp14CarRoleTest {
         val fake = FakePhoneServer()
         val record = completePairing(newCarPairing(), fake)
         val (_, keys) = newHandshake(record, fake)
-        val session = CarSession(keys, SessionHelloRequest(carVersion = "3.0.0", carName = Lp14Vectors.CAR_NAME))
+        // The LP.14 vectors keep proto_minor 0 on purpose.
+        val hello = SessionHelloRequest(carVersion = "3.0.0", carName = Lp14Vectors.CAR_NAME, protoMinor = 0)
+        val session = CarSession(keys, hello)
         session.start(NOW)
         assertArrayEquals(Lp14Vectors.frame1, Lp14Vectors.framed(session.pollOutbound()!!))
     }

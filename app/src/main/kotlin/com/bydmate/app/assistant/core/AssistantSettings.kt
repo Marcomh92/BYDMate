@@ -224,6 +224,18 @@ class AssistantSettings(
     }
 
     /**
+     * `assistant_question_long_wait`: wait twice as long for the answer to an assistant question
+     * (default on; see [AssistantBudgets.answerWindowMs]). Read when a window opens, so a change
+     * applies at once; not model-facing.
+     */
+    fun questionLongWait(): Boolean = readBoolean(KEY_QUESTION_LONG_WAIT, DEFAULT_QUESTION_LONG_WAIT)
+
+    /** Stores the longer wait after questions toggle. */
+    fun setQuestionLongWait(enabled: Boolean) {
+        putBoolean(KEY_QUESTION_LONG_WAIT, enabled)
+    }
+
+    /**
      * `assistant_silence_threshold_ms`: trailing silence that ends the driver's phrase and sends it
      * for recognition, clamped to [MIN_SILENCE_THRESHOLD_MS]..[MAX_SILENCE_THRESHOLD_MS].
      */
@@ -881,6 +893,17 @@ class AssistantSettings(
         putBoolean(KEY_MESSAGES_AUTO_READ, enabled)
     }
 
+    /**
+     * `assistant_messages_offer_aloud`: with automatic reading off, ask aloud whether to read a
+     * new message (default on).
+     */
+    fun messagesOfferAloud(): Boolean = readBoolean(KEY_MESSAGES_OFFER_ALOUD, DEFAULT_MESSAGES_OFFER_ALOUD)
+
+    /** Stores the spoken read-out offer toggle. */
+    fun setMessagesOfferAloud(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_OFFER_ALOUD, enabled)
+    }
+
     /** `assistant_messages_offline_voice`: read messages with the offline voice (default off: assistant voice). */
     fun messagesOfflineVoice(): Boolean = readBoolean(KEY_MESSAGES_OFFLINE_VOICE, DEFAULT_MESSAGES_OFFLINE_VOICE)
 
@@ -905,10 +928,18 @@ class AssistantSettings(
         putString(KEY_MESSAGES_AI_TEXT, policy.wire)
     }
 
-    /** `assistant_messages_read_chars`: read-out length cap, one of [MESSAGES_READ_CHARS] (default 400). */
-    fun messagesReadChars(): Int = readChoiceInt(KEY_MESSAGES_READ_CHARS, DEFAULT_MESSAGES_READ_CHARS, MESSAGES_READ_CHARS)
+    /**
+     * `assistant_messages_read_chars`: characters of a message read per part, one of
+     * [MESSAGES_READ_CHARS] (default 600); [MESSAGES_READ_CHARS_FULL] (0) means no limit. The
+     * earlier choices 200, 400 and 800 read as 300, 600 and 1200.
+     */
+    fun messagesReadChars(): Int {
+        val stored = readInt(KEY_MESSAGES_READ_CHARS, DEFAULT_MESSAGES_READ_CHARS)
+        val current = LEGACY_MESSAGES_READ_CHARS[stored] ?: stored
+        return current.takeIf { it in MESSAGES_READ_CHARS } ?: DEFAULT_MESSAGES_READ_CHARS
+    }
 
-    /** Stores the read-out length cap; values outside [MESSAGES_READ_CHARS] store the default 400. */
+    /** Stores the read-out length cap; values outside [MESSAGES_READ_CHARS] store the default 600. */
     fun setMessagesReadChars(chars: Int): Int =
         putChoiceInt(KEY_MESSAGES_READ_CHARS, chars, MESSAGES_READ_CHARS, DEFAULT_MESSAGES_READ_CHARS)
 
@@ -1355,6 +1386,7 @@ class AssistantSettings(
         const val KEY_IDLE_MINUTES = "assistant_idle_minutes"
         const val KEY_FOLLOW_UP_SEC = "assistant_follow_up_sec"
         const val KEY_SILENCE_THRESHOLD_MS = "assistant_silence_threshold_ms"
+        const val KEY_QUESTION_LONG_WAIT = "assistant_question_long_wait"
         const val KEY_LIVE_TRANSCRIPTION = "assistant_live_transcription"
         const val KEY_WAIT_CUE = "assistant_wait_cue"
         const val KEY_REPLY_STYLE = "assistant_reply_style"
@@ -1470,6 +1502,9 @@ class AssistantSettings(
 
         /** `messages_auto_read`: read new messages automatically. */
         const val KEY_MESSAGES_AUTO_READ = "assistant_messages_auto_read"
+
+        /** `messages_offer_aloud`: ask aloud whether to read a new message. */
+        const val KEY_MESSAGES_OFFER_ALOUD = "assistant_messages_offer_aloud"
 
         /** `messages_offline_voice`: read messages with the offline voice. */
         const val KEY_MESSAGES_OFFLINE_VOICE = "assistant_messages_offline_voice"
@@ -1625,12 +1660,19 @@ class AssistantSettings(
         val MESSAGES_STRIP_SECONDS: List<Int> = listOf(10, 20, 30, 60)
         const val DEFAULT_MESSAGES_SOUND = true
         const val DEFAULT_MESSAGES_AUTO_READ = false
+        const val DEFAULT_MESSAGES_OFFER_ALOUD = true
         const val DEFAULT_MESSAGES_OFFLINE_VOICE = false
         const val DEFAULT_MESSAGES_MASK_CODES = true
-        const val DEFAULT_MESSAGES_READ_CHARS = 400
+        const val DEFAULT_MESSAGES_READ_CHARS = 600
+
+        /** `assistant_messages_read_chars` value meaning "the full message". */
+        const val MESSAGES_READ_CHARS_FULL = 0
 
         /** Allowed `assistant_messages_read_chars` values. */
-        val MESSAGES_READ_CHARS: List<Int> = listOf(200, 400, 800)
+        val MESSAGES_READ_CHARS: List<Int> = listOf(300, 600, 1200, MESSAGES_READ_CHARS_FULL)
+
+        /** Stored values of the earlier choices and the choice each one became. */
+        private val LEGACY_MESSAGES_READ_CHARS: Map<Int, Int> = mapOf(200 to 300, 400 to 600, 800 to 1200)
         const val DEFAULT_MESSAGES_KEEP_MIN = 60
 
         /** Allowed `assistant_messages_keep_min` values. */
@@ -1734,6 +1776,7 @@ class AssistantSettings(
         /** Default follow-up listening window in seconds; see [AssistantSettingsChoices]. */
         const val DEFAULT_FOLLOW_UP_SEC = AssistantSettingsChoices.DEFAULT_FOLLOW_UP_SEC
         const val DEFAULT_SILENCE_THRESHOLD_MS = 800
+        const val DEFAULT_QUESTION_LONG_WAIT = true
         const val MIN_SILENCE_THRESHOLD_MS = 300
         const val MAX_SILENCE_THRESHOLD_MS = 10_000
         const val DEFAULT_LIVE_TRANSCRIPTION = true

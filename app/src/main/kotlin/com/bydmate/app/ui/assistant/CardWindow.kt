@@ -48,6 +48,8 @@ import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.InfoCardButton
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
+import com.bydmate.app.assistant.cards.MessageCard
+import com.bydmate.app.assistant.cards.MessageImage
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.CardTextSize
 import com.bydmate.app.assistant.core.VisibleCardKind
@@ -93,9 +95,10 @@ import javax.inject.Singleton
  * emit surface events. A tap on a ready image opens the fullscreen [CardImageViewer], reported
  * through [CardTapListener.onImageViewerChanged] and closed when the card is hidden or replaced.
  *
- * [onAnchor] is fed the current overlay geometry by the voice overlay. [showCard] checks the
- * card surface's preconditions synchronously on the calling thread — a known anchor, the
- * overlay permission (`Settings.canDrawOverlays`) and a feasible placement around the anchor —
+ * [onAnchor] is fed the current overlay geometry by the voice overlay; until the overlay was
+ * shown once, cards are placed against [fallbackOverlayGeometry]. [showCard] checks the card
+ * surface's preconditions synchronously on the calling thread — the overlay permission
+ * (`Settings.canDrawOverlays`) and a feasible placement around the anchor —
  * and returns false when one is missing or when an inline main-thread attach fails, so the Stage
  * reports the card dropped instead of shown. Otherwise it returns true and reports the outcome
  * through the `onEvent` callback: [CardSurfaceEvent.Attached] once the window holds the card
@@ -112,7 +115,7 @@ import javax.inject.Singleton
  * surface callback runs on the main thread and must not block.
  *
  * All entry points may be called from any thread: the [showCard] precondition check runs on the
- * caller's thread against [lastAnchor], and window work is posted to the main looper.
+ * caller's thread against [currentAnchor], and window work is posted to the main looper.
  */
 @Singleton
 class CardWindow @Inject constructor(
@@ -184,16 +187,12 @@ class CardWindow @Inject constructor(
         countdown: CardCountdown,
         onEvent: (CardSurfaceEvent) -> Unit,
     ): Boolean {
-        val anchor = lastAnchor ?: run {
-            Log.w(TAG, "showCard(${card.id}): no anchor known; card not shown")
-            return false
-        }
         if (!Settings.canDrawOverlays(context)) {
             Log.w(TAG, "showCard(${card.id}): SYSTEM_ALERT_WINDOW is not granted; card not shown")
             return false
         }
         val profile = displayProfileOf(context)
-        if (cardLayoutFor(settings, anchor, profile, card.kind) == null) {
+        if (cardLayoutFor(settings, currentAnchor(profile), profile, card.kind) == null) {
             Log.w(TAG, "showCard(${card.id}): no room for a card around the anchor; card not shown")
             return false
         }
@@ -221,6 +220,14 @@ class CardWindow @Inject constructor(
         val current = state.value
         if (current != null && current.card.id == cardId) {
             state.value = current.copy(countdown = countdown)
+        }
+    }
+
+    /** Always posted, so an update never overtakes a show still waiting on the main looper. */
+    override fun updateCard(card: CardSpec) {
+        main.post {
+            val current = state.value ?: return@post
+            if (current.card.id == card.id && !current.hidden) state.value = current.copy(card = card)
         }
     }
 
@@ -255,9 +262,9 @@ class CardWindow @Inject constructor(
      * see; lastAnchor stays at the no-room anchor, so a later showCard refuses until a roomier
      * anchor arrives.
      *
-     * Preferred before the first [showCard] (P2-U4 feeds it the voice overlay's current geometry
-     * at startup and on every change). A [showCard] arriving before any anchor is refused
-     * (`false`) so the Stage reports the card dropped.
+     * Fed the voice overlay's current geometry at startup and on every change (P2-U4). Cards
+     * shown before the first non-null geometry use [fallbackOverlayGeometry] and move to the
+     * overlay once it reports one.
      */
     internal fun onAnchor(geometry: OverlayGeometry?) = onMain(main) {
         if (geometry == null) {
@@ -290,6 +297,10 @@ class CardWindow @Inject constructor(
         if (active) imageViewing.close()
         applyCameraVisibility(state.value?.card ?: return@onMain)
     }
+
+    /** The geometry cards are placed against: [lastAnchor], or the bare screen before there is one. */
+    private fun currentAnchor(profile: CardDisplayProfile): OverlayGeometry =
+        lastAnchor ?: fallbackOverlayGeometry(context, profile)
 
     private fun applyCameraVisibility(card: CardSpec) {
         val isCovered = isCameraActive && card.kind != VisibleCardKind.CONFIRMATION
@@ -330,8 +341,8 @@ class CardWindow @Inject constructor(
         measured = CardContentMeasure(cardId, size.width, size.height)
         if (size.height == contentHeightPx) return
         contentHeightPx = size.height
-        val anchor = lastAnchor ?: return
         val profile = activeProfile ?: return
+        val anchor = currentAnchor(profile)
         val base = cardLayoutFor(settings, anchor, profile, current.card.kind, size.height) ?: return
         val shown = windowLayout
         val isDragged = dragOffsetXPx != 0f || dragOffsetYPx != 0f
@@ -381,10 +392,7 @@ class CardWindow @Inject constructor(
         profile: CardDisplayProfile,
         onEvent: (CardSurfaceEvent) -> Unit,
     ): Boolean {
-        val anchor = lastAnchor ?: run {
-            Log.w(TAG, "showLocked(${card.id}): no anchor known; card stays hidden")
-            return false
-        }
+        val anchor = currentAnchor(profile)
         val targetLayout = cardLayoutFor(settings, anchor, profile, card.kind) ?: run {
             Log.w(TAG, "showCard(${card.id}): no room for a card around the anchor; card stays hidden")
             return false
@@ -461,11 +469,10 @@ class CardWindow @Inject constructor(
                 val shown = state.value ?: return@drag
                 if (shown.hidden) return@drag
                 val base = baseLayout ?: return@drag
-                val anchor = lastAnchor ?: return@drag
                 val profile = activeProfile ?: return@drag
                 val placement = placeCardLayout(
                     base = base,
-                    anchor = anchor,
+                    anchor = currentAnchor(profile),
                     profile = profile,
                     offsetXPx = dragOffsetXPx + dragAmount.x,
                     offsetYPx = dragOffsetYPx + dragAmount.y,
@@ -484,7 +491,12 @@ class CardWindow @Inject constructor(
         val presentation by state.collectAsState()
         BYDMateOverlayTheme(context = context, applyFontScale = true) {
             val current = presentation ?: return@BYDMateOverlayTheme
-            val imageState = rememberCardImageState(context, current.card.id, current.card.imageRefOrNull(), current.imageSlotHeightDp)
+            val shownCard = current.card
+            val imageState = if (shownCard is MessageCard) {
+                rememberPictureState(shownCard.id, shownCard.content.image, current.imageSlotHeightDp)
+            } else {
+                rememberCardImageState(context, shownCard.id, shownCard.imageRefOrNull(), current.imageSlotHeightDp)
+            }
             val alpha = remember { Animatable(0f) }
             val ringProgress = rememberRingProgress(current)
             val taps = rememberCardTapCallbacks(state, listener = { listener })
@@ -538,8 +550,14 @@ class CardWindow @Inject constructor(
         } else {
             CardPauseControl(presentation.countdown.pausedByDriver, onPauseChange)
         }
-        val openImage: ((String?) -> Unit)? = card.imageRefOrNull()?.let { imageRef ->
+        val picture = (card as? MessageCard)?.content?.image as? MessageImage.Picture
+        val openRef: ((String?) -> Unit)? = card.imageRefOrNull()?.let { imageRef ->
             { description -> forwardTap(state, card.id) { imageViewing.open(card, imageRef, description) } }
+        }
+        val openImage = if (picture == null) {
+            openRef
+        } else {
+            { _: String? -> forwardTap(state, card.id) { imageViewing.openPicture(card, picture) } }
         }
         return CardFrameHooks(
             pause = pause,
@@ -626,10 +644,17 @@ private class CardImageViewing(private val context: Context, private val listene
     private var viewer: CardImageViewer? = null
 
     /** Shows the image [imageRef] of [card]; ignored while the viewer is already open. */
-    fun open(card: CardSpec, imageRef: String, description: String?) {
+    fun open(card: CardSpec, imageRef: String, description: String?) =
+        showInViewer(card) { viewer, onClosed -> viewer.show(imageRef, description, onClosed) }
+
+    /** Shows the in-memory [picture] of the message card [card]; ignored while already open. */
+    fun openPicture(card: CardSpec, picture: MessageImage.Picture) =
+        showInViewer(card) { viewer, onClosed -> viewer.show(picture.bytes, onClosed) }
+
+    private fun showInViewer(card: CardSpec, show: (CardImageViewer, onClosed: () -> Unit) -> Boolean) {
         val current = viewer ?: CardImageViewer(context).also { viewer = it }
         if (current.isShowing) return
-        val isShown = current.show(imageRef, description) { listener()?.onImageViewerChanged(card, false) }
+        val isShown = show(current) { listener()?.onImageViewerChanged(card, false) }
         if (isShown) listener()?.onImageViewerChanged(card, true)
     }
 

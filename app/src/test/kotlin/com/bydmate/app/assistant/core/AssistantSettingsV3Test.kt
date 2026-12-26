@@ -49,7 +49,9 @@ class AssistantSettingsV3Test {
         assertFalse(s.messagesOfflineVoice())
         assertTrue(s.messagesMaskCodes())
         assertEquals(MessagesAiText.ON_REQUEST, s.messagesAiText())
-        assertEquals(400, s.messagesReadChars())
+        assertEquals(600, s.messagesReadChars())
+        assertTrue(s.messagesOfferAloud())
+        assertTrue(s.questionLongWait())
         assertEquals(MessagesGroups.SHOW, s.messagesGroups())
         assertEquals(60, s.messagesKeepMin())
         assertEquals(15, s.messagesBacklogMin())
@@ -126,8 +128,8 @@ class AssistantSettingsV3Test {
         assertEquals(15, s.setCalendarReminderMinutes(15))
         assertEquals(-1, s.setCalendarEventAlertMin(-1))
         assertEquals(15, s.setCalendarEventAlertMin(12))
-        assertEquals(400, s.setMessagesReadChars(401))
-        assertEquals(800, s.setMessagesReadChars(800))
+        assertEquals(600, s.setMessagesReadChars(401))
+        assertEquals(1200, s.setMessagesReadChars(1200))
         assertEquals(60, s.setMessagesKeepMin(45))
         assertEquals(15, s.setMessagesBacklogMin(9))
         assertEquals(0, s.setMessagesBacklogMin(0))
@@ -149,10 +151,61 @@ class AssistantSettingsV3Test {
         // falls back to the documented default.
         assertEquals(30, s.setMessagesStripSec(30))
         assertEquals(20, s.setMessagesStripSec(17))
-        assertEquals(800, s.setMessagesReadChars(800))
-        assertEquals(400, s.setMessagesReadChars(401))
+        assertEquals(1200, s.setMessagesReadChars(1200))
+        assertEquals(600, s.setMessagesReadChars(401))
         assertEquals(15, s.setCalendarReminderMinutes(15))
         assertEquals(0, s.setCalendarReminderMinutes(7))
+    }
+
+    @Test
+    fun `read-out length offers 300 600 1200 and the full message`() {
+        val s = settings()
+
+        for (chars in listOf(300, 600, 1200, AssistantSettings.MESSAGES_READ_CHARS_FULL)) {
+            assertEquals("choice $chars", chars, s.setMessagesReadChars(chars))
+            assertEquals("choice $chars", chars, s.messagesReadChars())
+        }
+        assertEquals(0, AssistantSettings.MESSAGES_READ_CHARS_FULL)
+    }
+
+    @Test
+    fun `stored earlier read-out lengths read as the new choice they became`() {
+        for ((stored, expected) in listOf(200 to 300, 400 to 600, 800 to 1200)) {
+            val prefs = FakeSharedPreferences()
+            prefs.edit().putInt(AssistantSettings.KEY_MESSAGES_READ_CHARS, stored).apply()
+
+            assertEquals("stored $stored", expected, AssistantSettings(prefs).messagesReadChars())
+        }
+    }
+
+    @Test
+    fun `an unknown or wrong-typed stored read-out length reads as 600 and never as the full message`() {
+        val prefs = FakeSharedPreferences()
+        val s = AssistantSettings(prefs)
+
+        for (stored in listOf(-1, 1, 401, 5_000)) {
+            prefs.edit().putInt(AssistantSettings.KEY_MESSAGES_READ_CHARS, stored).apply()
+            assertEquals("stored $stored", 600, s.messagesReadChars())
+        }
+        prefs.edit().putString(AssistantSettings.KEY_MESSAGES_READ_CHARS, "full").apply()
+        assertEquals(600, s.messagesReadChars())
+    }
+
+    @Test
+    fun `long wait and spoken offer toggles persist off under their keys and stay out of the signature`() {
+        val prefs = FakeSharedPreferences()
+        val s = AssistantSettings(prefs)
+        val signature = s.modelFacingSignature()
+
+        s.setQuestionLongWait(false)
+        s.setMessagesOfferAloud(false)
+
+        val reread = AssistantSettings(prefs)
+        assertFalse(reread.questionLongWait())
+        assertFalse(reread.messagesOfferAloud())
+        assertEquals(false, prefs.all["assistant_question_long_wait"])
+        assertEquals(false, prefs.all["assistant_messages_offer_aloud"])
+        assertEquals(signature, s.modelFacingSignature())
     }
 
     @Test

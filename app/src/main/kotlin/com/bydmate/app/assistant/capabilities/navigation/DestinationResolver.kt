@@ -36,6 +36,7 @@ import com.bydmate.app.assistant.ports.canonicalSlotLabel
 import com.bydmate.app.assistant.ports.hasHouseNumber
 import com.bydmate.app.assistant.ports.shouldRouteAddressByText
 import com.bydmate.app.assistant.ports.shouldRouteSlotByText
+import com.bydmate.app.assistant.tools.ToolClock
 import com.bydmate.app.data.automation.RouteNavigatorUris
 import com.bydmate.app.voice.HomeWorkPlaceKeywords
 import com.bydmate.app.voice.VoiceLanguage
@@ -122,6 +123,9 @@ internal sealed interface DestinationResolution {
  * address ref; non-Google navigators and `HOUSE` matches keep coordinates-first. A
  * non-house-number address still routes by coordinates, whose provenance (street or area match)
  * [RouteDestination.Coordinates] does not carry (BUG-032).
+ *
+ * With [resolveByMs] set, an address lookup not answered by then counts as timed out, so the
+ * text itself is routed and time is left for the launch.
  */
 @Suppress("TooManyFunctions", "LongParameterList") // per-entry-point resolution order; + navigatorId and eventDetail seams (D3.4, D-13)
 internal class DestinationResolver(
@@ -137,6 +141,8 @@ internal class DestinationResolver(
     private val eventDetail: (Entity.Event) -> CalendarDetailLevel = { CalendarDetailLevel.FULL },
     /** Phone calendar zone for the event projection (D-4). */
     private val zone: () -> ZoneId = { ZoneId.systemDefault() },
+    /** [ToolClock.System] time at which address lookups are abandoned; null never abandons one. */
+    private val resolveByMs: Long? = null,
 ) {
     suspend fun resolve(raw: String): DestinationResolution {
         val text = raw.trim()
@@ -222,7 +228,7 @@ internal class DestinationResolver(
         val resolved = withAddress(contact)
         val address = resolved.addresses.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return DestinationResolution.Failure(DestinationFailure.NO_ADDRESS)
-        return when (val outcome = routeLauncher.resolveAddress(address)) {
+        return when (val outcome = resolveAddress(address)) {
             is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome, address)
             is AddressResolveOutcome.Candidates ->
                 candidatesOf(outcome.candidates, outcome.backend, address, resolved.name)
@@ -374,7 +380,7 @@ internal class DestinationResolver(
         }
 
     private suspend fun resolveFreeText(text: String): DestinationResolution {
-        return when (val outcome = routeLauncher.resolveAddress(text)) {
+        return when (val outcome = resolveAddress(text)) {
             is AddressResolveOutcome.Resolved -> resolvedOutcome(outcome, text)
             is AddressResolveOutcome.Candidates -> candidatesOf(outcome.candidates, outcome.backend, text, text)
             AddressResolveOutcome.Unresolved -> textOnly(text, text)
@@ -383,6 +389,13 @@ internal class DestinationResolver(
                 else -> textOnly(text, text)
             }
         }
+    }
+
+    private suspend fun resolveAddress(query: String): AddressResolveOutcome {
+        val endMs = resolveByMs ?: return routeLauncher.resolveAddress(query)
+        val budgetMs = (endMs - ToolClock.System.nowMs()).coerceAtLeast(0L)
+        return withTimeoutOrNull(budgetMs) { routeLauncher.resolveAddress(query) }
+            ?: AddressResolveOutcome.Failure(PortFailure.TIMEOUT)
     }
 
     private fun candidatesOf(

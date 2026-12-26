@@ -13,6 +13,7 @@ import com.bydmate.app.data.vehicle.VehicleWriteError
 import com.bydmate.app.data.vehicle.WindowPane
 import com.bydmate.app.split.SplitSessionManager
 import com.bydmate.app.split.SplitSessionState
+import com.bydmate.app.split.SplitToggleResult
 import com.bydmate.app.util.AppStrings
 import io.mockk.coEvery
 import io.mockk.every
@@ -48,7 +49,9 @@ class ActionDispatcherFailureLocaleTest {
 
     init {
         every { split.state } returns MutableStateFlow(SplitSessionState.Idle)
-        coEvery { split.startLastPair() } returns null
+        // The toggle goes through toggleByUser(); an unstubbed relaxed mock returns a result of no
+        // known subtype, which no `when` branch matches.
+        coEvery { split.toggleByUser() } returns SplitToggleResult.NoPair
     }
 
     private fun lang(tag: String) = LocalePreferences(app).setLanguage(tag)

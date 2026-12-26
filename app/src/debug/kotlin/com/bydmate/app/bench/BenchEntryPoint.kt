@@ -6,12 +6,15 @@ import com.bydmate.app.assistant.signals.AudioActivityPort
 import com.bydmate.app.assistant.signals.CallStatePort
 import com.bydmate.app.assistant.signals.CarSignalsFeed
 import com.bydmate.app.assistant.signals.IgnitionSource
+import com.bydmate.app.assistant.stage.Stage
+import com.bydmate.app.data.repository.SettingsRepository
 import com.bydmate.app.phonelink.AndroidLinkBluetooth
 import com.bydmate.app.phonelink.LinkClient
 import com.bydmate.app.phonelink.LinkConnectionManager
 import com.bydmate.app.phonelink.LinkDebugOptions
 import com.bydmate.app.phonelink.LinkPairingManager
 import com.bydmate.app.phonelink.LinkPushBus
+import com.bydmate.app.voice.VoiceController
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
@@ -38,4 +41,7 @@ interface BenchEntryPoint {
     fun linkPushBus(): LinkPushBus
     fun callStatePort(): CallStatePort
     fun audioActivityPort(): AudioActivityPort
+    fun stage(): Stage
+    fun voiceController(): VoiceController
+    fun settingsRepository(): SettingsRepository
 }

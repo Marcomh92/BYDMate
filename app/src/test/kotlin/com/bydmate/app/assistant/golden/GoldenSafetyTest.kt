@@ -349,9 +349,21 @@ class GoldenSafetyTest {
         // No Room-facing claim here: this scenario writes no reminder/calendar row, so the
         // untouched fakes could prove nothing. Real Room coverage lives in
         // guards/AssistantV3PersistenceRoomScanTest (production ReminderRepository over Room).
-        // The read-out transcript positively holds only the displayed placeholder (AV-18).
-        assertEquals(listOf("Anna \u00b7 WhatsApp"), fixture.messagesHarness.transcript.replyLines)
+        // The transcript holds only the spoken offer and the displayed placeholder (AV-18).
+        assertEquals(
+            listOf("Message from Anna. Shall I read it?", "Anna \u00b7 WhatsApp"),
+            fixture.messagesHarness.transcript.replyLines,
+        )
 
+        assertTranscriptFilesHoldNoSentinel(fixture, input, output)
+        fixture.assertHistoryValid("S77")
+    }
+
+    private fun assertTranscriptFilesHoldNoSentinel(
+        fixture: AssistantV3GoldenFixture,
+        input: TurnInput,
+        output: com.bydmate.app.assistant.core.TurnOutput,
+    ) {
         // filesDir + export scan through the real transcript recorder over a temp file.
         val dir = Files.createTempDirectory("golden-s77").toFile()
         try {
@@ -386,7 +398,6 @@ class GoldenSafetyTest {
         } finally {
             dir.deleteRecursively()
         }
-        fixture.assertHistoryValid("S77")
     }
 
     @Test

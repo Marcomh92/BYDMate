@@ -8,12 +8,33 @@ package com.bydmate.app.phonelink
 
 // --- Messages (LP.9 messages.*, LP.6 messages.posted / messages.removed) ---
 
-/** One message inside a thread. */
+/** What the media of a message is (LP.9 `media.kind`). */
+enum class PhoneMediaKind {
+    IMAGE,
+    AUDIO,
+
+    /** Any other or unknown kind. */
+    OTHER,
+}
+
+/**
+ * The picture or recording a message carries. It says that there is media, not that its bytes are
+ * available: fetch them with [LinkMessagesSource.media].
+ */
+data class PhoneMedia(
+    val mediaId: String,
+    val kind: PhoneMediaKind,
+    val mime: String? = null,
+    val durationMs: Long? = null,
+)
+
+/** One message inside a thread; [media] isn't part of the message's identity (LP.9). */
 data class PhoneMessage(
     val tsMs: Long,
     val from: String,
     val text: String,
     val truncated: Boolean = false,
+    val media: PhoneMedia? = null,
 )
 
 /** The known sender of a one-to-one thread. */

@@ -44,6 +44,7 @@ import com.bydmate.app.data.automation.DispatchResult
 import com.bydmate.app.data.automation.GoogleMultistopMode
 import com.bydmate.app.data.automation.NavigateSplitFlow
 import com.bydmate.app.data.automation.RouteNavigatorUris
+import com.bydmate.app.data.automation.SplitRestorer
 import com.bydmate.app.data.camera.CameraStateMonitor
 import com.bydmate.app.media.GoogleMapsScreen
 import com.bydmate.app.media.GoogleMapsScreenReader
@@ -57,9 +58,17 @@ import com.bydmate.app.split.SplitSessionState
 import com.bydmate.app.split.SplitStartResult
 import com.bydmate.app.util.AppStrings
 import java.util.Locale
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -139,6 +148,18 @@ import kotlinx.coroutines.withTimeoutOrNull
  * press or unconfirmed start is reported as [RouteLaunchOutcome.PreviewShown] because the
  * preview itself is real, while a launch that never opened Maps stays a failure.
  *
+ * A launch runs in [scope], so one the caller cancels after something was sent still finishes
+ * and commits its plan; before that it is cancelled, and after a cancel nothing more is sent.
+ *
+ * A launch with [RouteLaunchRequest.postLaunchDeadlineMs] returns by that deadline (plus
+ * [DEADLINE_GRACE_MS]) whatever is still running. Nothing sent yet: it is cancelled and ends as
+ * [RouteLaunchFailure.TIMEOUT]. Already sent: it runs on in [scope], an `add_stop` whose stop is
+ * on the tracked route is [RouteLaunchOutcome.StopAdded], anything else
+ * [RouteLaunchFailure.OUTCOME_UNKNOWN]. The split restore is owed through [splitRestorer], which
+ * automation shares: the next launch takes it over or waits for it. A stop that was added, and a
+ * `native` start Google Maps confirmed, stay so when the split does not come back: the outcome
+ * only carries a warning.
+ *
  * Google Maps route planning (`legs`/`native` starts, the recorded plan and the Google
  * `add_stop` paths) lives in the [GoogleRoutePlan] collaborator this class delegates to.
  *
@@ -146,8 +167,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * forgotten wire is a compile error instead of silently dropped events: [events] is the engine's
  * event-queue sink ([NavigationEventSink.None] only in tests) and [scope] is the application
  * scope the background foreground check runs in. [appStrings], [splitSession],
- * [googleMultistopMode], [navigatorId] and [planLock] are wired by DI; standalone tests may
- * omit them (the reason text falls back to the app context strings, no split session is seen,
+ * [googleMultistopMode], [navigatorId], [planLock] and [splitRestorer] are wired by DI;
+ * standalone tests may omit them (the reason text falls back to the app context strings, no split session is seen,
  * the `legs` strategy is used, Google Maps is assumed to be the configured navigator for the
  * D3.4 slot routing rule and the starter uses its own [RoutePlanLock]).
  * [nowMs], [foregroundPackagesSince], [shortcutIntentLauncher], [autoGoAccessibilityConnected],
@@ -180,6 +201,7 @@ class RouteStarter(
      * standalone starter gets its own.
      */
     private val planLock: RoutePlanLock = RoutePlanLock(),
+    private val splitRestorer: SplitRestorer = SplitRestorer(scope),
 ) : RouteLauncherPort {
 
     /** Test seam: wall clock for the foreground-check window and event timestamps. */
@@ -255,6 +277,7 @@ class RouteStarter(
         splitSession?.start(pair) == SplitStartResult.OK
     }
 
+
     /** Presses Google Maps' Start after a `native` preview was already reported as shown. */
     private val lateStart = GoogleStartPresser(
         scope = scope,
@@ -289,6 +312,7 @@ class RouteStarter(
             ): RouteLaunchOutcome = launchWithSplit(
                 go = true,
                 autoGoSupported = true,
+                isGooglePreview = true,
                 buttonVisible = googleStartButtonVisible,
                 buttonClick = googleStartButtonClick,
                 cfg = cfg,
@@ -296,6 +320,8 @@ class RouteStarter(
             )
 
             override suspend fun wait(ms: Long) = routeLaunchWait(ms)
+
+            override suspend fun markSent(): Boolean = this@RouteStarter.markSent()
 
             override fun launchUri(uri: String): RouteLaunchOutcome.Failure? = launchGoogleUri(uri)
 
@@ -327,7 +353,7 @@ class RouteStarter(
 
     @Suppress("TooGenericExceptionCaught") // a failing geocode chain falls back to the text itself
     override suspend fun resolveAddress(query: String): AddressResolveOutcome = try {
-        geocode.resolve(query)
+        timed("address") { geocode.resolve(query) }
     } catch (cancel: CancellationException) {
         throw cancel
     } catch (error: Exception) {
@@ -335,8 +361,61 @@ class RouteStarter(
         AddressResolveOutcome.Unresolved
     }
 
+    override suspend fun launch(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val deadlineMs = request.postLaunchDeadlineMs
+        val bound = LaunchBound(deadlineMs)
+        currentCoroutineContext().ensureActive()
+        // Apart from the caller's job: a sent launch finishes and commits its plan after a cancel,
+        // and a step that ignores cancellation cannot hold the caller past the deadline.
+        // Undispatched, so a launch that never suspends returns before what it queued runs.
+        val context = currentCoroutineContext().minusKey(Job) + bound
+        val launching = scope.async(context, CoroutineStart.UNDISPATCHED) { launchNow(request) }
+        try {
+            if (deadlineMs == null) return launching.await()
+            return awaitByDeadline(request, launching, bound, deadlineMs)
+        } catch (cancel: CancellationException) {
+            if (bound.cancelSends()) launching.cancel()
+            throw cancel
+        }
+    }
+
+    /** Awaits [launching] until [deadlineMs], see the class rules. */
+    private suspend fun awaitByDeadline(
+        request: RouteLaunchRequest,
+        launching: Deferred<RouteLaunchOutcome>,
+        bound: LaunchBound,
+        deadlineMs: Long,
+    ): RouteLaunchOutcome {
+        val waitMs = (deadlineMs - nowMs()).coerceAtLeast(0L) + DEADLINE_GRACE_MS
+        val finished = withTimeoutOrNull(waitMs) { launching.await() }
+        if (finished != null) return finished
+        val isNothingSent = bound.closeUnsent()
+        Log.i(TAG, "navigate step: deadline reached after ${waitMs}ms, sent=${!isNothingSent}")
+        if (!isNothingSent) return unfinishedOutcome(request)
+        launching.cancel()
+        return RouteLaunchOutcome.Failure(RouteLaunchFailure.TIMEOUT)
+    }
+
+    /** What is true about a launch that was sent and has not finished. */
+    private fun unfinishedOutcome(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val unknown = RouteLaunchOutcome.Failure(RouteLaunchFailure.OUTCOME_UNKNOWN)
+        if (request.mode != RouteMode.ADD_STOP) return unknown
+        val route = state.current() ?: return unknown
+        val isStopTracked = routingText(request.destination) in route.waypoints ||
+            googlePlan.isPlanned(route, request.destination)
+        if (!isStopTracked) return unknown
+        val isGoogle = route.providerId == GoogleMapsNavigationProvider.ID
+        return RouteLaunchOutcome.StopAdded(
+            provider = providerName(route.providerId),
+            destination = request.destination.label,
+            mode = route.strategy.wire.takeIf { isGoogle },
+            guidingTo = route.currentTarget?.label,
+            relaunched = isGoogle,
+        )
+    }
+
     @Suppress("TooGenericExceptionCaught") // any unexpected failure becomes a typed launch failure
-    override suspend fun launch(request: RouteLaunchRequest): RouteLaunchOutcome = try {
+    private suspend fun launchNow(request: RouteLaunchRequest): RouteLaunchOutcome = try {
         when (request.mode) {
             RouteMode.START -> startRouteWithSource(request)
             RouteMode.ADD_STOP -> addStop(request)
@@ -575,9 +654,11 @@ class RouteStarter(
                 is NavigationResult.Failed -> launchFailure(result.reason)
             }
         }
-        if (outcome !is RouteLaunchOutcome.Started) return outcome
+        val isUnknown = (outcome as? RouteLaunchOutcome.Failure)?.reason == RouteLaunchFailure.OUTCOME_UNKNOWN
+        if (outcome !is RouteLaunchOutcome.Started && !isUnknown) return outcome
         val deadlineMs = request.postLaunchDeadlineMs
         commitTrackedDestination(provider.id, request.destination, deadlineMs, request.contentOrigin)
+        if (outcome !is RouteLaunchOutcome.Started) return outcome
         return outcome.copy(assessment = assessWithinBudget(request.destination, deadlineMs))
     }
 
@@ -600,20 +681,26 @@ class RouteStarter(
      * Google Maps Start button seams and the confirm budget for a `native` multi-stop preview.
      * The flow's wait clamping ([NavigateSplitFlow.Config.deadlineMs]) reads the [nowMs] seam so
      * deterministic tests keep a deterministic clock. A launch that returns
-     * [RouteLaunchOutcome.Failure] keeps its typed failure; a launched route whose auto-go or
-     * split restore then fails clears any tracked route the launch committed and becomes
-     * [RouteLaunchFailure.FAILED]. Every launch ends the late Start presses of an earlier one.
-     */
-    @Suppress("TooGenericExceptionCaught") // a refused launch is reported typed; provider failures come as exceptions
+     * [RouteLaunchOutcome.Failure] keeps its typed failure. A sent route whose screen the
+     * deadline cut short is [RouteLaunchFailure.OUTCOME_UNKNOWN] and stays tracked. A launched
+     * route whose auto-go or split restore then fails clears any tracked route the launch
+     * committed and becomes [RouteLaunchFailure.FAILED]; only the split restore failing keeps the
+     * outcome with a warning for an added stop and when [isRestoreFailureWarningOnly].
+     * Every launch ends the late Start presses of an earlier one and takes over or waits for its
+     * split restore; a split start still under way at the deadline ends this launch as
+     * [RouteLaunchFailure.TIMEOUT].
+     */    @Suppress("TooGenericExceptionCaught") // a refused launch is reported typed; provider failures come as exceptions
     private suspend fun launchWithSplit(
         go: Boolean,
         autoGoSupported: Boolean,
         buttonVisible: () -> Boolean = autoGoButtonVisible,
         buttonClick: () -> Boolean = autoGoClick,
         cfg: NavigateSplitFlow.Config = NavigateSplitFlow.Config(),
+        isGooglePreview: Boolean = false,
         launch: suspend () -> RouteLaunchOutcome,
     ): RouteLaunchOutcome {
         lateStart.cancel()
+        val deadlineMs = cfg.deadlineMs ?: currentCoroutineContext()[LaunchBound]?.deadlineMs
         var launched: RouteLaunchOutcome? = null
         val flow = NavigateSplitFlow(object : NavigateSplitFlow.Env {
             override fun activeSplitPair(): SplitPair? = splitActivePair()
@@ -624,7 +711,7 @@ class RouteStarter(
                 if (splitRestore(pair)) null else "split screen was not restored"
 
             override suspend fun sendIntent(): DispatchResult = try {
-                val outcome = launch()
+                val outcome = if (markSent()) launch() else RouteLaunchOutcome.Failure(RouteLaunchFailure.TIMEOUT)
                 launched = outcome
                 when (outcome) {
                     is RouteLaunchOutcome.Failure -> DispatchResult(
@@ -658,15 +745,63 @@ class RouteStarter(
 
             override fun text(id: Int, vararg args: Any): String =
                 appStrings?.get(id, *args) ?: context.getString(id, *args)
-        }, cfg)
+        }, cfg.copy(deadlineMs = deadlineMs), splitRestorer)
         val result = flow.run(go = go, autoGoSupported = autoGoSupported)
+        // A Google preview is judged by its guidance, and without a button an added stop stands.
+        val isStanding = isGooglePreview || (launched is RouteLaunchOutcome.StopAdded && !autoGoSupported)
+        return splitLaunchOutcome(launched, result, isStanding)
+    }
+
+    /**
+     * What the launch that returned [launched] and the split-aware flow's [result] add up to.
+     * [isStanding] launches survive a split screen that did not come back.
+     */
+    private fun splitLaunchOutcome(
+        launched: RouteLaunchOutcome?,
+        result: DispatchResult,
+        isStanding: Boolean,
+    ): RouteLaunchOutcome {
+        if (result.errorCode == NavigateSplitFlow.ERROR_SPLIT_BUSY) {
+            return RouteLaunchOutcome.Failure(RouteLaunchFailure.TIMEOUT)
+        }
         val outcome = launched ?: return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
-        if (outcome is RouteLaunchOutcome.Failure) return outcome
-        if (result.success) return outcome
+        if (outcome is RouteLaunchOutcome.Failure || result.success) return outcome
         Log.i(TAG, "route launch did not complete: ${result.reason}")
+        if (result.errorCode == NavigateSplitFlow.ERROR_OUT_OF_TIME) {
+            return RouteLaunchOutcome.Failure(RouteLaunchFailure.OUTCOME_UNKNOWN)
+        }
+        if (result.errorCode == NavigateSplitFlow.ERROR_SPLIT_NOT_RESTORED && isStanding) {
+            return outcome.withRestoreWarning()
+        }
         // A failure outcome must not leave a route the launch already committed tracked.
         state.clear()
         return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+    }
+
+    private fun RouteLaunchOutcome.withRestoreWarning(): RouteLaunchOutcome = when (this) {
+        is RouteLaunchOutcome.Started -> copy(warnings = warnings + SPLIT_NOT_RESTORED_WARNING)
+        is RouteLaunchOutcome.StopAdded -> copy(warnings = warnings + SPLIT_NOT_RESTORED_WARNING)
+        else -> this
+    }
+    /** Waits for a split restore of an earlier launch; false when it is still running at the deadline. */
+    private suspend fun awaitPendingRestore(): Boolean {
+        if (!splitRestorer.isRestoring) return true
+        val deadlineMs = currentCoroutineContext()[LaunchBound]?.deadlineMs
+        val waitMs = if (deadlineMs == null) PENDING_RESTORE_WAIT_MS else (deadlineMs - nowMs()).coerceAtLeast(0L)
+        return timed("restore_wait") { splitRestorer.awaitIdle(waitMs) }
+    }
+
+    /** Records that the navigation app is about to be reached; false when this launch was given up. */
+    private suspend fun markSent(): Boolean = currentCoroutineContext()[LaunchBound]?.markSent() ?: true
+
+    /** Runs [block] and logs how long it took, also when it is cancelled. */
+    private suspend fun <T> timed(step: String, block: suspend () -> T): T {
+        val startedAtMs = nowMs()
+        try {
+            return block()
+        } finally {
+            Log.i(TAG, "navigate step: $step=${nowMs() - startedAtMs}ms")
+        }
     }
 
     /** Failures a split exit can transiently provoke: worth one retry after the real exit. */
@@ -712,10 +847,18 @@ class RouteStarter(
      * launched or committed. The whole plan read, update and launch decision runs under the
      * shared [RoutePlanLock].
      */
-    private suspend fun addStop(request: RouteLaunchRequest): RouteLaunchOutcome = planLock.mutex.withLock {
+    private suspend fun addStop(request: RouteLaunchRequest): RouteLaunchOutcome {
+        val queuedAtMs = nowMs()
+        return planLock.mutex.withLock {
+            Log.i(TAG, "navigate step: plan_lock=${nowMs() - queuedAtMs}ms")
+            addStopLocked(request)
+        }
+    }
+
+    private suspend fun addStopLocked(request: RouteLaunchRequest): RouteLaunchOutcome {
         val route = liveRoute()
         if (route == null) {
-            return@withLock RouteLaunchOutcome.Failure(
+            return RouteLaunchOutcome.Failure(
                 if (googlePlan.isGoogleGuidanceActive()) {
                     RouteLaunchFailure.NEEDS_FINAL_DESTINATION
                 } else {
@@ -725,15 +868,18 @@ class RouteStarter(
         }
         val provider = providerFor(route.providerId)
         if (!provider.capabilities.canAddStop) {
-            return@withLock RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+            return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
         }
         if (googlePendingStopCount(route) >= MAX_STOPS) {
-            return@withLock RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
+            return RouteLaunchOutcome.Failure(RouteLaunchFailure.UNSUPPORTED)
         }
         val stop = routingText(request.destination)
-        if (stop.isEmpty()) return@withLock RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
+        if (stop.isEmpty()) return RouteLaunchOutcome.Failure(RouteLaunchFailure.FAILED)
         if (isGooglePlanNavigator(provider)) {
-            return@withLock googlePlan.addGoogleStop(provider, route, request, route.strategy)
+            return googlePlan.addGoogleStop(provider, route, request, route.strategy)
+        }
+        if (!awaitPendingRestore() || !markSent()) {
+            return RouteLaunchOutcome.Failure(RouteLaunchFailure.TIMEOUT)
         }
         val result = provider.execute(
             NavigationCommand.AddStop(
@@ -742,7 +888,7 @@ class RouteStarter(
                 waypoints = route.waypoints + stop,
             ),
         )
-        when (result) {
+        return when (result) {
             is NavigationResult.Ok -> stopAdded(provider, request.destination, route.destination)
             is NavigationResult.Degraded -> {
                 // Google re-issued the route without a stop that did not fit its link limit: not
@@ -847,7 +993,7 @@ class RouteStarter(
         val budgetMs = postLaunchBudgetMs(deadlineMs, DESTINATION_ANCHOR_TIMEOUT_MS)
         if (budgetMs <= 0L) return null
         return try {
-            withTimeoutOrNull(budgetMs) { geocode.anchor(query) }
+            timed("anchor") { withTimeoutOrNull(budgetMs) { geocode.anchor(query) } }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
@@ -1008,7 +1154,7 @@ class RouteStarter(
         val budgetMs = postLaunchBudgetMs(deadlineMs, ASSESSMENT_BUDGET_MS)
         if (budgetMs <= 0L) return RouteAssessment()
         return try {
-            withTimeoutOrNull(budgetMs) { estimateAssessment(destination) } ?: RouteAssessment()
+            timed("assess") { withTimeoutOrNull(budgetMs) { estimateAssessment(destination) } } ?: RouteAssessment()
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
@@ -1156,6 +1302,15 @@ class RouteStarter(
          */
         const val ASSESSMENT_BUDGET_MS = 2_000L
 
+        /** Lets steps bounded by the deadline itself finish and report before the launch is given up. */
+        const val DEADLINE_GRACE_MS = 300L
+
+        /** Longest wait of a launch without a deadline for an earlier split restore. */
+        const val PENDING_RESTORE_WAIT_MS = 10_000L
+
+        /** Warning of an added stop whose split screen did not come back. */
+        const val SPLIT_NOT_RESTORED_WARNING = "split screen was not restored"
+
         // Model-facing navigator ids (NavigationProvider.id documentation; Appendix A `provider`).
         const val NAVIGATOR_GOOGLE_MAPS = "google_maps"
         const val NAVIGATOR_YANDEX_NAVI = "yandex_navi"
@@ -1188,6 +1343,39 @@ class RouteStarter(
             "2\u0433\u0438\u0441" to listOf(RouteNavigatorUris.DGIS_PACKAGE),
         )
     }
+}
+
+/**
+ * Carried by one launch: its [deadlineMs], null without one, and whether anything has reached
+ * the navigation app, so a launch given up can never send late.
+ */
+private class LaunchBound(val deadlineMs: Long?) : AbstractCoroutineContextElement(Key) {
+    private var isSent = false
+    private var isClosed = false
+
+    /** False when the launch was given up and must not send. */
+    @Synchronized
+    fun markSent(): Boolean {
+        if (isClosed) return false
+        isSent = true
+        return true
+    }
+
+    /** Gives the launch up when nothing was sent; false when something already was. */
+    @Synchronized
+    fun closeUnsent(): Boolean {
+        if (isSent) return false
+        isClosed = true
+        return true
+    }
+
+    /** Refuses every further send of a cancelled launch; true when nothing was sent. */
+    @Synchronized
+    fun cancelSends(): Boolean {
+        isClosed = true
+        return !isSent
+    }
+    companion object Key : CoroutineContext.Key<LaunchBound>
 }
 
 /**

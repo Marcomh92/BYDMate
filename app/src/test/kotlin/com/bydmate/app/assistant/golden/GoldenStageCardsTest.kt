@@ -1,5 +1,6 @@
 package com.bydmate.app.assistant.golden
 
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.cards.CardAction
 import com.bydmate.app.assistant.cards.ConfirmationCard
 import com.bydmate.app.assistant.cards.EntityCard
@@ -246,7 +247,7 @@ class GoldenStageCardsTest {
         assertEquals(ProposalState.SHOWN, harness.conversation().gate.proposals().single().state)
         harness.speech.lastHandle().fireEnd(0)
         harness.speech.lastHandle().fireDrained()
-        harness.advance(25_001)
+        harness.advance(AssistantBudgets.answerWindowMs(AssistantBudgets.CARD_LISTEN_MS, longWait = true) + 1)
 
         assertTrue(
             harness.surface.hidden.any { (id, reason) -> id == card.id && reason == CardHideReason.EXPIRED },

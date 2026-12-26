@@ -14,6 +14,7 @@ import com.bydmate.app.assistant.cards.EntityCard
 import com.bydmate.app.assistant.cards.InfoCard
 import com.bydmate.app.assistant.cards.ListCard
 import com.bydmate.app.assistant.cards.ListCardRow
+import com.bydmate.app.assistant.cards.MessageCard
 import com.bydmate.app.assistant.cards.PortDetailUpgrader
 import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
@@ -945,7 +946,7 @@ class EvalSession(
             // Confirmation cards are recorded by `markShown` (gate), mirroring bridge onShown;
             // recording again here would double-count the CONFIRM_CARD presentation.
             is ConfirmationCard -> Unit
-            is InfoCard -> Unit
+            is InfoCard, is MessageCard -> Unit
         }
     }
 
@@ -1018,6 +1019,12 @@ class EvalSession(
     }
 
     private fun visibleCardOf(card: CardSpec): VisibleCard = when (card) {
+        is MessageCard -> VisibleCard(
+            id = card.id,
+            kind = VisibleCardKind.MESSAGE,
+            title = card.content.sender,
+            ref = card.content.ref,
+        )
         is EntityCard -> VisibleCard(
             id = card.id,
             kind = VisibleCardKind.ENTITY,

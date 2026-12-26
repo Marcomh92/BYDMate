@@ -1,6 +1,8 @@
 package com.bydmate.app.di
 
 import android.content.Context
+import com.bydmate.app.data.automation.ActionDispatcher
+import com.bydmate.app.data.automation.SplitRestorer
 import android.location.Location
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.nav.GoogleMapsNavigationProvider
@@ -227,9 +229,21 @@ class RouteStatusServiceWiringTest {
         )
         assertSame("the watcher must serialize on the advancer's lock", lock, fieldOf(service, "planLock"))
 
-        val starter = buildStarterViaProvider(ctx, state, sink, lock, backgroundScope)
+        val restorer = SplitRestorer(backgroundScope)
+        val starter = buildStarterViaProvider(ctx, state, sink, lock, restorer, backgroundScope)
 
         assertSame("add_stop must serialize on the shared lock", lock, fieldOf(starter, "planLock"))
+        assertSame("starts must owe the split pair to the shared restorer", restorer, fieldOf(starter, "splitRestorer"))
+        assertTrue(
+            "ActionDispatcher must be injected with the same restorer",
+            ActionDispatcher::class.java.constructors.any { ctor ->
+                ctor.parameterTypes.any { it == SplitRestorer::class.java }
+            },
+        )
+        assertTrue(
+            "one restorer for assistant and automation",
+            SplitRestorer::class.java.isAnnotationPresent(javax.inject.Singleton::class.java),
+        )
 
         // Structural guard for the advancer's DI binding: its constructor must declare the
         // RoutePlanLock parameter Hilt injects the singleton into. (Asserting the instance
@@ -248,11 +262,13 @@ class RouteStatusServiceWiringTest {
      * type from one lookup map (a `when` over every parameter type would blow the complexity
      * budget without adding assertions).
      */
+    @Suppress("LongParameterList") // the shared instances whose identity the caller asserts
     private fun buildStarterViaProvider(
         ctx: Context,
         state: NavigationStateStore,
         sink: NavigationEventSink,
         lock: RoutePlanLock,
+        restorer: SplitRestorer,
         scope: CoroutineScope,
     ): RouteStarter {
         val companion = AssistantPortsModule.Companion
@@ -276,6 +292,7 @@ class RouteStatusServiceWiringTest {
             SplitSessionManager::class.java to mockk<SplitSessionManager>(relaxed = true),
             AssistantSettings::class.java to AssistantSettings(FakeSharedPreferences()),
             RoutePlanLock::class.java to lock,
+            SplitRestorer::class.java to restorer,
         )
         val args = method.parameterTypes.map { type ->
             byType[type] ?: throw AssertionError("unknown provideRouteStarter parameter type: $type")

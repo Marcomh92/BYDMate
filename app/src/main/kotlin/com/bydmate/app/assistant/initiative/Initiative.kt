@@ -49,26 +49,6 @@ data class InitiativeOffer(
 )
 
 /**
- * A word-for-word message read-out delivered as an app phrase by [SystemTurnDeliverer]
- * (Section 4.6.4): [spoken] is the phrase (sender, app, message text), [displayed] the dialog
- * placeholder (`Anna · WhatsApp`) so text never appears on screen (AV-18). [onDelivered] runs
- * once the read-out was handed to the Stage for speech (the message owner then marks the
- * thread played and records the event); it never runs when the read-out was not spoken.
- *
- * [onDelivered] receives `silent = false` when the read-out was handed to the Stage for speech,
- * and `silent = true` under "be quiet" when the message is marked played and recorded without
- * speech (Section 4.8.4). [isStillValid] is the owner's AV-16 guard checked immediately before
- * speaking or handling silently: a cleared inbox makes it false, so no stale message text is
- * spoken and no event is recorded.
- */
-data class InitiativeReadOut(
-    val spoken: String,
-    val displayed: String,
-    val onDelivered: ((silent: Boolean) -> Unit)? = null,
-    val isStillValid: (() -> Boolean)? = null,
-)
-
-/**
  * One queued initiative (Section 4.8.1).
  *
  * [text] is what the app speaks: the template phrase, or the template fallback of a composed
@@ -129,11 +109,6 @@ data class Initiative(
     val lateText: String? = null,
     /** Untrusted third-party data blocks of the trigger (Appendix B briefing `<untrusted>`). */
     val untrustedBlocks: List<String> = emptyList(),
-    /**
-     * When set, the initiative is a message read-out spoken as an app phrase instead of a
-     * recorded SYSTEM turn (Section 4.6.4); [text], [triggerText] and [delivery] are unused.
-     */
-    val readOut: InitiativeReadOut? = null,
     /** Provenance of the initiative's content (D-9); car-originated unless a producer marks phone content. */
     val origin: ContentOrigin = ContentOrigin.CAR,
     /** True for an alert that is worthless later: the gap between P2 alerts never holds it. */
@@ -152,6 +127,23 @@ data class Initiative(
      * lock released.
      */
     val onDropped: (() -> Unit)? = null,
+    /**
+     * When set, the producer performs the delivery itself: the deliverer only runs this once the
+     * hold rules allow it, and no turn or phrase of this item is spoken.
+     */
+    val action: (() -> Unit)? = null,
+    /** Runs right before the SYSTEM turn of this item is handed to the Stage. */
+    val onStarting: (() -> Unit)? = null,
+    /**
+     * Runs after a delivery attempt that did not reach the driver; the item stays pending until
+     * it is cancelled. Runs with the engine lock released.
+     */
+    val onFailed: (() -> Unit)? = null,
+    /**
+     * True for an item the driver just asked for by voice or tap: it doesn't wait out the pause
+     * after that voice session. An open session, speech and every other hold still apply.
+     */
+    val skipsVoiceTail: Boolean = false,
 ) {
     /**
      * True when the phrase asks something and opens a listening window after its audio. A
@@ -181,12 +173,9 @@ data class Initiative(
         )
     }
 
-    /**
-     * Effective content origin (D-9): the explicit [origin], with a message read-out always
-     * phone content by construction (its spoken phrase carries sender and message text).
-     */
+    /** Effective content origin (D-9): the explicit [origin]. */
     val contentOrigin: ContentOrigin
-        get() = if (readOut != null) ContentOrigin.PHONE.merge(origin) else origin
+        get() = origin
 }
 
 /** Question marks that end a spoken question: ASCII `?`, Arabic `؟` (U+061F) and full-width `？` (U+FF1F). */

@@ -57,11 +57,20 @@ sealed interface ContactSearchOutcome {
 
 /**
  * Model-facing hint for a [ContactSearchOutcome.Loading] search (D1.4): the driver is told the
- * phonebook is still loading and offered another try, never that the contact does not exist.
+ * phonebook is still loading and that asking again shortly works, never that the contact does not
+ * exist.
  */
 const val CONTACTS_LOADING_HINT: String =
-    "The phone's contacts are still loading over Bluetooth. Tell the driver and offer to try again " +
-        "in a few seconds. Do not say the contact does not exist."
+    "The phone's contacts are still loading over Bluetooth. Tell the driver that, and that asking " +
+        "again in a few seconds will work. Do not say the contact does not exist."
+
+/**
+ * Model-facing hint for a search that failed with [PortFailure.UNAVAILABLE]: no phone could be
+ * asked for its contacts, so an unmatched name must not be reported as unknown.
+ */
+const val CONTACTS_UNAVAILABLE_HINT: String =
+    "The phone's contacts aren't available. Tell the driver that, and suggest connecting the phone " +
+        "over Bluetooth or linking it in the app. Do not say the contact does not exist."
 
 /** Outcome of a contact details lookup. */
 sealed interface ContactDetailsOutcome {

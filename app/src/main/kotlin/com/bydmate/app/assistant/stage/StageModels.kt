@@ -1,12 +1,14 @@
 package com.bydmate.app.assistant.stage
 
 import com.bydmate.app.assistant.cards.CardSpec
+import com.bydmate.app.assistant.cards.MessageCard
 import com.bydmate.app.assistant.capabilities.DialRequest
 import com.bydmate.app.assistant.core.CallAnnouncement
 import com.bydmate.app.assistant.core.ListeningHint
 import com.bydmate.app.assistant.core.SurfaceAnchor
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.core.VisibleCard
+import com.bydmate.app.voice.VoiceRecording
 
 /**
  * Role of one spoken message the Stage queues (Section 4.10, AV-14). [APP_PHRASE] is an app
@@ -14,8 +16,21 @@ import com.bydmate.app.assistant.core.VisibleCard
  */
 internal enum class SpeechRole { REPLY, FAILURE, CALL_ANNOUNCEMENT, WAIT_CUE, SPOKEN_LIST, BUTTON_CONFIRMATION, APP_PHRASE }
 
-/** One message queued to speech: [spoken] goes to TTS, [displayed] appears in the transcript at audio start. */
-internal data class SpokenMessage(val role: SpeechRole, val spoken: String, val displayed: String)
+/**
+ * One message queued to speech: [spoken] goes to TTS, [displayed] appears in the transcript at
+ * audio start (blank adds no line). With a [recording] that is played instead and [spoken] is
+ * blank.
+ */
+internal data class SpokenMessage(
+    val role: SpeechRole,
+    val spoken: String,
+    val displayed: String,
+    val recording: VoiceRecording? = null,
+    /** What the model is told was said; a copy that renames the chat keeps the original. */
+    val modelText: String = spoken,
+    /** The line in the session transcript; a copy that names the chat keeps the original. */
+    val transcriptText: String = displayed,
+)
 
 /** What one speech queue belongs to. */
 internal enum class BatchRole {
@@ -37,7 +52,25 @@ internal class SpeechBatch(
 ) {
     val started = BooleanArray(messages.size)
     val ended = BooleanArray(messages.size)
+
+    /** Recordings that could not be played, or not to their end. */
+    val failed = BooleanArray(messages.size)
     var drained: Boolean = false
+
+    /** True when the batch was stopped rather than drained by its queue. */
+    var wasStopped: Boolean = false
+
+    /** True when a phone call, not speech or the driver, stopped this batch. */
+    var cutByCall: Boolean = false
+
+    /** The message card still to be shown at the batch's first audio. */
+    var messageCard: MessageCard? = null
+
+    /** Runs once, at the first audio of the batch. */
+    var onStarted: (() -> Unit)? = null
+
+    /** The exchange of [messageCard] was released before the card was shown: it isn't held. */
+    var isMessageCardReleased: Boolean = false
 
     /** When the batch was queued for speech, on the Stage's monotonic clock. */
     var queuedAtMs: Long = 0L
@@ -67,6 +100,17 @@ internal class SpeechBatch(
      * call takes its place before it drained, the phrase is held and spoken again later.
      */
     var protectedPhrase: HeldPhrase? = null
+
+    /** How a message read-out whose queue ran to its end turned out. */
+    fun drainedReadOutResult(): MessageReadOutResult {
+        val hasUnplayed = messages.indices.any { failed[it] || (messages[it].recording != null && !started[it]) }
+        return when {
+            failed.any { it } -> MessageReadOutResult.UNPLAYABLE
+            started.none { it } -> MessageReadOutResult.NOT_SPOKEN
+            hasUnplayed -> MessageReadOutResult.UNPLAYABLE
+            else -> MessageReadOutResult.FINISHED
+        }
+    }
 }
 
 /** An app phrase spoken or waiting to be spoken, with the listening window it asks for. */
@@ -122,7 +166,8 @@ internal class TurnTimeline(val token: Long) {
  * that attached it.
  */
 internal class VisibleEntry(
-    val card: CardSpec,
+    /** Replaced only by a newer version of the same card (a message card gaining content). */
+    var card: CardSpec,
     val visible: VisibleCard,
     val trace: TurnTrace?,
     val ttl: CardTtl,
@@ -135,7 +180,8 @@ internal class VisibleEntry(
  */
 internal class PendingShow(
     val token: Long,
-    val card: CardSpec,
+    /** Replaced only by a newer version of the same card (a message card gaining content). */
+    var card: CardSpec,
     val trace: TurnTrace?,
     val turnId: Long?,
     val ttl: CardTtl,
@@ -168,4 +214,17 @@ internal class PendingCall(val request: DialRequest, val announcement: CallAnnou
  */
 internal class ListeningWindow(val mode: ListeningMode, val windowMs: Long, val closeOnly: Boolean = false) {
     var timer: StageTimer? = null
+
+    /** [Stage]'s clock instant no restart carries a question window past; null without a cap. */
+    var deadlineMs: Long? = null
+
+    /** Ends a question window at [deadlineMs], also while driver speech holds [timer]. */
+    var capTimer: StageTimer? = null
+
+    fun cancelTimers() {
+        timer?.cancel()
+        timer = null
+        capTimer?.cancel()
+        capTimer = null
+    }
 }

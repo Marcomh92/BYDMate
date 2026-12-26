@@ -13,7 +13,8 @@ function Invoke-LabScenario {
     Write-LabStep 'A message while driving with navigation active'
     Invoke-LabBench -Serial $Serial -Command 'signals' -Extras @{ dest = 'Kerkstraat 1'; eta = '1500'; navTotal = '20000'; navDist = '900'; maneuver = '1' } | Out-Null
     Invoke-LabEmu -Serial $Serial -Arguments @('sms', 'send', '5551234', 'Running late') | Out-Null
-    $null = Wait-LabBenchMatch -Serial $Serial -Pattern 'BENCH strip shown kind=message' -TimeoutSec 20
+    # Longer than a strip is shown (20 s): unread SMS of earlier runs give a summary strip first.
+    $null = Wait-LabBenchMatch -Serial $Serial -Pattern 'BENCH strip shown kind=message' -TimeoutSec 60
 
     Write-LabStep 'A call that rings during a navigation prompt and is not answered'
     Invoke-LabBench -Serial $Serial -Command 'signals' -Extras @{ navPromptMs = '4000' } | Out-Null

@@ -15,14 +15,16 @@ sealed interface ListeningPlan {
      */
     data class CloseAfter(val delayMs: Long) : ListeningPlan
 
-    /** Keep listening in [mode] for [windowMs] milliseconds (capped at the 30 s mic auto-stop). */
+    /** Keep listening in [mode] for [windowMs] milliseconds (at most [AssistantBudgets.MAX_LISTEN_MS]). */
     data class Listen(val mode: ListeningMode, val windowMs: Long) : ListeningPlan
 }
 
 /**
  * Microphone rules after a v2 turn (Section 4.10):
- * - after a question, or while a list or confirmation card is visible: keep listening until the
- *   card closes, or [AssistantBudgets.QUESTION_LISTEN_MS] without a card;
+ * - after a question: keep listening for [AssistantBudgets.QUESTION_LISTEN_MS]; while a list or
+ *   confirmation card is visible: until the card closes, at most
+ *   [AssistantBudgets.CARD_LISTEN_MS]; both are doubled with the longer wait after questions
+ *   ([AssistantBudgets.answerWindowMs]);
  * - after a statement: the "Follow-up listening" setting (0 closes the microphone);
  * - after a started call or `end_conversation`: close once speech drains;
  * - a reply that was displayed but not spoken keeps the session open for a reading dwell, or
@@ -31,26 +33,31 @@ sealed interface ListeningPlan {
  */
 class ListeningPolicy(
     private val questionWindowMs: Long = AssistantBudgets.QUESTION_LISTEN_MS,
+    private val cardWindowMs: Long = AssistantBudgets.CARD_LISTEN_MS,
     private val maxWindowMs: Long = AssistantBudgets.MAX_LISTEN_MS,
 ) {
     /**
      * The plan for a turn with [hint] whose speech drained, given the visible card [visibleKind]
      * and the follow-up setting [followUpSeconds]. [displayedChars] is the length of the reply
      * text the driver can only read (no speech was produced); 0 for a spoken reply.
+     * [longAnswerWait] is the `assistant_question_long_wait` setting.
      */
     fun plan(
         hint: ListeningHint,
         visibleKind: VisibleCardKind?,
         followUpSeconds: Int,
         displayedChars: Int = 0,
+        longAnswerWait: Boolean = false,
     ): ListeningPlan {
         val readingMs = if (displayedChars > 0) readingDwellMs(displayedChars) else 0L
         if (hint == ListeningHint.CLOSE_AFTER_SPEECH) return closePlan(readingMs)
         if (visibleKind == VisibleCardKind.LIST || visibleKind == VisibleCardKind.CONFIRMATION) {
-            return ListeningPlan.Listen(ListeningMode.CARD, maxWindowMs)
+            val windowMs = AssistantBudgets.answerWindowMs(cardWindowMs, longAnswerWait)
+            return ListeningPlan.Listen(ListeningMode.CARD, windowMs)
         }
         if (hint == ListeningHint.QUESTION) {
-            return ListeningPlan.Listen(ListeningMode.QUESTION, maxOf(questionWindowMs, readingMs))
+            val windowMs = AssistantBudgets.answerWindowMs(questionWindowMs, longAnswerWait)
+            return ListeningPlan.Listen(ListeningMode.QUESTION, maxOf(windowMs, readingMs))
         }
         if (followUpSeconds <= 0) return closePlan(readingMs)
         val followUpMs = followUpSeconds * SECOND_MS

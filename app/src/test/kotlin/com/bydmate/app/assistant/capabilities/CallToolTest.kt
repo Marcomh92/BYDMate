@@ -797,8 +797,8 @@ class CallToolTest {
     // --- D1 contacts_loading (D1.4) and deadline arithmetic (D1.2) ---
 
     private val loadingHint =
-        "The phone's contacts are still loading over Bluetooth. Tell the driver and offer to try again " +
-            "in a few seconds. Do not say the contact does not exist."
+        "The phone's contacts are still loading over Bluetooth. Tell the driver that, and that asking " +
+            "again in a few seconds will work. Do not say the contact does not exist."
 
     @Test
     fun `contact details reports contacts_loading with the loading hint never timeout when the phonebook is loading`() = runTest {

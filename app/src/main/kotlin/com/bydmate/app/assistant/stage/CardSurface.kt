@@ -116,6 +116,12 @@ interface CardSurface {
     fun updateCountdown(cardId: String, countdown: CardCountdown)
 
     /**
+     * Replaces the content of the card with the id of [card] in place, visible or still being
+     * shown, without restarting it. Only message cards change; an unknown id is ignored.
+     */
+    fun updateCard(card: CardSpec) {}
+
+    /**
      * Hides [cardId] for [reason], whether it is visible or a [showCard] candidate that has not
      * attached yet (the Stage also drops pending candidates this way); a card the surface does
      * not know is ignored. A replacement is delivered as [hideCard] with

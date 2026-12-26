@@ -40,7 +40,8 @@ exceed even when both apps behave. The retry resets the car's pairing prompt, ta
 (or `Pair with car`) on the phone and dials again; a second failure fails the scenario.
 
 Environment overrides: `LAB_SERIAL` (same as `-Serial`), `LAB_CAR_APK`, `LAB_PHONE_APK`,
-`LAB_SCENARIO_TIMEOUT_S` (default `120`), `LAB_REINSTALL=1`, `LAB_DEBUG=1` (prints the
+`LAB_SCENARIO_TIMEOUT_S` (default `120`, message scenarios and `drive` `300`, `pair-repeat` `7200`), `LAB_OUTPUT_DIR` (screenshots, logs and
+the sender app of the message scenarios, default `.opencode/temp/bench-lab`), `LAB_REINSTALL=1`, `LAB_DEBUG=1` (prints the
 failure stack trace), and `ANDROID_HOME` / `ANDROID_SDK_ROOT` (otherwise `adb` from `PATH`).
 
 ## What it needs
@@ -109,6 +110,57 @@ with `uiautomator`.
 | `link-lost-call` | The phone app is killed during an active call: nothing is spoken into the call, the link recovers and the next caller is announced. |
 | `car-killed` | The car app is killed mid-drive: it reconnects without pairing and a new SMS still gives a strip. |
 | `phone-killed` | The phone app is killed mid-drive: the car notices, reconnects when it is back, and a new SMS still gives a strip. |
+| `pair-repeat` | Pairs `LAB_PAIR_COUNT` times (default 5) from fresh apps, car first and phone first in turn; every failed round is reported and its log saved. |
+
+The message scenarios (`msg-*`) run the message queue, the message card and message media of
+link contract v1.1 (LP.9 `messages`):
+
+| Scenario | What it checks |
+|---|---|
+| `msg-offer` | "Message from Anna. Shall I read it?", yes, read-out with its card and without a model round, "Reply?", no, card gone. |
+| `msg-offer-no` | "No" drops the message without a model round; a newer message is offered again and read alone. |
+| `msg-reply` | The driver dictates and confirms a reply; the messaging app gets it exactly once. |
+| `msg-long` | "Read up to" 300: "Shall I continue?", once yes (reads on) and once no (goes to "Reply?"). |
+| `msg-photo` | A photo with and without a caption: fetched over the link and shown on the card. |
+| `msg-voice` | A voice message: the phone app finds the recording in the voice notes folder, the car fetches, decodes and plays it. |
+| `msg-voice-denied` | The folder was never allowed: the car says why and goes on to "Reply?". |
+| `msg-voice-unsure` | Two recordings fit: no guess, the car says that it couldn't find the voice message. |
+| `msg-queue` | A writes three times and B once during another request: A's messages together, "Reply?", then B; the model never hears of B before. |
+| `msg-play-busy` | Play during an answer: the answer is finished first. |
+| `msg-early-yes` | Voice button and "yes" while "Shall I read it?" is spoken: read at once, no model round. |
+| `msg-voice-two` | Two voice messages: both recordings in order, then "Reply?" once. |
+| `msg-switch` | Ben is asked for during Anna's "Shall I continue?"; afterwards the question names Anna. |
+| `msg-no-speech` | Spoken output off: strip only with Play greyed out, no question, microphone closed. |
+| `msg-dutch` | In Dutch: a group photo names the group; a message that comes during a long text is read after the rest. |
+| `msg-before-link` | Unread messages from before the link: summary strip; Play reads one chat after the other. |
+
+They save screenshots (`<scenario>-<name>.png`), the full log (`<scenario>.log`) and the spoken steps
+with the pauses between them (`<scenario>-times.txt`) in
+`LAB_OUTPUT_DIR`. A scenario can't judge the layout, so look at the screenshots. After pairing they
+switch the emulator to 1920x1080 at 240 dpi, the size of a head unit, and back at the end.
+
+### The message sender
+
+`sender/` is a small app that posts messages as real `MessagingStyle` notifications with a reply and
+a "mark as read" action, serves pictures through a content provider and writes Ogg Opus recordings to
+`Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes/<week>`. `sender/build.ps1` builds it
+with the SDK build tools (needs `platforms/android-34`, a JDK and the debug keystore); `lab.ps1` does
+that and installs it when a message scenario runs.
+
+It must have the package name `com.whatsapp`, because the phone app looks for voice notes of exactly
+that app. **Never install it on a real device**: the lab refuses anything but an emulator, and an
+emulator with a real WhatsApp.
+
+### The scripted driver and model
+
+- `say` queues what the driver says; it is heard with the next microphone frame, so a line sent
+  while the app speaks is heard right after it. `ptt` presses the push-to-talk button.
+- `llm-on` points the custom model connection to a loopback server in the car app's process;
+  `llm-reply` queues its answers (a text, or a tool call with JSON arguments, and a delay). Without a
+  queued answer it says "Okay.". No key and no paid request is involved.
+- `llm-watch` names words; each `BENCH llm_request` line lists the ones it contained.
+- A recording is decoded with the app's own decoder and logged with its length and peak level, but
+  not made audible.
 
 Not possible in this lab: both apps share one emulator, so the car clock can't differ from the
 phone clock, and there is no second phone.

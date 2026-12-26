@@ -1,8 +1,12 @@
 package com.bydmate.app.bench
 
 import android.util.Log
+import com.bydmate.app.voice.MediaCodecRecordingDecoder
+import com.bydmate.app.voice.RecordingDecoder
 import com.bydmate.app.voice.TtsEngine
+import com.bydmate.app.voice.VoiceRecording
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 
 /**
  * Debug-only scripted speech engine (W-01): no model and no audio output, but each utterance
@@ -23,11 +28,13 @@ import kotlinx.coroutines.launch
  * One utterance plays for [scriptedDurationMs] of its text (or [durationOf]); stopping or a newer
  * utterance supersedes it and drops queued speech, like the real engine. Log lines (tag
  * [BenchControlReceiver.TAG]): `BENCH speech id=<n> chars=<n> durationMs=<n> text=<text>` when
- * playback starts and `BENCH speech_end id=<n> stopped=<true|false>` when it ends.
+ * playback starts and `BENCH speech_end id=<n> stopped=<true|false>` when it ends. A recording is really
+ * decoded and logged as `BENCH recording msg=<n> ... durationMs=<n> peak=<n> failed=<true|false>`.
  */
 class ScriptedTtsEngine(
     private val log: (String) -> Unit = { message -> Log.i(BenchControlReceiver.TAG, message) },
     private val durationOf: (String) -> Long = ::scriptedDurationMs,
+    private val decoder: RecordingDecoder = MediaCodecRecordingDecoder(),
 ) : TtsEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lock = Any()
@@ -126,6 +133,11 @@ class ScriptedTtsEngine(
             return items.trySend(ScriptedQueueItem.Text(text)).isSuccess
         }
 
+        override fun enqueueRecording(recording: VoiceRecording): Boolean {
+            if (finished || !isActive(playback)) return false
+            return items.trySend(ScriptedQueueItem.Recording(recording)).isSuccess
+        }
+
         override fun finish() {
             if (finished) return
             finished = true
@@ -161,6 +173,8 @@ class ScriptedTtsEngine(
                             }
                             speakOne(item.text, currentMessageId)
                         }
+                        is ScriptedQueueItem.Recording ->
+                            messageStarted = playRecording(item.recording, currentMessageId) || messageStarted
                         ScriptedQueueItem.Boundary -> {
                             if (messageStarted) {
                                 runCatching { listener?.onMessageAudioEnd(currentMessageId) }
@@ -181,6 +195,41 @@ class ScriptedTtsEngine(
                 played.complete(Unit)
                 finishPlayback(playback)
             }
+        }
+
+        /**
+         * Decodes [recording] with the production decoder and stays "playing" for as long as its
+         * audio lasts. Returns false, and reports the failure, when nothing could be decoded.
+         */
+        private suspend fun playRecording(recording: VoiceRecording, messageId: Int): Boolean {
+            val stream = decoder.open(recording)
+            if (stream == null) {
+                log("BENCH recording msg=$messageId bytes=${recording.bytes.size} failed=true")
+                runCatching { listener?.onMessageAudioFailed(messageId) }
+                return false
+            }
+            stream.use {
+                markSpeaking(playback)
+                runCatching { speechStartListener?.invoke() }
+                runCatching { listener?.onMessageAudioStart(messageId) }
+                var samples = 0L
+                var peak = 0f
+                while (true) {
+                    val chunk = runInterruptible { it.chunks.take() }
+                    if (chunk.isEmpty()) break
+                    samples += chunk.size
+                    peak = maxOf(peak, chunk.maxOf { sample -> abs(sample) })
+                }
+                val durationMs = samples * MS_PER_SECOND / it.sampleRate
+                log(
+                    "BENCH recording msg=$messageId bytes=${recording.bytes.size} mime=${recording.mimeType} " +
+                        "rate=${it.sampleRate} durationMs=$durationMs peak=$peak failed=${it.isFailed}",
+                )
+                delay(durationMs)
+                log("BENCH recording_end msg=$messageId")
+                if (it.isFailed) runCatching { listener?.onMessageAudioFailed(messageId) }
+            }
+            return true
         }
 
         private suspend fun speakOne(text: String, messageId: Int) {
@@ -208,10 +257,12 @@ private class Playback {
 
 private sealed interface ScriptedQueueItem {
     data class Text(val text: String) : ScriptedQueueItem
+    data class Recording(val recording: VoiceRecording) : ScriptedQueueItem
     data object Boundary : ScriptedQueueItem
     data object Done : ScriptedQueueItem
 }
 
+private const val MS_PER_SECOND = 1_000L
 private const val BASE_MS = 400L
 private const val PER_CHAR_MS = 65L
 private const val MIN_MS = 400L

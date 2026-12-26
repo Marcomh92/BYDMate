@@ -143,6 +143,19 @@ internal fun AssistantMessagesPage(
             traceId = "messages_auto_read",
         )
         SettingDivider()
+        SettingToggleRow(
+            title = stringResource(R.string.settings_v3_messages_offer_aloud_title),
+            description = gatedDescription(
+                stringResource(R.string.settings_v3_messages_offer_aloud_hint),
+                messagesReady,
+                messagesReason,
+            ),
+            checked = state.messagesOfferAloud,
+            onCheckedChange = viewModel::setMessagesOfferAloud,
+            enabled = messagesReady,
+            traceId = "messages_offer_aloud",
+        )
+        SettingDivider()
         val offlineEnabled = messagesReady && hasOfflineVoice
         SettingToggleRow(
             title = stringResource(R.string.settings_v3_messages_offline_voice_title),
@@ -201,7 +214,13 @@ internal fun AssistantMessagesPage(
                 messagesReady,
                 messagesReason,
             ),
-            options = readCharsOptions.map { chars -> stringResource(R.string.settings_v3_chars_value, chars) },
+            options = readCharsOptions.map { chars ->
+                if (chars == AssistantSettings.MESSAGES_READ_CHARS_FULL) {
+                    stringResource(R.string.settings_v3_messages_read_chars_full)
+                } else {
+                    stringResource(R.string.settings_v3_chars_value, chars)
+                }
+            },
             selectedIndex = readCharsOptions.indexOf(state.messagesReadChars).coerceAtLeast(0),
             onSelect = { index -> readCharsOptions.getOrNull(index)?.let(viewModel::setMessagesReadChars) },
             enabled = messagesReady,

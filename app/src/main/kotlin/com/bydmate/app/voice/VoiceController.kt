@@ -8,6 +8,7 @@ import androidx.core.content.ContextCompat
 import com.bydmate.app.R
 import com.bydmate.app.agent.LlmConnectionPrewarmer
 import com.bydmate.app.assistant.AssistantEngine
+import com.bydmate.app.assistant.core.AssistantBudgets
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.TurnTrace
 import com.bydmate.app.assistant.memory.MemoryStore
@@ -584,7 +585,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     /** Continuous PTT-toggled session (Wave B): one long-lived mic capture feeds VAD-segmented
      *  utterances into the local router (routeUtterance); phrases it cannot claim go to the v2
      *  assistant through the bridge, so a follow-up question keeps listening for free — the loop
-     *  just collects again. Auto-stops after SILENCE_AUTOSTOP_MS of continuous silence (Wave P: no
+     *  just collects again. Auto-stops after [silenceAutoStopMs] of continuous silence (Wave P: no
      *  session cap) or when the Stage's listening window runs out. [openingWindow], when given,
      *  is the session's first listening window. [stopSpeech] false is the programmatic card/answer
      *  session, which starts after the prompt finished and must not cut a queued announcement
@@ -802,7 +803,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                                 }
                                 silentMs += tickMs
                             }
-                            if (silentMs >= SILENCE_AUTOSTOP_MS && !agentTurn) throw StopSession
+                            if (silentMs >= silenceAutoStopMs() && !agentTurn) throw StopSession
                         }
                         is ContinuousAsrEvent.DecodeFailed -> {
                             decodeFailures++
@@ -1014,7 +1015,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      * lock: never blocks and never calls back into the Stage.
      * - [ListeningOutput.Listen]: remember the window's mode (an agent question outranks the
      *   local resolvers, see [agentQuestionOpen]), restart the silence auto-stop countdown and
-     *   close the session after the window, capped at the 30 s mic auto-stop. A pending
+     *   close the session after the window, capped at [AssistantBudgets.MAX_LISTEN_MS]. A pending
      *   follow-up arm of an offline command is dropped: this window replaces it.
      * - [ListeningOutput.Cancel]: drop the window (timer, pending silence reset and mode) and a
      *   pending follow-up arm without closing the session: new speech, a new turn, a pick, a
@@ -1048,7 +1049,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
     private fun startListeningWindow(mode: ListeningMode, windowMs: Long, expectedArm: Job? = null) {
         if (sessionJob == null) return
         val generation: Long
-        val window = windowMs.coerceIn(0L, SILENCE_AUTOSTOP_MS)
+        val window = windowMs.coerceIn(0L, AssistantBudgets.MAX_LISTEN_MS)
         synchronized(listenLock) {
             if (expectedArm != null) {
                 if (followUpArmJob !== expectedArm) return
@@ -1084,6 +1085,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         }
         if (live) job.start() else job.cancel()
     }
+
+    /**
+     * Continuous silence that ends the session: [SILENCE_AUTOSTOP_MS], or the open listening
+     * window when that is longer.
+     */
+    private fun silenceAutoStopMs(): Long =
+        if (listenMode == null) SILENCE_AUTOSTOP_MS else maxOf(SILENCE_AUTOSTOP_MS, listenWindowMs)
 
     /**
      * Drops any listening window: invalidates its scheduled close, its pending reset and its mode.

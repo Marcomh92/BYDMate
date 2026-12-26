@@ -840,7 +840,7 @@ class BriefingComposer(
     private suspend fun collectUnread(draft: BriefingDraft) {
         if (BriefingItem.MESSAGES !in draft.items) return
         if (phoneContent?.allows(PhoneContentKind.MESSAGES) == false) return
-        val threads = fetchOrNull { sources.unread.unread(draft.nowMs) } ?: return
+        val threads = fetchOrNull { sources.unread.unreadOfAllChats(draft.nowMs) } ?: return
         unreadLine(threads)?.let { line ->
             draft.usedMessages = true
             draft.lines += "unread: $line"
@@ -854,7 +854,8 @@ class BriefingComposer(
         val unread = threads.filter { it.unreadCount > 0 }
         if (unread.isEmpty()) return null
         val total = unread.sumOf { it.unreadCount }
-        val senders = unread.map { ContextSanitizer.name(it.sender) }.filter { it.isNotEmpty() }.distinct()
+        // A group is named by its ref: its title is text others wrote.
+        val senders = unread.map { if (it.isGroup) it.ref.value else ContextSanitizer.name(it.sender) }.filter { it.isNotEmpty() }.distinct()
         if (senders.isEmpty()) return total.toString()
         val shown = senders.take(MAX_UNREAD_SENDERS)
         val hidden = senders.size - shown.size
