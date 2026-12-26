@@ -105,7 +105,8 @@ class AutoserviceChargingDetectorTest {
         val snapshotDao: RecordingBatterySnapshotDao,
         val stateStore: ChargingStateStore,
         val auto: FakeAutoservice,
-        val journal: CatchUpJournal
+        val journal: CatchUpJournal,
+        val settingsDao: CountingSettingsDao
     )
 
     /**
@@ -151,7 +152,7 @@ class AutoserviceChargingDetectorTest {
                 put(SettingsRepository.KEY_LAST_STATE_TS, prevTs.toString())
             }
         }
-        val settingsDao = FakeSettingsDao(initialMap)
+        val settingsDao = CountingSettingsDao(FakeSettingsDao(initialMap))
         val settings = SettingsRepository(settingsDao, mockk<LocalePreferences>(relaxed = true))
         val stateStore = ChargingStateStore(settings)
         val journal = CatchUpJournal(settings)
@@ -167,7 +168,7 @@ class AutoserviceChargingDetectorTest {
             parsReader = FakeParsReader(diParsData),
             journal = journal
         )
-        return TestSetup(detector, dao, snapshotDao, stateStore, auto, journal)
+        return TestSetup(detector, dao, snapshotDao, stateStore, auto, journal, settingsDao)
     }
 
     /** DiParsData carrying only the fields recordParkedAnchor reads (gun defaults to NONE=1). */
@@ -1347,6 +1348,97 @@ class AutoserviceChargingDetectorTest {
         assertEquals(50, state.socPercent)
         assertEquals(47941.6f, state.mileageKm!!, 0.01f)
         assertEquals(2000L, state.ts)
+    }
+
+    @Test
+    fun `recordParkedAnchor on an unchanged fresh anchor touches the database no more`() = runTest {
+        // mileage 47941.6 is not exact in Float: the comparison has to be made after toFloat().
+        val setup = build(
+            battery = battery(soc = 50f), prevSoc = 50, prevMileageKm = 47941.6f, prevTs = 10_000L
+        )
+        val sample = parkedSample(soc = 50, mileage = 47941.6)
+        assertFalse(setup.detector.recordParkedAnchor(sample, now = 13_000L))
+        setup.settingsDao.resetCounts()
+
+        assertFalse(setup.detector.recordParkedAnchor(sample, now = 16_000L))
+        assertFalse(setup.detector.recordParkedAnchor(sample, now = 10_000L + 59_999L))
+
+        assertEquals(0, setup.settingsDao.reads)
+        assertEquals(0, setup.settingsDao.writes)
+    }
+
+    @Test
+    fun `recordParkedAnchor saves when the anchor changed or can no longer be trusted as fresh`() = runTest {
+        data class Case(
+            val name: String,
+            val soc: Int = 50,
+            val mileage: Double = 2100.0,
+            val capacityKwh: Float? = null,
+            val now: Long = 13_000L,
+        )
+        listOf(
+            Case("SOC dropped", soc = 49),
+            Case("mileage changed with SOC flat", mileage = 2100.5),
+            Case("heartbeat elapsed exactly", now = 10_000L + 60_000L),
+            Case("anchor still carries a capacity", capacityKwh = 7.5f),
+            Case("anchor ts in the future (clock stepped back)", now = 9_000L),
+        ).forEach { case ->
+            val setup = build(
+                battery = battery(soc = 50f), prevSoc = 50, prevMileageKm = 2100f,
+                prevCapacityKwh = case.capacityKwh, prevTs = 10_000L
+            )
+
+            val rearm = setup.detector.recordParkedAnchor(
+                parkedSample(soc = case.soc, mileage = case.mileage), now = case.now
+            )
+
+            assertFalse(case.name, rearm)
+            val saved = setup.settingsDao.map
+            assertEquals(case.name, case.now.toString(), saved[SettingsRepository.KEY_LAST_STATE_TS])
+            assertEquals(case.name, case.soc.toString(), saved[SettingsRepository.KEY_CHARGING_BASELINE_SOC])
+            assertEquals(case.name, case.mileage.toFloat().toString(), saved[SettingsRepository.KEY_LAST_MILEAGE_KM])
+            assertEquals(case.name, "", saved[SettingsRepository.KEY_LAST_CAPACITY_KWH] ?: "")
+        }
+    }
+
+    @Test
+    fun `recordParkedAnchor skipped ticks do not postpone the heartbeat`() = runTest {
+        // Age is measured from the last SAVE. If a skipped tick refreshed the held ts,
+        // a parked car polled every few seconds would never write again.
+        val setup = build(
+            battery = battery(soc = 50f), prevSoc = 50, prevMileageKm = 2100f, prevTs = 10_000L
+        )
+        val sample = parkedSample(soc = 50, mileage = 2100.0)
+
+        for (now in 30_000L..70_000L step 20_000L) {
+            setup.detector.recordParkedAnchor(sample, now = now)
+        }
+
+        assertEquals("70000", setup.settingsDao.map[SettingsRepository.KEY_LAST_STATE_TS])
+    }
+
+    @Test
+    fun `skipped ticks then a drive then a sleep charge reconstructs from the post-drive SOC`() = runTest {
+        val setup = build(
+            battery = battery(soc = 90f, mileage = 2120f),
+            prevSoc = 60, prevMileageKm = 2100f, prevTs = 10_000L
+        )
+        suspend fun tick(soc: Int, mileage: Double, now: Long) = assertFalse(
+            setup.detector.recordParkedAnchor(parkedSample(soc = soc, mileage = mileage), now = now)
+        )
+        tick(60, 2100.0, 13_000L)
+        tick(60, 2100.0, 16_000L)
+        tick(48, 2120.0, 19_000L)
+        tick(48, 2120.0, 22_000L)
+        tick(48, 2120.0, 25_000L)
+
+        val result = setup.detector.runCatchUp(now = 8L * 3_600_000L)
+
+        assertEquals(CatchUpOutcome.SESSION_CREATED, result.outcome)
+        val charge = setup.chargeDao.inserted.single()
+        assertEquals(48, charge.socStart)
+        assertEquals(90, charge.socEnd)
+        assertEquals(2120f, result.anchorMileageKm!!, 0.01f)
     }
 
     @Test

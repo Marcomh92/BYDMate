@@ -14,7 +14,106 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/** [FakeSettingsDao] that counts DAO traffic and can be told to fail the anchor write. */
+internal class CountingSettingsDao(
+    private val inner: FakeSettingsDao = FakeSettingsDao()
+) : com.bydmate.app.data.local.dao.SettingsDao by inner {
+    val map get() = inner.map
+    var reads = 0
+    var writes = 0
+    var failWrites = false
+
+    override suspend fun get(key: String): String? {
+        reads++
+        return inner.get(key)
+    }
+
+    override suspend fun getMany(keys: List<String>): List<SettingEntity> {
+        reads++
+        return inner.getMany(keys)
+    }
+
+    override suspend fun set(setting: SettingEntity) {
+        writes++
+        check(!failWrites) { "disk full" }
+        inner.set(setting)
+    }
+
+    override suspend fun setAll(settings: List<SettingEntity>) {
+        writes++
+        check(!failWrites) { "disk full" }
+        inner.setAll(settings)
+    }
+
+    fun resetCounts() {
+        reads = 0
+        writes = 0
+    }
+}
+
 class ChargingStateStoreTest {
+
+    private val storedAnchor = mapOf(
+        SettingsRepository.KEY_CHARGING_BASELINE_SOC to "80",
+        SettingsRepository.KEY_LAST_MILEAGE_KM to "100.0",
+        SettingsRepository.KEY_LAST_CAPACITY_KWH to "5.0",
+        SettingsRepository.KEY_LAST_STATE_TS to "1000",
+    )
+
+    private fun countingStore(): Pair<ChargingStateStore, CountingSettingsDao> {
+        val dao = CountingSettingsDao(FakeSettingsDao(storedAnchor))
+        return ChargingStateStore(SettingsRepository(dao, mockk(relaxed = true))) to dao
+    }
+
+    @Test
+    fun `only the first load reads the database`() = runTest {
+        val (s, dao) = countingStore()
+        val first = s.load()
+        assertEquals(ChargingStateStore.State(80, 100f, 5f, 1000L), first)
+        dao.resetCounts()
+
+        assertEquals(first, s.load())
+        assertEquals(first, s.load())
+        assertEquals(0, dao.reads)
+    }
+
+    @Test
+    fun `every save writes and the next load returns it without a read`() = runTest {
+        val (s, dao) = countingStore()
+        s.load()
+        dao.resetCounts()
+
+        s.save(socPercent = 70, mileageKm = 120f, capacityKwh = null, ts = 2000L)
+        s.save(socPercent = 70, mileageKm = 120f, capacityKwh = null, ts = 2000L)
+
+        assertEquals(2, dao.writes)
+        assertEquals(ChargingStateStore.State(70, 120f, null, 2000L), s.load())
+        assertEquals(0, dao.reads)
+    }
+
+    @Test
+    fun `save with null soc after a load keeps the stored soc in the next load`() = runTest {
+        val (s, _) = countingStore()
+        s.load()
+
+        s.save(socPercent = null, mileageKm = 120f, capacityKwh = null, ts = 2000L)
+
+        assertEquals(ChargingStateStore.State(80, 120f, null, 2000L), s.load())
+    }
+
+    @Test
+    fun `a failed write makes the next load re-read the database`() = runTest {
+        val (s, dao) = countingStore()
+        val stored = s.load()
+        dao.failWrites = true
+
+        val failure = runCatching { s.save(socPercent = 10, mileageKm = 999f, capacityKwh = null, ts = 9000L) }
+        dao.resetCounts()
+
+        assertTrue(failure.isFailure)
+        assertEquals(stored, s.load())
+        assertTrue("expected a database re-read", dao.reads > 0)
+    }
 
     private fun store(initial: Map<String, String> = emptyMap()): ChargingStateStore {
         val dao = FakeSettingsDao(initial)
