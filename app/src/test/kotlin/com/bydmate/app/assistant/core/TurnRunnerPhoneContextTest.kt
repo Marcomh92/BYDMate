@@ -73,6 +73,7 @@ class TurnRunnerPhoneContextTest {
                 every { this@mockk.posted } returns this@Fixture.posted
                 every { removed } returns MutableSharedFlow<PhoneMessagesRemoved>()
                 every { activeThreads } returns MutableSharedFlow<List<PhoneMessageThread>>()
+                every { sessionReady } returns MutableSharedFlow<Unit>()
             }
             inbox = MessagesService(
                 settings = settings,

@@ -2,6 +2,8 @@ package com.bydmate.app.ui.assistant.strip
 
 import androidx.compose.ui.graphics.ImageBitmap
 import com.bydmate.app.assistant.core.VisibleStripKind
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.assistant.stage.CardCountdown
 
 /**
@@ -23,8 +25,13 @@ import com.bydmate.app.assistant.stage.CardCountdown
  *   countdown. [CardCountdown.remainingMs] is the remaining time when the view was built (the
  *   presentation starts at full count): the ring drains it against [startedAtMs].
  * @property presentationId Increments whenever a new notification (re)appears; keys the ring ticker.
- * @property startedAtMs Monotonic time of the presentation (`SystemClock.elapsedRealtime` in
- *   production); anchors the ring phase and the countdown so a late window attach cannot delay it.
+ * @property startedAtMs Monotonic time the countdown started (`SystemClock.elapsedRealtime` in
+ *   production), at the presentation or when the mute panel extended it; anchors the ring phase
+ *   and the countdown so a late window attach cannot delay it.
+ * @property hasMute True when the strip offers the mute control.
+ * @property mutePanel The side chosen on the open mute panel; null while the panel is closed.
+ * @property text Message text drawn under the sender, or null. It is held while the panel is
+ *   open, so a newer message cannot move the panel's targets.
  */
 internal data class StripView(
     val kind: VisibleStripKind,
@@ -40,6 +47,9 @@ internal data class StripView(
     val presentationId: Long,
     val startedAtMs: Long,
     val icon: ImageBitmap? = null,
+    val hasMute: Boolean = false,
+    val mutePanel: MuteScope? = null,
+    val text: StripText? = null,
 ) {
     /** True when the shown action (Play or Call back) accepts a tap. */
     val actionEnabled: Boolean get() = hasCallBack || playEnabled
@@ -55,6 +65,18 @@ internal interface StripTapListener {
 
     /** ✕ (or the close ring) was tapped. */
     fun onCloseTapped()
+
+    // The mute taps name the presentationId they were drawn for, so that a tap on a notification
+    // that was replaced meanwhile is ignored.
+
+    /** A mute was chosen: the split button's main part or a duration tile. */
+    fun onMuteTapped(presentationId: Long, scope: MuteScope, duration: MuteDuration)
+
+    /** The split button's arrow was tapped: opens or closes the mute panel. */
+    fun onMutePanelTapped(presentationId: Long)
+
+    /** A side of the panel's who switch was tapped. */
+    fun onMuteScopeTapped(presentationId: Long, scope: MuteScope)
 }
 
 /**

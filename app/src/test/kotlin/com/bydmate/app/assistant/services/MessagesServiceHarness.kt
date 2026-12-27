@@ -37,7 +37,11 @@ import com.bydmate.app.assistant.testkit.VirtualStageScheduler
 import com.bydmate.app.assistant.testkit.fakeTool
 import com.bydmate.app.assistant.voice.AssistantVoiceBridge
 import com.bydmate.app.data.repository.SettingsRepository
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.phonelink.LinkContentGate
+import com.bydmate.app.phonelink.LinkFailure
+import com.bydmate.app.phonelink.LinkStatus
 import com.bydmate.app.phonelink.LinkMessagesSource
 import com.bydmate.app.phonelink.LinkResult
 import com.bydmate.app.phonelink.PhoneMedia
@@ -138,13 +142,29 @@ abstract class MessagesServiceHarness {
 
     /** Exceptions that reached the service scope without being handled: a crash on the car. */
     protected val crashes: MutableList<Throwable> = Collections.synchronizedList(mutableListOf())
-    protected val scope = CoroutineScope(
+    protected var scope = newScope()
+        private set
+
+    private fun newScope() = CoroutineScope(
         SupervisorJob() + UnconfinedTestDispatcher(testScheduler) +
             CoroutineExceptionHandler { _: CoroutineContext, error: Throwable -> crashes += error },
     )
     protected val postedFlow = MutableSharedFlow<PhoneMessageThread>(extraBufferCapacity = 64)
     protected val removedFlow = MutableSharedFlow<PhoneMessagesRemoved>(extraBufferCapacity = 64)
     protected val activeFlow = MutableSharedFlow<List<PhoneMessageThread>>(extraBufferCapacity = 64)
+
+    protected val readyFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+
+    // --- The phone as the catch-up sees it ---
+
+    /** Threads whose notification still shows on the phone: what `messages.active` answers from. */
+    protected val phoneShows: MutableList<PhoneMessageThread> = Collections.synchronizedList(mutableListOf())
+
+    /** The `max_age_min` of each `messages.active` request of the service. */
+    protected val activeRequests: MutableList<Int> = Collections.synchronizedList(mutableListOf())
+    protected var phoneAnswers = true
+    protected var carOff = false
+    protected lateinit var mutes: MessageMutes
 
     protected val specs: MutableList<StripSpec> = Collections.synchronizedList(mutableListOf())
     protected val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
@@ -203,6 +223,18 @@ abstract class MessagesServiceHarness {
         // Spoken output is off by default; the read-outs and questions need it on.
         prefs = FakeSharedPreferences().seed(SettingsRepository.KEY_TTS_ENABLED, true)
         settings = AssistantSettings(prefs).also { it.setVoiceLanguage(VoiceLanguage.EN) }
+        boot()
+    }
+
+    /** BYDMate restarts: everything is built anew over the same preferences and the same phone. */
+    protected fun restart() {
+        scope.cancel()
+        scope = newScope()
+        answers = null
+        boot()
+    }
+
+    private fun boot() {
         speech = ReadOutSpeech()
         cards = FakeCardSurface()
         transcript = RecordingTranscript()
@@ -284,6 +316,18 @@ abstract class MessagesServiceHarness {
             every { posted } returns postedFlow
             every { removed } returns removedFlow
             every { activeThreads } returns activeFlow
+            every { sessionReady } returns readyFlow
+            coEvery { active(any()) } answers {
+                val maxAgeMin = firstArg<Int>()
+                activeRequests += maxAgeMin
+                if (!phoneAnswers) {
+                    LinkResult.Err(LinkFailure(LinkStatus.PHONE_UNAVAILABLE))
+                } else {
+                    // LP.9: a thread counts by its newest message and comes with all it shows.
+                    val oldest = wallNow - maxAgeMin * 60_000L
+                    LinkResult.Ok(phoneShows.toList().filter { thread -> thread.messages.any { it.tsMs >= oldest } })
+                }
+            }
             coEvery { markRead(any()) } answers {
                 markReadCalls += firstArg<String>()
                 LinkResult.Ok(Unit)
@@ -297,7 +341,7 @@ abstract class MessagesServiceHarness {
             every { show(any()) } answers { specs += firstArg<StripSpec>() }
             every { hideMessageRef(any()) } answers { hiddenRefs += firstArg<String>() }
             every { hideMessageStrips() } returns Unit
-            every { isCarOff() } returns false
+            every { isCarOff() } answers { carOff }
             // No chime by default, so that the offer question follows the strip at once.
             every { willChime(any()) } returns false
         }
@@ -307,6 +351,9 @@ abstract class MessagesServiceHarness {
                 eventOrigins += firstArg<ConversationEvent>().origin
             }
         }
+        val phoneTime = FakePhoneTimeSource({ wallNow }, { java.time.ZoneId.systemDefault() })
+        // With a clock, as the app provides it.
+        mutes = MessageMutes(settings, phoneTime, scope)
         return MessagesService(
             settings = settings,
             linkMessages = linkMessages,
@@ -316,7 +363,8 @@ abstract class MessagesServiceHarness {
             engine = Provider { events },
             initiatives = Provider { initiatives },
             scope = scope,
-            phoneTime = FakePhoneTimeSource({ wallNow }, { java.time.ZoneId.systemDefault() }),
+            phoneTime = phoneTime,
+            mutes = mutes,
             registerAnswers = { answers = it },
             // As the voice bridge does it: stop the question and close its window.
             withdrawQuestion = {
@@ -351,6 +399,13 @@ abstract class MessagesServiceHarness {
 
     protected fun tick() {
         runBlocking { initiatives.tick() }
+    }
+
+    /** Time passes with nothing happening (deep sleep): the clocks jump, then a minute ticks by. */
+    protected fun sleep(ms: Long) {
+        mono.advance(ms)
+        wallNow += ms
+        advance(MUTE_RECHECK_MS)
     }
 
     /** Past every hold tail (voice 2 s, call 3 s), several ticks. */
@@ -397,6 +452,9 @@ abstract class MessagesServiceHarness {
         tick()
         return true
     }
+
+    /** The bridge took a yes; running the result carries it out, so a test can act in between. */
+    protected fun claimYes(): (() -> Unit)? = answers?.claimAnswer(true)
 
     /** The driver speaks over the running speech: the bridge stops it as a barge-in. */
     protected fun bargeIn() {
@@ -461,6 +519,26 @@ abstract class MessagesServiceHarness {
         tick()
     }
 
+    /** A session's first exchange passed its backlog step. */
+    protected fun sessionReady() {
+        check(readyFlow.tryEmit(Unit)) { "ready buffer full" }
+        tick()
+    }
+
+    /** A new message: it shows on the phone and is pushed to the car. */
+    protected fun arrive(thread: PhoneMessageThread) {
+        val earlier = phoneShows.firstOrNull { it.threadId == thread.threadId }?.messages.orEmpty()
+        phoneShows.removeAll { it.threadId == thread.threadId }
+        phoneShows += thread.copy(messages = earlier + thread.messages)
+        post(thread)
+    }
+
+    /** The driver picks a duration on the strip [spec]. */
+    protected fun muteOnStrip(spec: StripSpec, scope: MuteScope, duration: MuteDuration) {
+        checkNotNull(spec.onMute) { "the strip has no mute control" }.invoke(scope, duration)
+        tick()
+    }
+
     // --- What happened ---
 
     protected fun listed() = service.list(EntityStore(), turnId = 1L)
@@ -488,6 +566,8 @@ abstract class MessagesServiceHarness {
         const val BASE_MS: Long = 1_785_000_000_000L
         const val TICK_MS = 500L
         const val SETTLE_MS = 3_500L
+        const val MUTE_RECHECK_MS = 61_000L
+        const val HOUR_MS = 3_600_000L
         const val IDLE_ROUND_MS = 10_000L
         const val IDLE_ROUNDS = 8
         const val NOTE_PREFIX = "the app asked"

@@ -21,6 +21,9 @@ import com.bydmate.app.assistant.entities.Provenance
 import com.bydmate.app.assistant.initiative.InitiativeEngine
 import com.bydmate.app.assistant.ports.MessageAnswerPort
 import com.bydmate.app.assistant.ports.MessagesPort
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteKind
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.ports.ReplyTarget
 import com.bydmate.app.assistant.ports.ThreadMessageLine
@@ -31,6 +34,7 @@ import com.bydmate.app.phonelink.LinkContentHolder
 import com.bydmate.app.phonelink.LinkMessagesSource
 import com.bydmate.app.phonelink.LinkResult
 import com.bydmate.app.phonelink.PhoneMedia
+import com.bydmate.app.phonelink.PhoneMessage
 import com.bydmate.app.phonelink.PhoneMessageSender
 import com.bydmate.app.phonelink.PhoneMessageThread
 import com.bydmate.app.phonelink.PhoneMessagesRemoved
@@ -45,7 +49,10 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Provider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Inbox state of one message thread (Section 4.6.2). */
 enum class ThreadState(val wire: String) {
@@ -76,6 +83,10 @@ enum class ThreadState(val wire: String) {
  * one chat at a time. While a chat has the floor, [unread] and the new-message events hold the
  * other chats back (Q-13); [list] always shows all.
  *
+ * Messages of a muted chat are held: stored and listable, but not announced and not in [unread]
+ * (M-1). When a mute ends with catch-up on, `messages.active` brings back what still shows on the
+ * phone (M-8).
+ *
  * @param registerAnswers hands the voice layer the taker of yes/no answers, before the first
  *   question is asked.
  * @param withdrawQuestion stops a spoken question whose offer is gone and closes its window.
@@ -99,6 +110,8 @@ class MessagesService internal constructor(
      * messages as allowed for direct test calls; Hilt always injects the singleton.
      */
     private val phoneContent: PhoneContentAccess? = null,
+    /** The driver's mutes; Hilt injects the singleton the settings screen changes. */
+    private val mutes: MessageMutes = MessageMutes(settings, phoneTime),
     registerAnswers: (MessageAnswerPort) -> Unit = {},
     withdrawQuestion: () -> Unit = {},
     elapsedMs: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
@@ -119,6 +132,18 @@ class MessagesService internal constructor(
     private val seenKeys = HashSet<MessageKey>()
     private val markedReadByUs = HashMap<String, Set<String>>()
     private val repliedByUs = HashMap<String, Set<String>>()
+
+    /**
+     * What happened to messages, kept through content clearing. Heard (played, dismissed or seen)
+     * ones are never new again; announced ones (a strip showed them) are not repeated by a
+     * catch-up; held ones are owed by a mute.
+     */
+    private val heardMarks = HashSet<MessageMark>()
+    private val announcedMarks = HashSet<MessageMark>()
+    private val heldMarks = HashSet<MessageMark>()
+    private var appliedMuteIds: Set<String> = emptySet()
+    private var earlier: EarlierPresentation? = null
+    private val catchUpMutex = Mutex()
 
     /** Content dropped for its age and not reported to the queue yet. */
     private val expired = ArrayList<Expired>()
@@ -143,8 +168,9 @@ class MessagesService internal constructor(
     )
 
     /**
-     * Starts collecting `messages.posted`, `messages.removed` and `messages.active` and registers
-     * for AV-16 clearing. Idempotent; without a [scope] only the clearing registration is made.
+     * Starts collecting `messages.posted`, `messages.removed`, `messages.active`, the session
+     * signal and the mutes, and registers for AV-16 clearing. Idempotent; without a [scope] only
+     * the clearing registration is made.
      */
     fun start() {
         synchronized(startLock) {
@@ -162,11 +188,20 @@ class MessagesService internal constructor(
         background.launch {
             linkMessages.activeThreads.collect { threads -> safely { onActive(threads) } }
         }
+        background.launch {
+            linkMessages.sessionReady.collect { launch { catchUp() } }
+        }
+        background.launch {
+            mutes.active.collect {
+                safely(::onMutesChanged)
+                launch { catchUp() }
+            }
+        }
     }
 
     /**
-     * Returns the unplayed, undismissed threads for `<context unread>`, oldest chats first
-     * (MSG-17); while a chat has the floor only that one (Q-13). Keep-unread expiry is judged on
+     * Returns the unplayed, undismissed, unmuted threads for `<context unread>`, oldest chats
+     * first (MSG-17, M-1); while a chat has the floor only that one (Q-13). Keep-unread expiry is judged on
      * the phone clock, not on [nowMs], so a caller with a wrong clock can never delete the inbox
      * (D-4).
      */
@@ -178,9 +213,11 @@ class MessagesService internal constructor(
         val threads = synchronized(lock) {
             pruneExpiredLocked(phoneTime.phoneNowMs())
             if (!allowsMessages()) return@synchronized emptyList()
+            settleSeenLocked()
             threadsByRef.values
                 .filter { it.state == ThreadState.NEW || it.state == ThreadState.NOTIFIED }
                 .filter { onlyRef == null || it.ref.value == onlyRef }
+                .filterNot { mutes.isMuted(identityLocked(it)) }
                 .sortedWith(compareBy<InboxThread> { it.lastAtMs }.thenBy { it.ref.value })
                 .map { snapshotLocked(it, includeMessages = false, turnId = 0L) }
         }
@@ -288,7 +325,7 @@ class MessagesService internal constructor(
         val first = synchronized(lock) {
             pruneExpiredLocked(phoneTime.phoneNowMs())
             val rec = threadsByRef[ref] ?: return@synchronized null
-            rec.messages.forEach { it.played = true }
+            rec.messages.forEach(::playLocked)
             val changed = rec.state != ThreadState.DISMISSED
             if (rec.state != ThreadState.REPLIED) rec.state = ThreadState.DISMISSED
             changed
@@ -312,7 +349,7 @@ class MessagesService internal constructor(
             val rec = threadsByRef[ref] ?: return@synchronized null
             rec.messages
                 .filter { rec.presentedSeq == 0L || it.seq <= rec.presentedSeq }
-                .forEach { it.played = true }
+                .forEach(::playLocked)
             repliedByUs[rec.threadId] = rec.messages.filter { it.played }.map { it.id }.toSet()
             val answered = allPlayedLocked(rec)
             if (answered) rec.state = ThreadState.REPLIED
@@ -338,6 +375,7 @@ class MessagesService internal constructor(
             repliedByUs.clear()
             expired.clear()
             waitingForFloor.clear()
+            earlier = null
         }
         hideAllMessageStrips()
         runCatching { exchange.onCleared() }
@@ -355,13 +393,16 @@ class MessagesService internal constructor(
     /** True while the car is off (D-10): no strip, chime, event or ingestion until the next start. */
     private fun isCarOff(): Boolean = runCatching { notifier.isCarOff() }.getOrDefault(false)
 
-    /** Drops messages and de-duplication keys older than [maxAgeMs] (two hours). */
+    /**
+     * Drops messages received more than [maxAgeMs] (two hours) ago, with their de-duplication
+     * keys. A message a catch-up delivered counts from that delivery.
+     */
     override fun pruneLinkContent(nowWallMs: Long, maxAgeMs: Long) {
         synchronized(lock) {
             val iterator = threadsByRef.values.iterator()
             while (iterator.hasNext()) {
                 val rec = iterator.next()
-                val removed = rec.messages.filter { nowWallMs - it.tsMs > maxAgeMs }
+                val removed = rec.messages.filter { nowWallMs - it.receivedMs > maxAgeMs }
                 if (removed.isNotEmpty()) {
                     rec.messages.removeAll(removed.toSet())
                     removed.forEach { seenKeys.remove(it.key) }
@@ -375,7 +416,11 @@ class MessagesService internal constructor(
                     if (removed.isNotEmpty()) expired.add(Expired(rec.ref, removed.map { it.id }))
                 }
             }
-            seenKeys.removeIf { key -> nowWallMs - key.tsMs > maxAgeMs }
+            val stored = threadsByRef.values.flatMap { rec -> rec.messages.map { it.key } }.toSet()
+            seenKeys.removeIf { key -> nowWallMs - key.tsMs > maxAgeMs && key !in stored }
+            listOf(heardMarks, announcedMarks, heldMarks).forEach { marks ->
+                marks.removeIf { nowWallMs - it.tsMs > MARK_KEEP_MS }
+            }
         }
         reportExpired()
     }
@@ -395,6 +440,7 @@ class MessagesService internal constructor(
         if (!allowsMessages()) return
         // Messages that arrive while the car is off wait for the next start as earlier messages.
         if (isCarOff()) return
+        mutes.refresh()
         val lastOff = settings.lastOffPhoneMs()
         val batch = synchronized(lock) { ingestLocked(thread, lastOff, backlog = false) } ?: return
         notifyNew(batch)
@@ -403,28 +449,22 @@ class MessagesService internal constructor(
     private fun onActive(threads: List<PhoneMessageThread>) {
         if (!allowsMessages() || isCarOff()) return
         if (settings.messagesBacklogMin() <= 0) return
+        mutes.refresh()
         val lastOff = settings.lastOffPhoneMs()
-        val result = synchronized(lock) {
-            var total = 0
-            val senders = LinkedHashSet<String>()
-            val modelSenders = LinkedHashSet<String>()
-            val refs = LinkedHashSet<EntityRef>()
-            val texts = ArrayList<String>()
-            var latestMs = 0L
-            for (thread in threads) {
-                val batch = backlogBatchLocked(thread, lastOff) ?: continue
-                total += batch.messageCount
-                senders += batch.sender.ifBlank { "?" }
-                modelSenders += modelName(batch).ifBlank { "?" }
-                refs += batch.ref
-                texts += batch.texts
-                latestMs = maxOf(latestMs, batch.lastAtMs)
-            }
-            BacklogBatch(total, senders.toList(), modelSenders.toList(), refs.toList(), texts, latestMs)
-        }
-        if (result.count <= 0) return
-        notifyBacklog(result)
+        val batches = synchronized(lock) { threads.mapNotNull { backlogBatchLocked(it, lastOff) } }
+        if (batches.isEmpty()) return
+        presentEarlier(batches, isCatchUp = false)
     }
+
+    private fun summaryOf(batches: List<NewMessageBatch>): BacklogBatch = BacklogBatch(
+        count = batches.sumOf { it.messageCount },
+        senders = batches.map { it.sender.ifBlank { "?" } }.distinct(),
+        modelSenders = batches.map { modelName(it).ifBlank { "?" } }.distinct(),
+        refs = batches.map { it.ref }.distinct(),
+        texts = batches.flatMap { it.texts },
+        messageIds = batches.flatMap { it.messageIds }.toSet(),
+        latestMs = batches.maxOfOrNull { it.lastAtMs } ?: 0L,
+    )
 
     /** Ingests one backlog thread; a group set to ignore is only recorded as an event. */
     private fun backlogBatchLocked(thread: PhoneMessageThread, lastOff: Long?): NewMessageBatch? {
@@ -442,7 +482,10 @@ class MessagesService internal constructor(
         backlog: Boolean,
     ): NewMessageBatch? {
         val rec = threadForLocked(thread)
+        val before = rec.messages.size
         val eligible = storeMessagesLocked(thread, rec, lastOff)
+        // Held messages stay unread, so that the driver can still ask for them (M-1).
+        if (rec.messages.drop(before).any { !it.played }) rec.state = ThreadState.NOTIFIED
         // What our own mark_read or reply covered is kept: a message that arrives before the echo
         // stays unread, also if the phone marked it read with the others. Better heard twice.
         if (eligible.isNotEmpty()) {
@@ -469,37 +512,104 @@ class MessagesService internal constructor(
         return created
     }
 
+    /** Stores the messages of [thread] not seen before and returns those to announce. */
     private fun storeMessagesLocked(
         thread: PhoneMessageThread,
         rec: InboxThread,
         lastOff: Long?,
-    ): List<StoredMessage> {
-        val eligible = ArrayList<StoredMessage>()
-        for (message in thread.messages.sortedBy { it.tsMs }) {
-            val key = MessageKey(thread.threadId, message.tsMs, message.text)
-            if (!seenKeys.add(key)) continue
-            val seenBeforeOff = lastOff != null && message.tsMs <= lastOff
-            // Keep the raw sender here for the strip and speech (they may show the full number);
-            // every model-facing view masks it through ContextSanitizer.name.
-            val from = ContextSanitizer.clean(
-                message.from.ifBlank { thread.sender?.name ?: thread.title },
-                ContextSanitizer.MAX_NAME_CHARS,
-            )
-            val stored = StoredMessage(
-                seq = seq.incrementAndGet(),
-                key = key,
-                tsMs = message.tsMs,
-                from = from,
-                text = message.text,
-                truncated = message.truncated,
-                media = message.media,
-                played = seenBeforeOff,
-            )
-            rec.messages.add(stored)
-            rec.lastAtMs = maxOf(rec.lastAtMs, message.tsMs)
-            if (!seenBeforeOff) eligible.add(stored)
+    ): List<StoredMessage> = thread.messages.sortedBy { it.tsMs }.mapNotNull { message ->
+        if (!seenKeys.add(keyOf(thread, message))) return@mapNotNull null
+        storeNewLocked(thread, rec, message, lastOff)
+    }
+
+    /**
+     * Stores a message the inbox doesn't hold and returns it when it is to be announced. One heard
+     * before, from before the last ignition-off, or from a mute that ended with catch-up off is
+     * stored as played; one of a muted chat is held. Both give null.
+     */
+    private fun storeNewLocked(
+        thread: PhoneMessageThread,
+        rec: InboxThread,
+        message: PhoneMessage,
+        lastOff: Long?,
+    ): StoredMessage? {
+        val stored = appendLocked(thread, rec, message)
+        val mark = markOf(stored.key)
+        val identity = identityLocked(rec)
+        val isSeenBeforeOff = lastOff != null && message.tsMs <= lastOff && mark !in heldMarks &&
+            !mutes.isOwed(identity, message.tsMs)
+        when {
+            mark in heardMarks || isSeenBeforeOff || mutes.isSettledSeen(identity, message.tsMs) ->
+                playLocked(stored)
+            mutes.isMuted(identity) -> holdLocked(stored)
+            else -> return stored
         }
-        return eligible
+        return null
+    }
+
+    private fun appendLocked(thread: PhoneMessageThread, rec: InboxThread, message: PhoneMessage): StoredMessage {
+        // Keep the raw sender here for the strip and speech (they may show the full number);
+        // every model-facing view masks it through ContextSanitizer.name.
+        val from = ContextSanitizer.clean(
+            message.from.ifBlank { thread.sender?.name ?: thread.title },
+            ContextSanitizer.MAX_NAME_CHARS,
+        )
+        val stored = StoredMessage(
+            seq = seq.incrementAndGet(),
+            key = keyOf(thread, message),
+            tsMs = message.tsMs,
+            from = from,
+            text = message.text,
+            truncated = message.truncated,
+            media = message.media,
+            played = false,
+        )
+        rec.messages.add(stored)
+        rec.lastAtMs = maxOf(rec.lastAtMs, message.tsMs)
+        return stored
+    }
+
+    private fun playLocked(message: StoredMessage) {
+        message.played = true
+        val mark = markOf(message.key)
+        heardMarks.add(mark)
+        heldMarks.remove(mark)
+    }
+
+    private fun holdLocked(message: StoredMessage) {
+        heldMarks.add(markOf(message.key))
+    }
+
+    /** A presentation takes over the message: no mute owes it any more. */
+    private fun releaseHoldLocked(message: StoredMessage) {
+        heldMarks.remove(markOf(message.key))
+    }
+
+    private fun keyOf(thread: PhoneMessageThread, message: PhoneMessage) =
+        MessageKey(thread.threadId, message.tsMs, message.text)
+
+    private fun markOf(key: MessageKey) = MessageMark(key.threadId, key.tsMs, key.text.hashCode())
+
+    /** A strip shows the unplayed messages [ids] of [ref]. */
+    private fun announceLocked(ref: EntityRef, ids: Set<String>) {
+        val rec = threadsByRef[ref] ?: return
+        rec.messages
+            .filter { !it.played && it.id in ids }
+            .forEach {
+                it.announced = true
+                announcedMarks.add(markOf(it.key))
+                releaseHoldLocked(it)
+            }
+    }
+
+    private fun identityLocked(rec: InboxThread): ChatIdentity {
+        val number = rec.senderNumber ?: rec.senderE164
+        return ChatIdentity(
+            threadId = rec.threadId,
+            isGroup = rec.group,
+            name = if (rec.group) rec.title else displaySenderLocked(rec),
+            numbers = listOfNotNull(number?.let { MuteNumber(it, rec.senderE164) }),
+        )
     }
 
     private fun newBatchLocked(rec: InboxThread, eligible: List<StoredMessage>): NewMessageBatch =
@@ -511,14 +621,239 @@ class MessagesService internal constructor(
             messageCount = eligible.size,
             lastAtMs = rec.lastAtMs,
             texts = eligible.map { it.text },
+            messageIds = eligible.map { it.id }.toSet(),
         )
 
     private fun notifyNew(batch: NewMessageBatch) {
         if (!allowsMessages() || isCarOff()) return
+        if (!synchronized(lock) { releaseForOfferLocked(batch.ref) }) return
         // "Ignore" keeps the group out of the queue: no strip, no question, no read-out.
         val isIgnored = batch.group && settings.messagesGroups() == MessagesGroups.IGNORE
         if (!isIgnored) exchange.onArrived(batch.ref.value)
         whenPresentable(batch.ref.value) { recordNewEvent(batch) }
+    }
+
+    /**
+     * Readies chat [ref] for an offer, which covers all its unplayed messages, also held ones.
+     * Returns false when a mute came in between: its unannounced messages are then held.
+     */
+    private fun releaseForOfferLocked(ref: EntityRef): Boolean {
+        val rec = threadsByRef[ref] ?: return true
+        val unplayed = rec.messages.filterNot { it.played }
+        if (mutes.isMuted(identityLocked(rec))) {
+            unplayed.filterNot { it.announced }.forEach(::holdLocked)
+            return false
+        }
+        unplayed.forEach(::releaseHoldLocked)
+        return true
+    }
+
+    /** Takes what a new mute covers off the screen and out of the queue, and settles ended ones. */
+    private fun onMutesChanged() {
+        synchronized(lock) { settleSeenLocked() }
+        applyNewMutes()
+    }
+
+    /** Marks as played what fell in a mute that ended with catch-up off (M-8). */
+    private fun settleSeenLocked() {
+        for (rec in threadsByRef.values) {
+            val identity = identityLocked(rec)
+            val seen = rec.messages.filter { !it.played && mutes.isSettledSeen(identity, it.tsMs) }
+            if (seen.isEmpty()) continue
+            seen.forEach(::playLocked)
+            advancePlayedStateLocked(rec)
+        }
+    }
+
+    /**
+     * Holds the unannounced messages of newly muted chats, moves the mute's window back to them
+     * and removes those chats from the queue (M-1, M-6). Each mute is applied once, so that a
+     * later change leaves a read-out the driver asked of a muted chat alone.
+     */
+    private fun applyNewMutes() {
+        var isEveryone = false
+        val waitingSince = HashMap<String, Long>()
+        val muted = synchronized(lock) {
+            val current = mutes.active.value
+            val added = current.filter { it.id !in appliedMuteIds }
+            appliedMuteIds = current.map { it.id }.toSet()
+            if (added.isEmpty()) return
+            isEveryone = added.any { it.kind == MuteKind.EVERYONE }
+            val addedIds = added.map { it.id }.toSet()
+            val records = threadsByRef.values.filter { mutes.isMuted(identityLocked(it), addedIds) }
+            records.forEach { rec -> rec.messages.filter { !it.played && !it.announced }.forEach(::holdLocked) }
+            for (id in addedIds) {
+                val otherIds = current.map { it.id }.toSet() - id
+                val waiting = records.filter {
+                    val identity = identityLocked(it)
+                    mutes.isMuted(identity, setOf(id)) && !mutes.isMuted(identity, otherIds)
+                }
+                waitingSinceLocked(waiting)?.let { waitingSince[id] = it }
+            }
+            val refs = records.map { it.ref }
+            val keys = refs.map { it.value }.toSet()
+            waitingForFloor.removeAll { it.first in keys || (isEveryone && it.first == null) }
+            refs
+        }
+        waitingSince.forEach { (id, sinceMs) -> mutes.coverSince(id, sinceMs) }
+        if (isEveryone) hideAllMessageStrips() else muted.forEach(::hideMessageStrip)
+        exchange.withdraw(muted.map { it.value })
+    }
+
+    private fun muteFromStrip(ref: EntityRef, muteScope: MuteScope, duration: MuteDuration) {
+        if (!allowsMessages()) return
+        mutes.refresh()
+        when (muteScope) {
+            MuteScope.EVERYONE -> {
+                val waitingSinceMs = synchronized(lock) { oldestWaitingLocked(except = ref) }
+                mutes.muteEveryone(duration, waitingSinceMs)
+            }
+            MuteScope.CHAT -> {
+                val identity = synchronized(lock) { threadsByRef[ref]?.let(::identityLocked) } ?: return
+                mutes.muteChat(identity, duration)
+            }
+        }
+        // The strip's own chat was seen, so it counts as dismissed (M-6).
+        markDismissed(ref)
+        applyNewMutes()
+    }
+
+    /** [waitingSinceLocked] of the other chats that no mute covers yet. */
+    private fun oldestWaitingLocked(except: EntityRef): Long? =
+        waitingSinceLocked(threadsByRef.values.filter { it.ref != except && !mutes.isMuted(identityLocked(it)) })
+
+    /** The time of the oldest message of [chats] still waiting to be announced, or null. */
+    private fun waitingSinceLocked(chats: List<InboxThread>): Long? {
+        val isGroupIgnored = settings.messagesGroups() == MessagesGroups.IGNORE
+        return chats
+            .filter { it.state == ThreadState.NEW || it.state == ThreadState.NOTIFIED }
+            .filterNot { it.group && isGroupIgnored }
+            .flatMap { rec -> rec.messages.filter { !it.played && !it.announced } }
+            .minOfOrNull { it.tsMs }
+    }
+
+    /**
+     * Delivers what arrived during ended mutes and still shows on the phone (M-8). Stays due when
+     * the car is off or the phone doesn't answer; it is tried a few times, and again with the next
+     * session (M-9).
+     */
+    private suspend fun catchUp() {
+        repeat(CATCH_UP_ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(CATCH_UP_RETRY_MS)
+            if (tryCatchUp()) return
+        }
+    }
+
+    /** Returns false when the phone didn't answer, so that asking again can help. */
+    @Suppress("TooGenericExceptionCaught") // link boundary: a failed request only keeps the delivery due
+    private suspend fun tryCatchUp(): Boolean = catchUpMutex.withLock {
+        mutes.refresh()
+        val due = mutes.dueDelivery() ?: return@withLock true
+        if (!allowsMessages() || isCarOff()) return@withLock true
+        val askedAtMs = phoneTime.phoneNowMs()
+        // A held message can be older than its mute (pushed late), and `messages.active` counts a
+        // chat by the age of its newest message.
+        val oldestHeldMs = synchronized(lock) { heldMarks.minOfOrNull { it.tsMs } }
+        val sinceMs = minOf(due.sinceMs, oldestHeldMs ?: due.sinceMs)
+        val ageMin = ((askedAtMs - sinceMs + MINUTE_MS - 1) / MINUTE_MS).coerceIn(1L, MAX_CATCH_UP_MIN)
+        val result = try {
+            linkMessages.active(ageMin.toInt())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "catch-up failed: ${error.javaClass.simpleName}")
+            return@withLock false
+        }
+        if (result !is LinkResult.Ok) return@withLock false
+        safely { deliver(result.value, due.muteIds, askedAtMs) }
+        true
+    }
+
+    /**
+     * Takes in everything the catch-up returned, since the phone doesn't push it again, and
+     * presents what the ended mutes owe together with recent messages the car had not seen.
+     */
+    private fun deliver(threads: List<PhoneMessageThread>, muteIds: Set<String>, askedAtMs: Long) {
+        if (!allowsMessages() || isCarOff()) return
+        val lastOff = settings.lastOffPhoneMs()
+        val backlogMs = settings.messagesBacklogMin() * MINUTE_MS
+        val recentSinceMs = minOf(askedAtMs - AROUND_REQUEST_MS, phoneTime.phoneNowMs() - backlogMs)
+        val batches = synchronized(lock) {
+            threads.mapNotNull { catchUpBatchLocked(it, muteIds, lastOff, recentSinceMs) }
+        }
+        mutes.markDelivered(muteIds)
+        val (ignored, presented) = batches.partition {
+            it.group && settings.messagesGroups() == MessagesGroups.IGNORE
+        }
+        ignored.forEach(::notifyNew)
+        if (presented.isNotEmpty()) presentEarlier(presented, isCatchUp = true)
+    }
+
+    /**
+     * Stores what [thread] holds that the inbox lacks, under the normal rules, and returns the
+     * messages to present, or null when there are none. What this stores or presents is kept from
+     * now on, or the keep time would drop an old message at once.
+     */
+    private fun catchUpBatchLocked(
+        thread: PhoneMessageThread,
+        muteIds: Set<String>,
+        lastOff: Long?,
+        recentSinceMs: Long,
+    ): NewMessageBatch? {
+        val rec = threadForLocked(thread)
+        val before = rec.messages.toSet()
+        val eligible = thread.messages.sortedBy { it.tsMs }.mapNotNull {
+            catchUpMessageLocked(thread, rec, it, muteIds, lastOff, recentSinceMs)
+        }
+        if (rec.messages.isEmpty()) {
+            threadsByRef.remove(rec.ref)
+            return null
+        }
+        val kept = (rec.messages.filter { it !in before } + eligible).filterNot { it.played }
+        if (kept.isEmpty()) {
+            advancePlayedStateLocked(rec)
+            return null
+        }
+        val now = phoneTime.phoneNowMs()
+        rec.keptFromMs = now
+        kept.forEach { it.receivedMs = now }
+        rec.messages.sortBy { it.tsMs }
+        rec.state = ThreadState.NOTIFIED
+        if (eligible.isEmpty()) return null
+        eligible.forEach(::releaseHoldLocked)
+        return newBatchLocked(rec, eligible)
+    }
+
+    /**
+     * Returns the stored message when the catch-up is to present it: owed by one of [muteIds], or
+     * not seen before and from [recentSinceMs] on; never one that a strip already showed.
+     */
+    @Suppress("LongParameterList", "ReturnCount") // the facts of one delivery; guard clauses
+    private fun catchUpMessageLocked(
+        thread: PhoneMessageThread,
+        rec: InboxThread,
+        message: PhoneMessage,
+        muteIds: Set<String>,
+        lastOff: Long?,
+        recentSinceMs: Long,
+    ): StoredMessage? {
+        val key = keyOf(thread, message)
+        val mark = markOf(key)
+        val wasHeld = mark in heldMarks
+        val isUnseen = seenKeys.add(key)
+        if (!isUnseen && !wasHeld) return null
+        val existing = rec.messages.firstOrNull { it.key == key }
+        val stored = if (existing == null) {
+            storeNewLocked(thread, rec, message, lastOff)
+        } else {
+            existing.takeUnless { it.played || mutes.isMuted(identityLocked(rec)) }
+        }
+        if (stored == null || mark in announcedMarks) return null
+        val identity = identityLocked(rec)
+        val isOwed = mutes.isOwed(identity, message.tsMs, muteIds) ||
+            (wasHeld && mutes.isCoveredBy(identity, muteIds))
+        val isRecent = isUnseen && message.tsMs >= recentSinceMs
+        return stored.takeIf { isOwed || isRecent }
     }
 
     /** Runs [action] now, or once [chatKey] has the floor or nobody has it (Q-13). */
@@ -567,8 +902,55 @@ class MessagesService internal constructor(
     private fun eventOrigin(base: String, line: String): ContentOrigin =
         if (line == base) ContentOrigin.PHONE else ContentOrigin.THIRD_PARTY
 
-    private fun notifyBacklog(batch: BacklogBatch) {
+    /**
+     * Presents earlier messages: the connect backlog or a catch-up. The two of one session end in
+     * one summary, whichever comes first; a catch-up of one chat on its own gets its normal strip
+     * and question.
+     */
+    private fun presentEarlier(batches: List<NewMessageBatch>, isCatchUp: Boolean) {
         if (!allowsMessages() || isCarOff()) return
+        val (presentation, open) = synchronized(lock) { nextEarlierLocked(batches, isCatchUp) }
+        if (isCatchUp && open.isEmpty() && batches.size == 1) {
+            notifyNew(batches.single())
+            return
+        }
+        recordBacklogEvent(summaryOf(batches))
+        val isAutoRead = settings.messagesAutoRead()
+        // The summary takes over from the strip and the offer of the chats it now covers.
+        if (open.isNotEmpty() && !isAutoRead) {
+            exchange.withdraw(open.map { it.ref.value })
+            if (exchange.floorChatKey == null) hideAllMessageStrips()
+        }
+        showSummary(presentation)
+        if (isAutoRead) batches.forEach { exchange.onArrived(it.ref.value) }
+    }
+
+    /**
+     * The presentation of [batches], with what it takes over from the other source's recent one,
+     * and those taken-over batches.
+     */
+    private fun nextEarlierLocked(
+        batches: List<NewMessageBatch>,
+        isCatchUp: Boolean,
+    ): Pair<EarlierPresentation, List<NewMessageBatch>> {
+        val now = phoneTime.phoneNowMs()
+        val other = earlier?.takeIf { it.isCatchUp != isCatchUp && now - it.atMs <= MERGE_EARLIER_MS }
+        val open = other?.let { stillOpenLocked(it.batches) }.orEmpty()
+        if (open.isNotEmpty()) other?.isSuperseded = true
+        val presentation = EarlierPresentation(isCatchUp, now, open + batches)
+        earlier = presentation
+        return presentation to open
+    }
+
+    /** What of an earlier presentation the driver has neither heard, dismissed nor muted. */
+    private fun stillOpenLocked(batches: List<NewMessageBatch>): List<NewMessageBatch> = batches.mapNotNull { batch ->
+        val rec = threadsByRef[batch.ref] ?: return@mapNotNull null
+        if (rec.state in HANDLED_STATES || mutes.isMuted(identityLocked(rec))) return@mapNotNull null
+        val ids = rec.messages.filter { it.id in batch.messageIds && !it.played }.map { it.id }.toSet()
+        batch.copy(messageCount = ids.size, messageIds = ids).takeIf { ids.isNotEmpty() }
+    }
+
+    private fun recordBacklogEvent(batch: BacklogBatch) {
         val modelSenders = batch.modelSenders.joinToString(",")
         val base = ConversationEvents.backlogMessages(batch.count, modelSenders)
         val line = when (settings.messagesAiText()) {
@@ -577,6 +959,11 @@ class MessagesService internal constructor(
         }
         val atMs = phoneTime.phoneNowMs()
         whenPresentable(null) { recordEvent(line, atMs, eventOrigin(base, line)) }
+    }
+
+    /** Shows the summary strip once the floor is free; its messages count as announced then. */
+    private fun showSummary(presentation: EarlierPresentation) {
+        val batch = summaryOf(presentation.batches)
         val spec = StripSpec.earlierMessages(
             settings = settings,
             sender = batch.senders.joinToString(", "),
@@ -584,12 +971,37 @@ class MessagesService internal constructor(
             count = batch.count,
             time = formatTime(batch.latestMs),
             ref = null,
-            onPlay = ({ playBacklog(batch.refs) }),
-            onDismiss = ({ batch.refs.forEach { dismiss(it) } }),
+            onPlay = ({
+                forgetEarlier(presentation)
+                playBacklog(batch.refs)
+            }),
+            onDismiss = ({
+                forgetEarlier(presentation)
+                batch.refs.forEach { dismiss(it) }
+            }),
             onExpire = ({}),
         )
-        whenPresentable(null) { notifier.show(spec) }
-        if (settings.messagesAutoRead()) batch.refs.forEach { exchange.onArrived(it.value) }
+        whenPresentable(null) {
+            // Chats muted while the summary waited for the floor don't bring it up any more.
+            if (presentation.isSuperseded || areAllMuted(batch.refs)) return@whenPresentable
+            synchronized(lock) { announceSummaryLocked(batch) }
+            notifier.show(spec)
+        }
+    }
+
+    private fun announceSummaryLocked(batch: BacklogBatch) {
+        batch.refs
+            .filter { ref -> threadsByRef[ref]?.let { mutes.isMuted(identityLocked(it)) } == false }
+            .forEach { announceLocked(it, batch.messageIds) }
+    }
+
+    /** The driver acted on the summary, so a later one doesn't take it in. */
+    private fun forgetEarlier(presentation: EarlierPresentation) {
+        synchronized(lock) { if (earlier === presentation) earlier = null }
+    }
+
+    private fun areAllMuted(refs: List<EntityRef>): Boolean = synchronized(lock) {
+        refs.all { ref -> threadsByRef[ref]?.let { mutes.isMuted(identityLocked(it)) } == true }
     }
 
     /** Play on the summary strip queues its chats in order, skipping handled ones (Q-12). */
@@ -627,7 +1039,7 @@ class MessagesService internal constructor(
     }
 
     private fun markPlayedLocked(rec: InboxThread, ids: Set<String>) {
-        rec.messages.filter { it.id in ids }.forEach { it.played = true }
+        rec.messages.filter { it.id in ids }.forEach(::playLocked)
     }
 
     private fun advancePlayedStateLocked(rec: InboxThread) {
@@ -693,7 +1105,8 @@ class MessagesService internal constructor(
         if (!outcome.isOwnEcho || outcome.messageIds.isNotEmpty()) {
             exchange.onRemoved(outcome.ref.value, queueReason(removed.reason), outcome.messageIds)
         }
-        outcome.applied?.let(::recordRemovedEvent)
+        // A muted chat gets no event line (M-1).
+        if (!areAllMuted(listOf(outcome.ref))) outcome.applied?.let(::recordRemovedEvent)
     }
 
     private fun recordRemovedEvent(removed: RemovedEvent) {
@@ -778,6 +1191,14 @@ class MessagesService internal constructor(
             return snapshot
         }
 
+        override fun onAnnounced(chatKey: String, messageIds: Set<String>) =
+            withThread(chatKey) { rec -> announceLocked(rec.ref, messageIds) }
+
+        override fun onMuteChosen(chatKey: String, scope: MuteScope, duration: MuteDuration) {
+            val ref = EntityRef.parseOrNull(chatKey) ?: return
+            muteFromStrip(ref, scope, duration)
+        }
+
         override fun onPresented(chatKey: String, messageIds: Set<String>) = withThread(chatKey) { rec ->
             val newest = rec.messages.filter { it.id in messageIds }.maxOfOrNull { it.seq } ?: return@withThread
             rec.presentedSeq = maxOf(rec.presentedSeq, newest)
@@ -834,6 +1255,7 @@ class MessagesService internal constructor(
         messages = rec.messages.map {
             ChatMessage(it.id, it.from, it.text, it.tsMs, it.truncated, it.media, it.played)
         },
+        isMuted = mutes.isMuted(identityLocked(rec)),
     )
 
     private fun applyMetaLocked(rec: InboxThread, thread: PhoneMessageThread) {
@@ -904,7 +1326,7 @@ class MessagesService internal constructor(
             val rec = iterator.next()
             // The ref stays mapped for the conversation: a thread that posts again after its
             // keep expiry reuses the same t<n>, so refs stay stable within the conversation.
-            if (nowMs - rec.lastAtMs <= keepMs) continue
+            if (nowMs - maxOf(rec.lastAtMs, rec.keptFromMs) <= keepMs) continue
             iterator.remove()
             expired.add(Expired(rec.ref, emptyList()))
         }
@@ -943,7 +1365,16 @@ class MessagesService internal constructor(
         var played: Boolean,
     ) {
         val id: String = "m$seq"
+
+        /** A strip showed it; an unannounced message of a chat muted now is held (M-6). */
+        var announced = false
+
+        /** What the two-hour clearing counts from. */
+        var receivedMs: Long = tsMs
     }
+
+    /** A message without its text, for what must outlive the inbox content. */
+    private data class MessageMark(val threadId: String, val tsMs: Long, val textHash: Int)
 
     private class InboxThread(val ref: EntityRef, val threadId: String) {
         var app: String = ""
@@ -959,6 +1390,9 @@ class MessagesService internal constructor(
         var state: ThreadState = ThreadState.NEW
         var lastAtMs: Long = 0L
 
+        /** When a catch-up last delivered into this chat; its keep time runs from then. */
+        var keptFromMs: Long = 0L
+
         /** [StoredMessage.seq] of the newest message a read-out started on; 0 before the first. */
         var presentedSeq: Long = 0L
     }
@@ -971,7 +1405,19 @@ class MessagesService internal constructor(
         val messageCount: Int,
         val lastAtMs: Long,
         val texts: List<String>,
+        val messageIds: Set<String>,
     )
+
+    /** One summary or single strip of earlier messages, at [atMs] on the phone clock. */
+    private class EarlierPresentation(
+        val isCatchUp: Boolean,
+        val atMs: Long,
+        val batches: List<NewMessageBatch>,
+    ) {
+        /** A later summary covers these chats, so this one is not shown any more. */
+        @Volatile
+        var isSuperseded = false
+    }
 
     private data class BacklogBatch(
         val count: Int,
@@ -980,6 +1426,7 @@ class MessagesService internal constructor(
         val modelSenders: List<String>,
         val refs: List<EntityRef>,
         val texts: List<String>,
+        val messageIds: Set<String>,
         val latestMs: Long,
     )
 
@@ -1007,6 +1454,19 @@ class MessagesService internal constructor(
         const val BACKEND = "messages_inbox"
         const val MAX_EVENT_TEXT_CHARS = 500
         const val NANOS_PER_MILLI = 1_000_000L
+        const val MINUTE_MS = 60_000L
+
+        /** The longest age `messages.active` takes. */
+        const val MAX_CATCH_UP_MIN = 1_440L
+        const val MARK_KEEP_MS = MAX_CATCH_UP_MIN * MINUTE_MS
+        const val CATCH_UP_ATTEMPTS = 3
+        const val CATCH_UP_RETRY_MS = 30_000L
+
+        /** How long before a catch-up request a message still counts as arriving with it. */
+        const val AROUND_REQUEST_MS = 60_000L
+
+        /** The backlog and the catch-up of one session, retries included, fall within this. */
+        const val MERGE_EARLIER_MS = 2 * MINUTE_MS
 
         val PLAYBACK_STATES = setOf(ThreadState.NEW, ThreadState.NOTIFIED, ThreadState.PLAYED)
         val HANDLED_STATES = setOf(ThreadState.DISMISSED, ThreadState.HANDLED_ON_PHONE)

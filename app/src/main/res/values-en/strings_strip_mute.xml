@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Mute control of the notification strip: the split button and its panel. -->
+    <string name="assistant_strip_mute_trip" tools:ignore="MissingTranslation">Trip</string>
+    <string name="assistant_strip_mute_trip_description" tools:ignore="MissingTranslation">Mute this chat for the trip</string>
+    <string name="assistant_strip_mute_open" tools:ignore="MissingTranslation">Mute options</string>
+    <string name="assistant_strip_mute_close" tools:ignore="MissingTranslation">Close mute options</string>
+    <string name="assistant_strip_mute_everyone" tools:ignore="MissingTranslation">Everyone</string>
+    <string name="assistant_strip_mute_one_hour" tools:ignore="MissingTranslation">1 hour</string>
+    <string name="assistant_strip_mute_four_hours" tools:ignore="MissingTranslation">4 hours</string>
+    <string name="assistant_strip_mute_twelve_hours" tools:ignore="MissingTranslation">12 hours</string>
+    <string name="assistant_strip_mute_always" tools:ignore="MissingTranslation">Always</string>
+</resources>

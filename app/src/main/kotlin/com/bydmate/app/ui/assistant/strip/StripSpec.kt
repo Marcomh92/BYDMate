@@ -5,6 +5,8 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextSanitizer
 import com.bydmate.app.assistant.core.VisibleStrip
 import com.bydmate.app.assistant.core.VisibleStripKind
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 
 /** Default countdown of a strip in seconds (`messages_strip_sec`, Section 4.13). */
 const val STRIP_DEFAULT_COUNTDOWN_SECONDS = 20
@@ -22,8 +24,9 @@ private val STRIP_CONTROL_AND_FORMAT = Regex("[\\p{Cc}\\p{Cf}]")
  * One notification for the strip (Sections 4.6.3, 4.7.2, 4.12), passed to [Notifier.show].
  *
  * Later units (messages, calls, the backlog at connect) build a spec and hand it over; they never
- * edit the strip UI. A spec carries no message text (AV-18): the strip shows the app [icon] when
- * supplied, the [sender] (or number), the [kind], the [count], the [app] and the [time] only.
+ * edit the strip UI. The strip shows the app [icon] when supplied, the [sender] (or number), the
+ * [kind], the [count], the [app] and the [time], and [messageText] only when the driver chose text
+ * on arrival (T-2).
  *
  * Prefer the [message], [earlierMessages] and [missedCall] factories: they fill valid kind/action
  * combinations and read `messages_strip_sec` and `messages_sound` from [AssistantSettings].
@@ -75,6 +78,10 @@ data class StripSpec(
     val screenSender: String? = null,
     /** True for a group message: the strip chimes at most once a minute (MSG-16). */
     val throttleChime: Boolean = false,
+    /** Message text to draw under the sender (T-2); null shows none. Never part of [visibleEntry]. */
+    val messageText: StripText? = null,
+    /** Mutes this chat or everyone (M-6); null hides the mute control. The strip hides first. */
+    val onMute: ((MuteScope, MuteDuration) -> Unit)? = null,
 ) {
     /** Identity of the notification's thread or source for the "one strip at a time" bookkeeping. */
     internal val key: String
@@ -109,6 +116,8 @@ data class StripSpec(
          * @param settings Settings the strip time and sound come from; null keeps 20 s and chime on.
          * @param onPlay Play handler (Play is hidden when null); [onDismiss] ✕ handler; [onExpire]
          *   countdown handler.
+         * @param messageText Message text drawn under the sender; [onMute] mute handler (the mute
+         *   control is hidden when null).
          */
         @Suppress("LongParameterList") // one named argument per strip field a message carries
         fun message(
@@ -125,6 +134,8 @@ data class StripSpec(
             throttleChime: Boolean = false,
             onReplaced: (() -> Unit)? = null,
             screenSender: String? = null,
+            messageText: StripText? = null,
+            onMute: ((MuteScope, MuteDuration) -> Unit)? = null,
         ): StripSpec = StripSpec(
             kind = VisibleStripKind.MESSAGE,
             ref = ref,
@@ -141,6 +152,8 @@ data class StripSpec(
             throttleChime = throttleChime,
             onReplaced = onReplaced,
             screenSender = screenSender,
+            messageText = messageText,
+            onMute = onMute,
         )
 
         /**
@@ -205,6 +218,15 @@ data class StripSpec(
             onExpire = onExpire,
         )
     }
+}
+
+/** Message text for the strip; its own type so that no `toString` can put it in a log (T-4). */
+class StripText(val value: String) {
+    override fun equals(other: Any?): Boolean = other is StripText && other.value == value
+
+    override fun hashCode(): Int = value.hashCode()
+
+    override fun toString(): String = "StripText(redacted)"
 }
 
 private fun cleanSender(text: String): String = cleanText(text, STRIP_SENDER_MAX_CHARS)

@@ -11,9 +11,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -30,11 +32,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -52,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -80,6 +87,9 @@ private val COMPACT_ROW_BREAKPOINT = 480.dp
  * help badge when present) so its text never wraps per glyph.
  */
 private val CHIP_ROW_LABEL_MIN_WIDTH = 240.dp
+
+/** Width of a segmented button beside its label, at font scale 1. */
+private val SEGMENTED_ROW_CONTROL_WIDTH = 360.dp
 
 /** Space between chips, and between lines of chips. */
 private val CHIP_SPACING = 6.dp
@@ -561,6 +571,85 @@ fun SettingChipRow(
             .heightIn(min = 48.dp)
             .padding(vertical = 10.dp),
     )
+}
+
+/**
+ * Row "title + hint + joined segmented button" for a few mutually exclusive [options].
+ *
+ * The button sits on the right of the label when the label keeps [CHIP_ROW_LABEL_MIN_WIDTH],
+ * otherwise below it at full width. Its width grows with the font scale, and a label that still
+ * does not fit wraps inside its segment.
+ */
+@Composable
+fun SettingSegmentedRow(
+    title: String,
+    description: String? = null,
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    enabled: Boolean = true,
+) {
+    val controlWidth = SEGMENTED_ROW_CONTROL_WIDTH * LocalDensity.current.fontScale
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .padding(vertical = 10.dp),
+    ) {
+        if (maxWidth - controlWidth < CHIP_ROW_LABEL_MIN_WIDTH) {
+            Column(verticalArrangement = Arrangement.spacedBy(CHIP_LABEL_GAP)) {
+                RowLabel(title, description, enabled, Modifier.fillMaxWidth())
+                SettingSegmentedButtons(options, selectedIndex, onSelect, enabled, Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RowLabel(title, description, enabled, Modifier.weight(1f))
+                SettingSegmentedButtons(options, selectedIndex, onSelect, enabled, Modifier.width(controlWidth))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingSegmentedButtons(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    enabled: Boolean,
+    modifier: Modifier,
+) {
+    val colors = BydTheme.colors
+    val buttonColors = SegmentedButtonDefaults.colors(
+        activeContainerColor = colors.accentGreen,
+        activeContentColor = colors.onAccent,
+        activeBorderColor = colors.accentGreen,
+        inactiveContainerColor = colors.cardSurfaceElevated,
+        inactiveContentColor = colors.textSecondary,
+        inactiveBorderColor = colors.cardBorder,
+        disabledActiveContainerColor = colors.accentGreen.copy(alpha = 0.4f),
+        disabledActiveContentColor = colors.onAccent,
+        disabledActiveBorderColor = colors.cardBorder,
+        disabledInactiveContainerColor = colors.cardSurfaceElevated,
+        disabledInactiveContentColor = colors.textMuted,
+        disabledInactiveBorderColor = colors.cardBorder,
+    )
+    SingleChoiceSegmentedButtonRow(modifier = modifier.height(IntrinsicSize.Min)) {
+        options.forEachIndexed { index, label ->
+            SegmentedButton(
+                selected = index == selectedIndex,
+                onClick = { onSelect(index) },
+                shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                enabled = enabled,
+                colors = buttonColors,
+                // No check mark: the fill shows the choice and the labels need the width.
+                icon = {},
+                modifier = Modifier.fillMaxHeight().heightIn(min = 48.dp),
+            ) {
+                Text(text = label, fontSize = 14.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
+            }
+        }
+    }
 }
 
 /** Places [chips] beside [label] when they fit in one line, else wrapped below it. */

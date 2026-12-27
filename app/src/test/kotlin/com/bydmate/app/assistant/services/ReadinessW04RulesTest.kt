@@ -524,6 +524,7 @@ class ReadinessW04RulesTest {
                 every { posted } returns this@MessagesFixture.posted
                 every { removed } returns this@MessagesFixture.removed
                 every { activeThreads } returns this@MessagesFixture.active
+                every { sessionReady } returns MutableSharedFlow<Unit>()
                 coEvery { markRead(any()) } returns LinkResult.Ok(Unit)
             }
             service = MessagesService(

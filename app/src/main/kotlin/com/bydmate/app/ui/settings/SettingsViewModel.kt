@@ -28,6 +28,7 @@ import com.bydmate.app.assistant.core.BriefingItem
 import com.bydmate.app.assistant.core.BriefingWhen
 import com.bydmate.app.assistant.core.CalendarDetailLevel
 import com.bydmate.app.assistant.core.CardTextSize
+import com.bydmate.app.assistant.core.MessageTextDisplay
 import com.bydmate.app.assistant.core.MessagesAiText
 import com.bydmate.app.assistant.core.MessagesGroups
 import com.bydmate.app.assistant.core.ProactiveBriefing
@@ -531,6 +532,7 @@ data class SettingsUiState(
     val messagesLinkDays: Int = AssistantSettings.DEFAULT_MESSAGES_LINK_DAYS,
     val messagesSmsFallback: Boolean = AssistantSettings.DEFAULT_MESSAGES_SMS_FALLBACK,
     val messagesPlayMarksRead: Boolean = AssistantSettings.DEFAULT_MESSAGES_PLAY_MARKS_READ,
+    val messagesTextDisplay: MessageTextDisplay = MessageTextDisplay.WHEN_READ,
     val callsMissedStrip: Boolean = AssistantSettings.DEFAULT_CALLS_MISSED_STRIP,
     val callsAnnounceIncoming: Boolean = AssistantSettings.DEFAULT_CALLS_ANNOUNCE_INCOMING,
     val callsVoiceAnswer: Boolean = AssistantSettings.DEFAULT_CALLS_VOICE_ANSWER,
@@ -1144,6 +1146,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
                 messagesLinkDays = assistantSettings.messagesLinkDays(),
                 messagesSmsFallback = assistantSettings.messagesSmsFallback(),
                 messagesPlayMarksRead = assistantSettings.messagesPlayMarksRead(),
+                messagesTextDisplay = assistantSettings.messagesTextDisplay(),
             )
         }
     }
@@ -2483,6 +2486,12 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     fun setMessagesSmsFallback(enabled: Boolean) {
         assistantSettings.setMessagesSmsFallback(enabled)
         _uiState.update { it.copy(messagesSmsFallback = enabled) }
+    }
+
+    /** Stores `assistant_messages_text_display`. */
+    fun setMessagesTextDisplay(mode: MessageTextDisplay) {
+        assistantSettings.setMessagesTextDisplay(mode)
+        _uiState.update { it.copy(messagesTextDisplay = mode) }
     }
 
     /** Stores `assistant_messages_play_marks_read`. */

@@ -18,14 +18,19 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import javax.inject.Provider
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 
 /**
@@ -347,6 +352,61 @@ class IgnitionSourceTest {
         tick(source, 20_000L, 220_000L, fakeDiPars(powerState = 0))
         tick(source, 30_000L, 230_000L, fakeDiPars(powerState = 0))
         assertNull("a stale phone stamp must not survive an unsynced off", settings.lastOffPhoneMs())
+    }
+
+    /** An EV source and what was stored about the last off at the moment each OFF edge arrived. */
+    private class OffEdgeRecorder {
+        val settings = AssistantSettings(FakeSharedPreferences())
+        private var lastOffWallMs: Long? = null
+        val seenAtEdge = mutableListOf<Pair<Long?, Long?>>()
+        val source = IgnitionSource(
+            driveReadyProvider = FakeIgnitionSource.evProvider,
+            phoneOffsetMs = { 60_000L },
+            storeLastOff = { lastOffWallMs = it },
+            storeLastOffPhone = settings::setLastOffPhoneMs,
+        )
+
+        // Unconfined: the collector runs inside the emit, so it sees what was stored by then.
+        val scope = CoroutineScope(Dispatchers.Unconfined).also { scope ->
+            scope.launch {
+                source.edges.collect { transition ->
+                    if (transition.edge == IgnitionEdge.OFF) {
+                        seenAtEdge += lastOffWallMs to settings.lastOffPhoneMs()
+                    }
+                }
+            }
+        }
+    }
+
+    // The message mutes read the off time when the edge reaches them (M-3).
+    @Test
+    fun `the off times are stored before the off edge is emitted`() {
+        val recorder = OffEdgeRecorder()
+
+        driveToReady(recorder.source, 100_000L)
+        val wakeElapsed = 3_000L + IgnitionSource.POWER_SAMPLE_GAP_MS + 1_000L
+        tick(recorder.source, wakeElapsed, 9_000_000L, fakeDiPars(powerState = 0))
+        recorder.scope.cancel()
+
+        assertEquals(listOf<Pair<Long?, Long?>>(103_000L to 163_000L), recorder.seenAtEdge)
+    }
+
+    // KNOWN BUG, open: the ordinary car-off (off hold or quickboot marker) sets `off` but publishes
+    // no OFF transition on `edges`; only the slept-through path does. Trip mutes watch `powered`
+    // as well; the car signals tracker and the queued message events still miss an ordinary off.
+    // Do not remove this test: enable it with the fix.
+    @Ignore("Known bug: an ordinary car off publishes no OFF edge")
+    @Test
+    fun `an ordinary car off publishes the off edge after storing its times`() {
+        val recorder = OffEdgeRecorder()
+
+        driveToReady(recorder.source, 100_000L)
+        tick(recorder.source, 4_000L, 104_000L, fakeDiPars(powerState = 0))
+        val signals = tick(recorder.source, 14_000L, 114_000L, fakeDiPars(powerState = 0))
+        recorder.scope.cancel()
+
+        assertTrue(signals.off)
+        assertEquals(listOf<Pair<Long?, Long?>>(114_000L to 174_000L), recorder.seenAtEdge)
     }
 
     // C3 + MW-L3, through the production wiring: a slept-through off and the wake arrive in one

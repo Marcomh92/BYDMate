@@ -1,8 +1,11 @@
 package com.bydmate.app.assistant.golden
 
 import com.bydmate.app.assistant.cards.MessageImage
+import com.bydmate.app.assistant.core.MessageTextDisplay
 import com.bydmate.app.assistant.core.MessagesGroups
 import com.bydmate.app.assistant.golden.GoldenMessageLineHarness.Companion.RECORDING
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.phonelink.PhoneMedia
 import com.bydmate.app.phonelink.PhoneMediaKind
 import com.bydmate.app.phonelink.PhoneMediaResult
@@ -55,6 +58,40 @@ class GoldenMessageLineTest {
             "nothing more is heard or shown: $added\n${dump()}",
             added.none { it.startsWith("say: ") || it == RECORDING || it == "chime" || it.startsWith("strip: ") },
         )
+    }
+
+    // --- Text on arrival and muting (message text display and muting plan) ---
+
+    @Test
+    fun `text on arrival is on the strip and never reaches the model or the transcript`() {
+        val line = line { it.setMessagesTextDisplay(MessageTextDisplay.ON_ARRIVAL) }
+        line.receive("Anna", "the marmalade is ready")
+        line.awaitQuestion(offer("Anna"))
+        assertEquals("the marmalade is ready", line.stripText)
+        line.llm.enqueue { text("It is nineteen degrees.") }
+
+        line.say("how warm is it outside")
+        line.awaitSpoken("nineteen degrees")
+
+        assertTrue("a model round happened", line.llm.requests.isNotEmpty())
+        assertFalse(line.requestText(), "marmalade" in line.requestText())
+        val written = (line.transcript.userLines + line.transcript.replyLines).joinToString("\n")
+        assertFalse(written, "marmalade" in written)
+    }
+
+    @Test
+    fun `muting on the strip stops the offer question and closes the microphone`() {
+        val line = line()
+        line.receive("Anna", "are you on the way")
+        line.awaitSpoken(offer("Anna"))
+
+        line.tapMute(MuteScope.CHAT, MuteDuration.TRIP)
+        line.advance(2_000)
+
+        assertFalse(line.dump(), line.isMicOpen)
+        assertNull(line.strip)
+        line.receive("Anna", "hello again")
+        line.assertQuietFor(30_000)
     }
 
     // --- One contact at a time ---

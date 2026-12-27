@@ -356,6 +356,7 @@ class SettingsSearchIndexTest {
             SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_MUTED_CHATS,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_CALLS,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_PROACTIVE,
         )
@@ -380,6 +381,7 @@ class SettingsSearchIndexTest {
             SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES,
+            SettingsSearchIndex.SUBPAGE_ASSISTANT_MUTED_CHATS,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_CALLS,
             SettingsSearchIndex.SUBPAGE_ASSISTANT_PROACTIVE,
         ).forEach { subpage ->
@@ -457,6 +459,41 @@ class SettingsSearchIndexTest {
             SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES),
             entryById("assistant_messages_offer_aloud").destination,
         )
+    }
+
+    @Test
+    fun `message text and mute entries are found in english and russian and open their page`() {
+        val messages = SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES
+        val muted = SettingsSearchIndex.SUBPAGE_ASSISTANT_MUTED_CHATS
+        val expected = listOf(
+            // id, page, English title, Russian title
+            listOf(
+                "assistant_messages_text_display",
+                messages,
+                "Show message text",
+                "\u041f\u043e\u043a\u0430\u0437\u044b\u0432\u0430\u0442\u044c \u0442\u0435\u043a\u0441\u0442 " +
+                    "\u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0439",
+            ),
+            listOf(
+                "assistant_messages_muted_chats",
+                muted,
+                "Muted chats",
+                "\u0417\u0430\u0433\u043b\u0443\u0448\u0451\u043d\u043d\u044b\u0435 \u0447\u0430\u0442\u044b",
+            ),
+            listOf(
+                "assistant_messages_mute_catch_up",
+                muted,
+                "Show messages after a mute",
+                "\u041f\u043e\u043a\u0430\u0437\u044b\u0432\u0430\u0442\u044c " +
+                    "\u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u044f \u043f\u043e\u0441\u043b\u0435 " +
+                    "\u043e\u0442\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u0437\u0432\u0443\u043a\u0430",
+            ),
+        )
+        for (entry in expected) {
+            val (id, page) = entry
+            entry.drop(2).forEach { title -> assertSearchFinds(title, id) }
+            assertEquals(SettingsDestination(SettingsSection.ASSISTANT, page), entryById(id).destination)
+        }
     }
 
     @Test

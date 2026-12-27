@@ -296,11 +296,12 @@ class IgnitionSource(
 
             if (start) transitions += IgnitionTransition(IgnitionEdge.START, wallMs)
         }
-        transitions.forEach { _edges.tryEmit(it) }
+        // Stored before the edges go out: a collector of the OFF edge reads when the car went off.
         if (off) {
             storeLastOff(offSeenAtWallMs)
             storeLastOffPhone(phoneOffsetMs()?.let { offSeenAtWallMs + it })
         }
+        transitions.forEach { _edges.tryEmit(it) }
         persistLastOn?.let { storeLastOn(it) }
         return IgnitionSignals(_driveReady.value, _powered.value, start, off, _powerState.value)
     }

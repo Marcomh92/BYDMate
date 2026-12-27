@@ -19,6 +19,8 @@ import com.bydmate.app.assistant.core.toActionOrigin
 import com.bydmate.app.assistant.entities.EntityKind
 import com.bydmate.app.assistant.entities.EntityRef
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.SensitiveActionKind
 import com.bydmate.app.assistant.stage.Stage
@@ -325,6 +327,222 @@ class NotifierTest {
 
         settings.setMessagesSound(true)
         assertTrue(StripSpec.message(settings = settings, sender = "Anna", ref = "t9").chime)
+    }
+
+    // --- Mute control (message-text-display-and-muting plan, section 3). ---
+
+    private val mutes = mutableListOf<Pair<MuteScope, MuteDuration>>()
+    private var expiries = 0
+
+    private fun mutable(
+        ref: String = "t1",
+        sender: String = "Anna",
+        countdownSeconds: Int = 20,
+        text: String? = null,
+    ) = message(ref, sender, countdownSeconds, onExpire = { expiries++ }).copy(
+        messageText = text?.let(::StripText),
+        onMute = { scope, duration -> mutes += scope to duration },
+    )
+
+    private fun view() = host.shown.last()
+
+    private fun tapPanel(id: Long = view().presentationId) = host.listener!!.onMutePanelTapped(id)
+
+    private fun tapScope(scope: MuteScope, id: Long = view().presentationId) =
+        host.listener!!.onMuteScopeTapped(id, scope)
+
+    private fun tapMute(scope: MuteScope, duration: MuteDuration, id: Long = view().presentationId) =
+        host.listener!!.onMuteTapped(id, scope, duration)
+
+    @Test
+    fun `a mute choice hides the strip before onMute gets it, once`() {
+        val hidesAtMute = mutableListOf<Int>()
+        notifier.show(
+            mutable().copy(
+                onMute = { scope, duration ->
+                    hidesAtMute += host.hideCount
+                    mutes += scope to duration
+                    assertNull(StripSurfaces.visibleStrip())
+                },
+            ),
+        )
+        val id = view().presentationId
+        val hidesBefore = host.hideCount
+
+        tapMute(MuteScope.CHAT, MuteDuration.TRIP, id)
+        tapMute(MuteScope.CHAT, MuteDuration.TRIP, id)
+
+        assertEquals(listOf(MuteScope.CHAT to MuteDuration.TRIP), mutes)
+        assertEquals(listOf(hidesBefore + 1), hidesAtMute)
+        scheduler.advance(60_000L)
+        assertEquals("a muted strip must not expire later", 0, expiries)
+    }
+
+    @Test
+    fun `the arrow opens and closes the panel without muting`() {
+        notifier.show(mutable())
+        assertNull(view().mutePanel)
+
+        tapPanel()
+        assertEquals(MuteScope.CHAT, view().mutePanel)
+        tapPanel()
+
+        assertNull(view().mutePanel)
+        assertTrue(mutes.isEmpty())
+    }
+
+    @Test
+    fun `the switch chooses who without muting and a tile mutes that side for that long`() {
+        notifier.show(mutable())
+        tapPanel()
+
+        tapScope(MuteScope.EVERYONE)
+        assertEquals(MuteScope.EVERYONE, view().mutePanel)
+        assertTrue(mutes.isEmpty())
+        tapMute(MuteScope.EVERYONE, MuteDuration.FOUR_HOURS)
+
+        assertEquals(listOf(MuteScope.EVERYONE to MuteDuration.FOUR_HOURS), mutes)
+    }
+
+    @Test
+    fun `the panel starts on the chat every time it is opened`() {
+        notifier.show(mutable())
+        tapPanel()
+        tapScope(MuteScope.EVERYONE)
+        tapPanel()
+
+        tapPanel()
+
+        assertEquals(MuteScope.CHAT, view().mutePanel)
+    }
+
+    private fun expiresAfterOpening(countdownSeconds: Int, openAtMs: Long, expectedExpiryMs: Long) {
+        notifier.show(mutable(countdownSeconds = countdownSeconds))
+        scheduler.advance(openAtMs)
+        tapPanel()
+        scheduler.advance(expectedExpiryMs - openAtMs - 1)
+        assertEquals("expired too early", 0, expiries)
+        scheduler.advance(1)
+        assertEquals("the strip expires normally with the panel open", 1, expiries)
+        assertNull(StripSurfaces.visibleStrip())
+    }
+
+    @Test
+    fun `opening the panel on a nearly expired strip gives fifteen seconds`() {
+        expiresAfterOpening(countdownSeconds = 20, openAtMs = 19_000L, expectedExpiryMs = 34_000L)
+    }
+
+    @Test
+    fun `opening the panel on a strip shorter than fifteen seconds gives fifteen seconds`() {
+        expiresAfterOpening(countdownSeconds = 5, openAtMs = 0L, expectedExpiryMs = 15_000L)
+    }
+
+    @Test
+    fun `opening the panel does not shorten a longer remaining time`() {
+        expiresAfterOpening(countdownSeconds = 60, openAtMs = 10_000L, expectedExpiryMs = 60_000L)
+    }
+
+    @Test
+    fun `opening the panel on a strip without countdown does not start one`() {
+        notifier.show(mutable(countdownSeconds = 0))
+        tapPanel()
+
+        scheduler.advance(3_600_000L)
+
+        assertEquals(0, expiries)
+        assertEquals(MuteScope.CHAT, view().mutePanel)
+    }
+
+    @Test
+    fun `a newer message of the chat keeps panel and choice and holds the text until closed`() {
+        notifier.show(mutable(countdownSeconds = 5, text = "first"))
+        val oldId = view().presentationId
+        tapPanel()
+        tapScope(MuteScope.EVERYONE)
+
+        notifier.show(mutable(countdownSeconds = 5, text = "second"))
+
+        assertEquals(MuteScope.EVERYONE, view().mutePanel)
+        assertEquals(StripText("first"), view().text)
+        scheduler.advance(14_999L)
+        assertEquals("an update must not cut the open panel short", 0, expiries)
+
+        tapPanel()
+        assertEquals(StripText("second"), view().text)
+        // The driver's finger was already on a tile drawn before the update: same chat, still valid.
+        tapMute(MuteScope.CHAT, MuteDuration.ONE_HOUR, oldId)
+        assertEquals(listOf(MuteScope.CHAT to MuteDuration.ONE_HOUR), mutes)
+    }
+
+    @Test
+    fun `another chat closes the panel and taps of the replaced notification do nothing`() {
+        val janMutes = mutableListOf<Pair<MuteScope, MuteDuration>>()
+        notifier.show(mutable())
+        val annaId = view().presentationId
+        tapPanel()
+        tapScope(MuteScope.EVERYONE)
+
+        notifier.show(mutable(ref = "t2", sender = "Jan").copy(onMute = { s, d -> janMutes += s to d }))
+        assertNull(view().mutePanel)
+        val pushes = host.shown.size
+
+        tapMute(MuteScope.CHAT, MuteDuration.ALWAYS, annaId)
+        tapPanel(annaId)
+        tapScope(MuteScope.EVERYONE, annaId)
+
+        assertTrue(mutes.isEmpty())
+        assertTrue("Jan must not be muted by a tap meant for Anna", janMutes.isEmpty())
+        assertEquals(pushes, host.shown.size)
+        assertEquals("t2", StripSurfaces.visibleStrip()?.ref)
+
+        tapPanel()
+        assertEquals("the new strip's panel starts on the chat", MuteScope.CHAT, view().mutePanel)
+    }
+
+    @Test
+    fun `a tap from the first strip stays dead when its chat comes back after another`() {
+        notifier.show(mutable())
+        val firstId = view().presentationId
+        notifier.show(mutable(ref = "t2", sender = "Jan"))
+        notifier.show(mutable())
+
+        tapMute(MuteScope.CHAT, MuteDuration.TRIP, firstId)
+
+        assertTrue(mutes.isEmpty())
+    }
+
+    @Test
+    fun `no mute control without onMute, on the earlier summary or on a missed call`() {
+        val onMute: (MuteScope, MuteDuration) -> Unit = { s, d -> mutes += s to d }
+        val specs = listOf(
+            message("t1"),
+            StripSpec.earlierMessages(settings = null, sender = "Anna", count = 2, ref = "t2").copy(onMute = onMute),
+            StripSpec.missedCall(settings = null, sender = "Anna", ref = "c1").copy(onMute = onMute),
+        )
+        for (spec in specs) {
+            notifier.show(spec)
+            assertFalse("${spec.kind}", view().hasMute)
+            tapPanel()
+            assertNull("${spec.kind}", view().mutePanel)
+            tapMute(MuteScope.CHAT, MuteDuration.TRIP)
+            assertTrue("${spec.kind}", mutes.isEmpty())
+            assertEquals("${spec.kind} strip stays", spec.ref, StripSurfaces.visibleStrip()?.ref)
+        }
+    }
+
+    @Test
+    fun `message text is in no toString and not in the screen entry`() {
+        val secret = "PINEAPPLE-4711"
+        val spec = mutable(text = secret)
+
+        notifier.show(spec)
+
+        assertEquals("the strip itself has the text", secret, view().text?.value)
+        assertFalse(spec.toString(), secret in spec.toString())
+        assertFalse(view().toString(), secret in view().toString())
+        val entry = StripSurfaces.visibleStrip()!!
+        assertFalse(secret in entry.toString())
+        assertFalse(secret in entry.toScreenText())
     }
 
     // --- Real-Stage integration (H5): the production Stage.stripGate, not a fake gate. ---

@@ -7,6 +7,7 @@ import com.bydmate.app.assistant.core.ContentOrigin
 import com.bydmate.app.assistant.core.ContextSanitizer
 import com.bydmate.app.assistant.core.ConversationEvent
 import com.bydmate.app.assistant.core.ListeningHint
+import com.bydmate.app.assistant.core.MessageTextDisplay
 import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.VisibleCardKind
 import com.bydmate.app.assistant.initiative.HoldReason
@@ -19,8 +20,10 @@ import com.bydmate.app.assistant.ports.PhoneTimeSource
 import com.bydmate.app.assistant.stage.PhraseCatalog
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.phonelink.LinkMessagesSource
+import com.bydmate.app.phonelink.PhoneMediaKind
 import com.bydmate.app.ui.assistant.strip.Notifier
 import com.bydmate.app.ui.assistant.strip.StripSpec
+import com.bydmate.app.ui.assistant.strip.StripText
 import javax.inject.Provider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -130,10 +133,13 @@ internal class MessageExchange(
 
     // --- Inputs ---
 
-    /** New messages of a chat that the queue may present; all its unplayed ones are offered. */
+    /**
+     * New messages of a chat that the queue may present; all its unplayed ones are offered.
+     * A muted chat is left out.
+     */
     fun onArrived(chatKey: String) {
         synchronized(lock) {
-            val chat = inbox.chat(chatKey) ?: return
+            val chat = inbox.chat(chatKey)?.takeUnless { it.isMuted } ?: return
             // As one change, so that several new messages don't resubmit the step for each.
             val arrivals = chat.unplayedIds.map { messageId ->
                 QueueEventFactory { QueueEvent.MessageArrived(it, chatKey, messageId, chat.canReply, chat.isSilentGroup) }
@@ -161,6 +167,18 @@ internal class MessageExchange(
         synchronized(lock) {
             reader.forget(chatKey)
             send { QueueEvent.DismissTapped(it, chatKey) }
+        }
+    }
+
+    /**
+     * These chats leave the queue without being dismissed, because they were muted (M-1, M-6) or
+     * a summary now covers them: an open offer or read-out of theirs ends. Applied as one change,
+     * so that none of them is presented in between.
+     */
+    fun withdraw(chatKeys: List<String>) {
+        synchronized(lock) {
+            chatKeys.forEach(reader::forget)
+            sendAll(chatKeys.map { chatKey -> QueueEventFactory { QueueEvent.DismissTapped(it, chatKey) } })
         }
     }
 
@@ -581,6 +599,8 @@ internal class MessageExchange(
 
     private fun offer(entry: CurrentStep, step: QueueStep.Offer) {
         val chat = inbox.chat(step.chatKey) ?: return fail(entry)
+        // A read-out the driver asked of a muted chat and cut off is not offered again (M-1).
+        if (chat.isMuted) return fail(entry)
         val chimes = showStrip(entry, chat, step.chimes)
         // With spoken output off there is no question, so no microphone either: the strip only.
         if (!step.asksAloud || !settings.ttsEnabled()) {
@@ -707,6 +727,7 @@ internal class MessageExchange(
         // No display time: the offer counts as closed at once, not after the stall timeout.
         entry.isStripPersistent = spec.countdownSeconds <= 0
         if (entry.isStripPersistent) entry.isStripGone = true
+        inbox.onAnnounced(chat.ref.value, chat.unplayedIds.toSet())
         runCatching { notifier.show(spec) }
             .onFailure { error -> Log.w(TAG, "message strip failed: ${error.javaClass.simpleName}") }
         return runCatching { notifier.willChime(chat.ref.value) }.getOrDefault(false)
@@ -738,7 +759,31 @@ internal class MessageExchange(
             onExpire = ({ onStripGone(entry) }),
             onReplaced = ({ onStripGone(entry) }),
             throttleChime = chat.isGroup,
+            messageText = stripTextOf(entry, chat),
+            onMute = ({ muteScope, duration -> inbox.onMuteChosen(chatKey, muteScope, duration) }),
         )
+    }
+
+    /**
+     * The unplayed messages under an offer when text shows on arrival (T-2), newest last; null for
+     * any other strip and when no message has text of its own.
+     */
+    private fun stripTextOf(entry: CurrentStep, chat: ChatSnapshot): StripText? {
+        if (entry.step !is QueueStep.Offer) return null
+        if (settings.messagesTextDisplay() != MessageTextDisplay.ON_ARRIVAL) return null
+        val lines = chat.messages.filter { !it.isPlayed }.mapNotNull { stripLineOf(chat, it) }
+        if (lines.isEmpty()) return null
+        return StripText(lines.takeLast(MAX_STRIP_LINES).joinToString("\n"))
+    }
+
+    private fun stripLineOf(chat: ChatSnapshot, message: ChatMessage): String? {
+        val kind = message.media?.kind
+        // A recording's text is only the app's placeholder.
+        if (kind == PhoneMediaKind.AUDIO) return null
+        val text = ContextSanitizer.clean(message.text, MAX_STRIP_LINE_CHARS)
+        if (text.isEmpty()) return null
+        if (kind == PhoneMediaKind.IMAGE && isImagePlaceholder(message.text, text)) return null
+        return if (chat.isGroup) "${message.from.ifBlank { chat.sender }}: $text" else text
     }
 
     private fun dismissFromStrip(chatKey: String) {
@@ -769,6 +814,9 @@ internal class MessageExchange(
     private companion object {
         const val TAG = "MessageExchange"
         const val MAX_TRIGGER_CHARS = 160
+        /** The strip gives each older line one row and the newest the rest, so it takes no more. */
+        const val MAX_STRIP_LINES = 3
+        const val MAX_STRIP_LINE_CHARS = 300
 
         /** How long the strip chime gets before the spoken offer starts. */
         const val CHIME_LEAD_MS = 700L

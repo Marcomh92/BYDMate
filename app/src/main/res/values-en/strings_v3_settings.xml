@@ -150,6 +150,33 @@
     <string name="settings_v3_messages_sms_fallback_hint" tools:ignore="MissingTranslation">Send an SMS when no chat route is found.</string>
     <string name="settings_v3_messages_play_marks_read_title" tools:ignore="MissingTranslation">Playing marks it read on the phone</string>
     <string name="settings_v3_messages_play_marks_read_hint" tools:ignore="MissingTranslation">Mark a message read on the phone after it is read aloud.</string>
+    <string name="settings_v3_messages_text_display_title" tools:ignore="MissingTranslation">Show message text</string>
+    <string name="settings_v3_messages_text_display_hint" tools:ignore="MissingTranslation">On arrival shows the text as soon as a message comes in, When read only while it is read aloud. Never keeps text and pictures off the screen.</string>
+    <string name="settings_v3_messages_text_on_arrival" tools:ignore="MissingTranslation">On arrival</string>
+    <string name="settings_v3_messages_text_when_read" tools:ignore="MissingTranslation">When read</string>
+    <string name="settings_v3_messages_text_never" tools:ignore="MissingTranslation">Never</string>
+    <string name="settings_v3_messages_muted_title" tools:ignore="MissingTranslation">Muted chats</string>
+    <string name="settings_v3_messages_muted_count" tools:ignore="MissingTranslation">Muted: %1$d</string>
+    <string name="settings_v3_messages_muted_empty" tools:ignore="MissingTranslation">Nothing is muted.</string>
+    <string name="settings_v3_messages_muted_manage" tools:ignore="MissingTranslation">Manage</string>
+    <string name="settings_v3_messages_catch_up_title" tools:ignore="MissingTranslation">Show messages after a mute</string>
+    <string name="settings_v3_messages_catch_up_hint" tools:ignore="MissingTranslation">On: when a mute ends, messages still unread on the phone are announced. Off: they stay on the phone and the car does not announce them.</string>
+    <string name="settings_v3_messages_mute_everyone" tools:ignore="MissingTranslation">Everyone</string>
+    <string name="settings_v3_messages_mute_group_value" tools:ignore="MissingTranslation">Group · %1$s</string>
+    <string name="settings_v3_messages_mute_until" tools:ignore="MissingTranslation">Until %1$s</string>
+    <string name="settings_v3_messages_mute_remove" tools:ignore="MissingTranslation">Remove</string>
+    <string name="settings_v3_messages_mute_trip" tools:ignore="MissingTranslation">This trip</string>
+    <string name="settings_v3_messages_mute_1h" tools:ignore="MissingTranslation">1 hour</string>
+    <string name="settings_v3_messages_mute_4h" tools:ignore="MissingTranslation">4 hours</string>
+    <string name="settings_v3_messages_mute_12h" tools:ignore="MissingTranslation">12 hours</string>
+    <string name="settings_v3_messages_mute_always" tools:ignore="MissingTranslation">Always</string>
+    <string name="settings_v3_messages_mute_contact_title" tools:ignore="MissingTranslation">Mute a contact</string>
+    <string name="settings_v3_messages_mute_search_field" tools:ignore="MissingTranslation">Contact name</string>
+    <string name="settings_v3_messages_mute_nothing_found" tools:ignore="MissingTranslation">No contacts found.</string>
+    <string name="settings_v3_messages_mute_loading" tools:ignore="MissingTranslation">The phonebook is still loading. Try again in a few seconds.</string>
+    <string name="settings_v3_messages_mute_no_permission" tools:ignore="MissingTranslation">BYDMate has no permission to read contacts.</string>
+    <string name="settings_v3_messages_mute_unavailable" tools:ignore="MissingTranslation">Contacts are not available. Connect the phone over Bluetooth.</string>
+    <string name="settings_v3_messages_mute_groups_hint" tools:ignore="MissingTranslation">Groups can only be muted from the message strip.</string>
 
     <!-- Calls page -->
     <string name="settings_v3_calls_title" tools:ignore="MissingTranslation">Calls</string>

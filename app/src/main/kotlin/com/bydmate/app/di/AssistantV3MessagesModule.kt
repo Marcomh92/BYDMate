@@ -10,9 +10,13 @@ import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.PhoneContentAccess
 import com.bydmate.app.assistant.initiative.InitiativeEngine
 import com.bydmate.app.assistant.safety.ProposalHandler
+import com.bydmate.app.assistant.ports.MessageMutesPort
 import com.bydmate.app.assistant.ports.MessagesPort
 import com.bydmate.app.assistant.ports.PhoneTimeSource
+import com.bydmate.app.assistant.services.MessageMutes
 import com.bydmate.app.assistant.services.MessagesService
+import com.bydmate.app.assistant.signals.IgnitionEdge
+import com.bydmate.app.assistant.signals.IgnitionSource
 import com.bydmate.app.assistant.stage.Stage
 import com.bydmate.app.assistant.startup.assistantV3ExceptionHandler
 import com.bydmate.app.assistant.tools.Tool
@@ -34,6 +38,7 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Wiring of the head-unit messages capability (Section 4.6, P11-U2): the SMS sending source,
@@ -63,6 +68,32 @@ object AssistantV3MessagesModule {
     @Singleton
     fun provideLinkSmsSource(backend: LinkBackendRouter): LinkSmsSource = LinkSmsSource(backend)
 
+    /** The driver's mutes; the car switching off ends the trip mutes (M-3). */
+    @Provides
+    @Singleton
+    fun provideMessageMutes(
+        settings: AssistantSettings,
+        phoneTime: PhoneTimeSource,
+        @Named(SCOPE_NAME) scope: CoroutineScope,
+        ignition: Provider<IgnitionSource>,
+    ): MessageMutes = MessageMutes(settings, phoneTime, scope).also { mutes ->
+        // Both are needed: an ordinary off publishes no OFF edge, and a slept-through off with the
+        // wake in the same sample never shows in `powered`.
+        scope.launch {
+            ignition.get().powered.collect { isPowered -> if (!isPowered) mutes.endTripMutes() }
+        }
+        scope.launch {
+            ignition.get().edges.collect { transition ->
+                if (transition.edge == IgnitionEdge.OFF) mutes.endTripMutes()
+            }
+        }
+    }
+
+    /** The mute list as the settings screen sees it. */
+    @Provides
+    @Singleton
+    fun provideMessageMutesPort(mutes: MessageMutes): MessageMutesPort = mutes
+
     /** The message inbox and read-out service, started eagerly for its link collectors and AV-16 clearing. */
     @Provides
     @Singleton
@@ -79,6 +110,7 @@ object AssistantV3MessagesModule {
         phoneTime: PhoneTimeSource,
         phoneContent: PhoneContentAccess,
         bridge: Provider<AssistantVoiceBridge>,
+        mutes: MessageMutes,
     ): MessagesService = MessagesService(
         settings = settings,
         linkMessages = linkMessages,
@@ -90,6 +122,7 @@ object AssistantV3MessagesModule {
         scope = scope,
         phoneTime = phoneTime,
         phoneContent = phoneContent,
+        mutes = mutes,
         // Resolved at the first question: the bridge depends on the tools, which need this service.
         registerAnswers = { answers -> bridge.get().setMessageAnswers(answers) },
         withdrawQuestion = { bridge.get().withdrawMessageQuestion() },

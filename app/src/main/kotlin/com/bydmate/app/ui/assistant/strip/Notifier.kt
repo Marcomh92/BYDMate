@@ -6,6 +6,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.bydmate.app.assistant.core.VisibleStripKind
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.assistant.signals.IgnitionSource
 import com.bydmate.app.assistant.signals.PowerState
 import com.bydmate.app.assistant.stage.CardCountdown
@@ -44,11 +46,14 @@ import javax.inject.Singleton
  * - Play is disabled while [StripGate.isPlayDisabled] (a call is active or TTS is off),
  *   re-checked every [STRIP_REFRESH_MS] while shown and again on a tap;
  * - taps hide the strip before their handler runs: Play calls [StripSpec.onPlay], Call back
- *   [StripSpec.onCallBack], ✕ [StripSpec.onDismiss].
+ *   [StripSpec.onCallBack], ✕ [StripSpec.onDismiss], a mute choice [StripSpec.onMute];
+ * - a message strip with [StripSpec.onMute] has a mute panel: opening it leaves at least
+ *   [STRIP_PANEL_MIN_COUNTDOWN_MS] on a running countdown; an update of the same thread keeps it
+ *   open with the chosen side and holds the shown text until it closes.
  *
  * What is shown is published to the Stage as a [com.bydmate.app.assistant.core.VisibleStrip]
  * entry (`StripSurfaces`) so `<context screen>` reports it (Section 4.10 item 10); it carries the
- * sender and the ref only, never message text (AV-18).
+ * sender and the ref only, never message text (AV-18, T-4).
  *
  * Thread-safe: [show] and the taps may come from any thread. State changes are guarded by one
  * lock and every host operation is enqueued through [StripHost.dispatch] while that lock is
@@ -209,6 +214,55 @@ class Notifier internal constructor(
         handler?.let { action -> runHandler("strip dismiss handler", action) }
     }
 
+    override fun onMuteTapped(presentationId: Long, scope: MuteScope, duration: MuteDuration) {
+        var handler: ((MuteScope, MuteDuration) -> Unit)? = null
+        synchronized(lock) {
+            val current = muteTargetLocked(presentationId) ?: return
+            handler = current.spec.onMute
+            hideLocked()
+        }
+        handler?.let { action -> runHandler("strip mute handler") { action(scope, duration) } }
+    }
+
+    override fun onMutePanelTapped(presentationId: Long) {
+        synchronized(lock) {
+            val current = muteTargetLocked(presentationId) ?: return
+            if (current.view.mutePanel == null) {
+                current.view = current.view.copy(mutePanel = MuteScope.CHAT)
+                extendCountdownLocked(current)
+            } else {
+                current.view = current.view.copy(mutePanel = null, text = current.spec.messageText)
+            }
+            pushViewLocked(current.view)
+        }
+    }
+
+    override fun onMuteScopeTapped(presentationId: Long, scope: MuteScope) {
+        synchronized(lock) {
+            val current = muteTargetLocked(presentationId) ?: return
+            if (current.view.mutePanel == null) return
+            current.view = current.view.copy(mutePanel = scope)
+            pushViewLocked(current.view)
+        }
+    }
+
+    /** The shown strip when it has a mute control and [id] was drawn for its thread, else null. */
+    private fun muteTargetLocked(id: Long): ShownStrip? =
+        shown?.takeIf { it.view.hasMute && id >= it.firstPresentationId }
+
+    /** Restarts a running countdown that has less than [STRIP_PANEL_MIN_COUNTDOWN_MS] left. */
+    private fun extendCountdownLocked(current: ShownStrip) {
+        val view = current.view
+        if (!view.countdown.counting) return
+        val nowMs = clock()
+        if (view.startedAtMs + view.countdown.totalMs - nowMs >= STRIP_PANEL_MIN_COUNTDOWN_MS) return
+        current.view = view.copy(countdown = countdownOf(STRIP_PANEL_MIN_COUNTDOWN_MS), startedAtMs = nowMs)
+        // Before the window attached, onAttached arms the timer from the view.
+        if (!current.attached) return
+        expiryTimer?.cancel()
+        expiryTimer = scheduler.schedule(STRIP_PANEL_MIN_COUNTDOWN_MS) { onExpired(view.presentationId) }
+    }
+
     /** Applies a new spec to the shown, queued or idle strip; host operations are enqueued here. */
     private fun showLocked(spec: StripSpec) {
         if (isCarOff()) return
@@ -248,9 +302,16 @@ class Notifier internal constructor(
         queued = null
         cancelWaitTimersLocked()
         cancelShownTimersLocked()
+        val previous = shown?.takeIf { it.key == spec.key }
         val id = ++presentationId
-        val view = buildViewLocked(spec, id)
-        shown = ShownStrip(spec, spec.key, view, isChimeWanted = spec.chime && !gate.isChimeHeld())
+        val view = buildViewLocked(spec, id, previous?.view)
+        shown = ShownStrip(
+            spec = spec,
+            key = spec.key,
+            view = view,
+            isChimeWanted = spec.chime && !gate.isChimeHeld(),
+            firstPresentationId = previous?.firstPresentationId ?: id,
+        )
         pushViewLocked(view)
     }
 
@@ -304,8 +365,14 @@ class Notifier internal constructor(
 
     private fun StripSpec.isCallKind(): Boolean = kind == VisibleStripKind.MISSED_CALL
 
-    private fun buildViewLocked(spec: StripSpec, id: Long): StripView {
-        val countdownMs = spec.countdownSeconds * MILLIS_PER_SECOND
+    /** The view of [spec]; [previous] is the shown view of the same thread, whose open panel carries over. */
+    private fun buildViewLocked(spec: StripSpec, id: Long, previous: StripView?): StripView {
+        val hasMute = spec.kind == VisibleStripKind.MESSAGE && spec.onMute != null
+        val mutePanel = previous?.mutePanel?.takeIf { hasMute }
+        var countdownMs = spec.countdownSeconds * MILLIS_PER_SECOND
+        if (mutePanel != null && countdownMs > 0L) {
+            countdownMs = countdownMs.coerceAtLeast(STRIP_PANEL_MIN_COUNTDOWN_MS)
+        }
         val hasPlay = spec.kind != VisibleStripKind.MISSED_CALL && spec.canPlay && spec.onPlay != null
         val hasCallBack = spec.kind == VisibleStripKind.MISSED_CALL && spec.canCallBack && spec.onCallBack != null
         return StripView(
@@ -318,17 +385,19 @@ class Notifier internal constructor(
             hasPlay = hasPlay,
             playEnabled = hasPlay && !gate.isPlayDisabled(),
             hasCallBack = hasCallBack,
-            countdown = CardCountdown(
-                totalMs = countdownMs,
-                remainingMs = countdownMs,
-                paused = false,
-                counting = countdownMs > 0L,
-            ),
+            countdown = countdownOf(countdownMs),
             presentationId = id,
             startedAtMs = clock(),
             icon = spec.icon,
+            hasMute = hasMute,
+            mutePanel = mutePanel,
+            text = if (mutePanel != null) previous.text else spec.messageText,
         )
     }
+
+    /** A full, unpaused countdown of [totalMs]; 0 means none. */
+    private fun countdownOf(totalMs: Long): CardCountdown =
+        CardCountdown(totalMs = totalMs, remainingMs = totalMs, paused = false, counting = totalMs > 0L)
 
     private fun armRefreshLocked(id: Long) {
         refreshTimer?.cancel()
@@ -414,13 +483,15 @@ class Notifier internal constructor(
 
     /**
      * The shown notification: its spec, thread key and last view pushed to the host
-     * ([attached] once the window confirmed the presentation).
+     * ([attached] once the window confirmed the presentation). [firstPresentationId] is the id
+     * the thread took the strip with; updates of the same thread keep it.
      */
     private class ShownStrip(
         val spec: StripSpec,
         val key: String,
         var view: StripView,
         val isChimeWanted: Boolean,
+        val firstPresentationId: Long,
     ) {
         var attached: Boolean = false
     }
@@ -437,6 +508,9 @@ internal const val STRIP_WAIT_RETRY_MS = 500L
 
 /** How often the Play hold is re-checked while the strip is shown. */
 internal const val STRIP_REFRESH_MS = 500L
+
+/** Least time left on a running countdown once the mute panel opens. */
+internal const val STRIP_PANEL_MIN_COUNTDOWN_MS = 15_000L
 
 private const val TAG = "NotificationStrip"
 private const val MILLIS_PER_SECOND = 1_000L

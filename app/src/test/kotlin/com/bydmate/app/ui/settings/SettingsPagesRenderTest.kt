@@ -26,7 +26,12 @@ import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.R
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.MessageTextDisplay
 import com.bydmate.app.assistant.core.ProactiveBriefing
+import com.bydmate.app.assistant.ports.ActiveMute
+import com.bydmate.app.assistant.ports.MessageMutesPort
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteKind
 import com.bydmate.app.diagnostics.LinkLog
 import com.bydmate.app.phonelink.LinkBackendRouter
 import com.bydmate.app.phonelink.LinkCalendarCache
@@ -51,6 +56,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import io.mockk.verifyOrder
 import java.time.Duration
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -292,14 +298,66 @@ class SettingsPagesRenderTest {
 
     // --- Messages page ---
 
-    private fun renderMessages(state: SettingsUiState, viewModel: SettingsViewModel) {
+    private fun mutedModel(muted: Int): MutedChatsViewModel {
+        val port = mockk<MessageMutesPort>(relaxed = true)
+        every { port.active } returns MutableStateFlow(
+            (1..muted).map { ActiveMute("m$it", MuteKind.CONTACT, "Contact $it", MuteDuration.ALWAYS, null) },
+        )
+        return MutedChatsViewModel(port, mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true))
+    }
+
+    private fun renderMessages(
+        state: SettingsUiState,
+        viewModel: SettingsViewModel,
+        muted: Int = 0,
+        onOpenMutedChats: () -> Unit = {},
+    ) {
         val client = mockk<LinkClient>(relaxed = true)
         val cache = mockk<LinkCalendarCache>(relaxed = true)
         every { client.state } returns linkState
         every { client.capabilities } returns MutableStateFlow(readyCapabilities)
         every { cache.calendars } returns MutableStateFlow<List<PhoneCalendar>>(emptyList())
         val linkModel = AssistantV3LinkViewModel(client, cache)
-        render { AssistantMessagesPage(state = state, viewModel = viewModel, onBack = {}, linkModel = linkModel) }
+        val muted = mutedModel(muted)
+        render {
+            AssistantMessagesPage(
+                state = state,
+                viewModel = viewModel,
+                onBack = {},
+                onOpenMutedChats = onOpenMutedChats,
+                linkModel = linkModel,
+                mutedModel = muted,
+            )
+        }
+    }
+
+    @Test
+    fun `the muted chats row counts the mutes and opens the list without a phone`() {
+        linkState.value = LinkState.Unpaired
+        var opened = 0
+        renderMessages(SettingsUiState(), mockk(relaxed = true), muted = 2, onOpenMutedChats = { opened++ })
+
+        assertTrue(texts().toString(), string(R.string.settings_v3_messages_muted_count, 2) in texts())
+        click(string(R.string.settings_v3_messages_muted_manage))
+
+        assertEquals(1, opened)
+    }
+
+    @Test
+    fun `each segment of the message text setting stores its own mode`() {
+        linkState.value = LinkState.Connected(phoneName = "Invented Phone", capabilities = readyCapabilities)
+        val viewModel = mockk<SettingsViewModel>(relaxed = true)
+        renderMessages(SettingsUiState(), viewModel)
+
+        click(string(R.string.settings_v3_messages_text_on_arrival))
+        click(string(R.string.settings_v3_messages_text_never))
+        click(string(R.string.settings_v3_messages_text_when_read))
+
+        verifyOrder {
+            viewModel.setMessagesTextDisplay(MessageTextDisplay.ON_ARRIVAL)
+            viewModel.setMessagesTextDisplay(MessageTextDisplay.NEVER)
+            viewModel.setMessagesTextDisplay(MessageTextDisplay.WHEN_READ)
+        }
     }
 
     @Test

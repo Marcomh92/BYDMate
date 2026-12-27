@@ -211,6 +211,31 @@ class AssistantSettingsV3Test {
     }
 
     @Test
+    fun `text display and mute catch-up persist and stay out of the model facing signature`() {
+        val prefs = FakeSharedPreferences()
+        val s = AssistantSettings(prefs)
+        val signature = s.modelFacingSignature()
+        assertEquals(MessageTextDisplay.WHEN_READ, s.messagesTextDisplay())
+        assertTrue(s.messagesMuteCatchUp())
+        assertEquals("", s.messagesMutes())
+
+        for (mode in MessageTextDisplay.entries) {
+            s.setMessagesTextDisplay(mode)
+            assertEquals(mode, AssistantSettings(prefs).messagesTextDisplay())
+            assertEquals(mode.wire, prefs.all["assistant_messages_text_display"])
+        }
+        s.setMessagesMuteCatchUp(false)
+
+        assertFalse(AssistantSettings(prefs).messagesMuteCatchUp())
+        assertEquals(signature, s.modelFacingSignature())
+        assertFalse(AssistantSettings.KEY_MESSAGES_TEXT_DISPLAY in AssistantSettings.MODEL_FACING_KEYS)
+        for (stored in listOf<Any>("sometimes", "", 2)) {
+            prefs.seed(AssistantSettings.KEY_MESSAGES_TEXT_DISPLAY, stored)
+            assertEquals("stored $stored", MessageTextDisplay.WHEN_READ, s.messagesTextDisplay())
+        }
+    }
+
+    @Test
     fun `enum settings fall back for unknown and wrong-typed stored values`() {
         val prefs = FakeSharedPreferences()
         val s = AssistantSettings(prefs)
@@ -326,8 +351,10 @@ class AssistantSettingsV3Test {
             AssistantSettings.KEY_LAST_OFF_AT_MS,
             AssistantSettings.KEY_LAST_ON_AT_MS,
             AssistantSettings.KEY_FIRST_DRIVE_DATE,
+            // M-11: names and numbers of muted chats stay on this car.
+            AssistantSettings.KEY_MESSAGES_MUTES,
         )
-        assertEquals(11, deviceBound.size)
+        assertEquals(12, deviceBound.size)
         for (key in deviceBound) {
             assertTrue("$key must stay out of the voice backup", key in excluded)
         }

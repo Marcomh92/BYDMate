@@ -316,6 +316,7 @@ class ConfirmReadinessW09Test {
                     every { posted } returns postedFlow
                     every { removed } returns MutableSharedFlow<PhoneMessagesRemoved>()
                     every { activeThreads } returns MutableSharedFlow<List<PhoneMessageThread>>()
+                    every { sessionReady } returns MutableSharedFlow<Unit>()
                 }
                 MessagesService(
                     settings = h.settings,

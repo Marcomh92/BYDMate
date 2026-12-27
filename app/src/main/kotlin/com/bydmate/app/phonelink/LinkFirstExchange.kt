@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.withLock
  * 1. `session.hello` (done by the protocol client before this runs);
  * 2. `session.settings`, when the car's capture settings changed since the last session;
  * 3. `messages.active`, with `max_age_min` = `messages_backlog_min` (a value of 0 skips the call);
+ *    then, with messages ready and allowed, [LinkPushBus.messagesReady] is published;
  * 4. `calendar.calendars` + `calendar.events`, to fill [LinkCalendarCache];
  * 5. `calls.state` arrives on its own.
  *
@@ -93,6 +94,9 @@ class LinkFirstExchange internal constructor(
     internal suspend fun run(status: SessionStatus) {
         pushCaptureSettingsIfChanged()
         fetchBacklog(status)
+        if (status.isReady(ContractNames.CAP_MESSAGES) && allows(PhoneContentKind.MESSAGES)) {
+            pushBus.publishMessagesReady()
+        }
         if (status.isReady(ContractNames.CAP_CALENDAR) && allows(PhoneContentKind.CALENDAR)) {
             calendarCache.refresh()
         }

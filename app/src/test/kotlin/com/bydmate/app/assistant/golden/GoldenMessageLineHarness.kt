@@ -24,6 +24,8 @@ import com.bydmate.app.assistant.fakes.FakePorts
 import com.bydmate.app.assistant.fakes.FakeSharedPreferences
 import com.bydmate.app.assistant.fakes.fakeWriteRunner
 import com.bydmate.app.assistant.fakes.realTools
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.assistant.initiative.InitiativeEngine
 import com.bydmate.app.assistant.initiative.InitiativeHoldInputs
 import com.bydmate.app.assistant.initiative.SystemTurnDeliverer
@@ -323,6 +325,7 @@ class GoldenMessageLineHarness(configure: (AssistantSettings) -> Unit = {}) {
         every { posted } returns this@GoldenMessageLineHarness.posted
         every { removed } returns this@GoldenMessageLineHarness.removed
         every { activeThreads } returns active
+        every { sessionReady } returns MutableSharedFlow<Unit>()
         coEvery { media(any()) } answers {
             val id = firstArg<String>()
             mediaRequests += id
@@ -600,6 +603,14 @@ class GoldenMessageLineHarness(configure: (AssistantSettings) -> Unit = {}) {
 
     fun tapPlay() {
         strips.listener!!.onPlayTapped()
+        advance(STEP_MS)
+    }
+
+    /** The text drawn on the strip on screen, or null. */
+    val stripText: String? get() = strips.current?.text?.value
+
+    fun tapMute(scope: MuteScope, duration: MuteDuration) {
+        strips.listener!!.onMuteTapped(strips.current!!.presentationId, scope, duration)
         advance(STEP_MS)
     }
 

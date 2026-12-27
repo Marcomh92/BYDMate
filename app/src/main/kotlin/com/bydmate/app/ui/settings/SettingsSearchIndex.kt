@@ -78,6 +78,7 @@ object SettingsSearchIndex {
     const val SUBPAGE_ASSISTANT_PHONE_LINK = "assistant_phone_link"
     const val SUBPAGE_ASSISTANT_CALENDAR = "assistant_calendar"
     const val SUBPAGE_ASSISTANT_MESSAGES = "assistant_messages"
+    const val SUBPAGE_ASSISTANT_MUTED_CHATS = "assistant_muted_chats"
     const val SUBPAGE_ASSISTANT_CALLS = "assistant_calls"
     const val SUBPAGE_ASSISTANT_PROACTIVE = "assistant_proactive"
 
@@ -1604,6 +1605,58 @@ private val SEARCH_ENTRIES: List<SettingsSearchEntry> = listOf(
             "play",
             "marks read",
             "read on phone",
+        ),
+    ),
+    SettingsSearchEntry(
+        id = "assistant_messages_text_display",
+        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES),
+        titleRu = "Показывать текст сообщений",
+        titleEn = "Show message text",
+        keywords = listOf(
+            "текст",
+            "на экране",
+            "при получении",
+            "при чтении",
+            "никогда",
+            "конфиденциальность",
+            "message text",
+            "on arrival",
+            "when read",
+            "never",
+            "privacy",
+        ),
+    ),
+    SettingsSearchEntry(
+        id = "assistant_messages_muted_chats",
+        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MUTED_CHATS),
+        titleRu = "Заглушённые чаты",
+        titleEn = "Muted chats",
+        keywords = listOf(
+            "заглушить",
+            "без звука",
+            "не беспокоить",
+            "контакт",
+            "группа",
+            "mute",
+            "muted",
+            "silence",
+            "contact",
+            "group",
+        ),
+    ),
+    SettingsSearchEntry(
+        id = "assistant_messages_mute_catch_up",
+        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MUTED_CHATS),
+        titleRu = "Показывать сообщения после отключения звука",
+        titleEn = "Show messages after a mute",
+        keywords = listOf(
+            "пропущенные сообщения",
+            "после отключения",
+            "заглушить",
+            "catch up",
+            "after mute",
+            "missed messages",
+            "unread",
         ),
     ),
     SettingsSearchEntry(

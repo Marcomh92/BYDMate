@@ -974,6 +974,7 @@ private fun evalLinkMessages(state: EvalV3State): LinkMessagesSource = mockk {
     every { posted } returns MutableSharedFlow<PhoneMessageThread>(extraBufferCapacity = 1)
     every { removed } returns MutableSharedFlow<PhoneMessagesRemoved>(extraBufferCapacity = 1)
     every { activeThreads } returns MutableSharedFlow<List<PhoneMessageThread>>(extraBufferCapacity = 1)
+    every { sessionReady } returns MutableSharedFlow<Unit>()
     coEvery { routes(any(), any()) } answers {
         if (state.linkConnected) {
             LinkResult.Ok(state.linkRoutes)

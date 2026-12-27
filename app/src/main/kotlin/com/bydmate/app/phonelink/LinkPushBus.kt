@@ -21,6 +21,7 @@ class LinkPushBus(scope: CoroutineScope) {
     private val messagesPostedStream = PushStream<PhoneMessageThread>(scope, MESSAGES_BUFFER)
     private val messagesRemovedStream = PushStream<PhoneMessagesRemoved>(scope, MESSAGES_BUFFER)
     private val messagesActiveStream = PushStream<List<PhoneMessageThread>>(scope, SNAPSHOT_BUFFER)
+    private val messagesReadyStream = PushStream<Unit>(scope, SNAPSHOT_BUFFER)
     private val calendarChangedStream = PushStream<Unit>(scope, CALENDAR_BUFFER)
     private val callStateStream = PushStream<PhoneCallStateEvent>(scope, CALLS_BUFFER)
     private val callMissedStream = PushStream<PhoneMissedCall>(scope, CALLS_BUFFER)
@@ -33,6 +34,9 @@ class LinkPushBus(scope: CoroutineScope) {
 
     /** The `messages.active` catch-up result after a session's `session.hello`. */
     val messagesActive: SharedFlow<List<PhoneMessageThread>> = messagesActiveStream.flow
+
+    /** A session's first exchange passed its backlog step with messages ready and allowed. */
+    val messagesReady: SharedFlow<Unit> = messagesReadyStream.flow
 
     /** `calendar.changed` pushes: calendar data on the phone changed. */
     val calendarChanged: SharedFlow<Unit> = calendarChangedStream.flow
@@ -53,6 +57,10 @@ class LinkPushBus(scope: CoroutineScope) {
 
     internal fun publishMessagesActive(threads: List<PhoneMessageThread>) {
         messagesActiveStream.publish(threads)
+    }
+
+    internal fun publishMessagesReady() {
+        messagesReadyStream.publish(Unit)
     }
 
     internal fun publishCalendarChanged() {

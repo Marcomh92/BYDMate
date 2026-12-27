@@ -104,6 +104,19 @@ enum class MessagesAiText(val wire: String) {
     }
 }
 
+/** When the text of a received message is on screen (`assistant_messages_text_display`); not model-facing. */
+enum class MessageTextDisplay(val wire: String) {
+    ON_ARRIVAL("on_arrival"),
+    WHEN_READ("when_read"),
+    NEVER("never");
+
+    companion object {
+        /** Maps a stored wire value to a mode; blank or unknown values fall back to [WHEN_READ]. */
+        fun fromWire(value: String?): MessageTextDisplay =
+            entries.firstOrNull { it.wire == value?.trim()?.lowercase(Locale.ROOT) } ?: WHEN_READ
+    }
+}
+
 /** How group chats appear on the notification strip (`assistant_messages_groups`). */
 enum class MessagesGroups(val wire: String) {
     SHOW("show"),
@@ -962,6 +975,34 @@ class AssistantSettings(
         putString(KEY_MESSAGES_GROUPS, mode.wire)
     }
 
+    /** `assistant_messages_text_display`: when message text is on screen (default [MessageTextDisplay.WHEN_READ]). */
+    fun messagesTextDisplay(): MessageTextDisplay =
+        MessageTextDisplay.fromWire(readStringOrNull(KEY_MESSAGES_TEXT_DISPLAY))
+
+    /** Stores when message text is on screen. */
+    fun setMessagesTextDisplay(mode: MessageTextDisplay) {
+        putString(KEY_MESSAGES_TEXT_DISPLAY, mode.wire)
+    }
+
+    /** `assistant_messages_mute_catch_up`: present unread messages of a mute once it ends (default on). */
+    fun messagesMuteCatchUp(): Boolean = readBoolean(KEY_MESSAGES_MUTE_CATCH_UP, DEFAULT_MESSAGES_MUTE_CATCH_UP)
+
+    /** Stores the catch-up after a mute toggle. */
+    fun setMessagesMuteCatchUp(enabled: Boolean) {
+        putBoolean(KEY_MESSAGES_MUTE_CATCH_UP, enabled)
+    }
+
+    /**
+     * `assistant_messages_mutes`: the driver's mute list as JSON, or blank. It holds names and
+     * numbers the driver chose to mute, never message text, and is excluded from backups.
+     */
+    fun messagesMutes(): String = readString(KEY_MESSAGES_MUTES, "")
+
+    /** Stores the mute list JSON. */
+    fun setMessagesMutes(json: String) {
+        putString(KEY_MESSAGES_MUTES, json)
+    }
+
     /** `assistant_messages_keep_min`: minutes a thread is kept, one of [MESSAGES_KEEP_MINUTES] (default 60). */
     fun messagesKeepMin(): Int = readChoiceInt(KEY_MESSAGES_KEEP_MIN, DEFAULT_MESSAGES_KEEP_MIN, MESSAGES_KEEP_MINUTES)
 
@@ -1533,6 +1574,15 @@ class AssistantSettings(
         /** `messages_groups`: group-chat handling on the strip. */
         const val KEY_MESSAGES_GROUPS = "assistant_messages_groups"
 
+        /** `messages_text_display`: when message text is on screen. */
+        const val KEY_MESSAGES_TEXT_DISPLAY = "assistant_messages_text_display"
+
+        /** `messages_mute_catch_up`: present unread messages of a mute once it ends. */
+        const val KEY_MESSAGES_MUTE_CATCH_UP = "assistant_messages_mute_catch_up"
+
+        /** `messages_mutes`: JSON list of muted contacts and groups; never backed up. */
+        const val KEY_MESSAGES_MUTES = "assistant_messages_mutes"
+
         /** `messages_keep_min`: thread keep time in minutes. */
         const val KEY_MESSAGES_KEEP_MIN = "assistant_messages_keep_min"
 
@@ -1685,6 +1735,7 @@ class AssistantSettings(
 
         /** Stored values of the earlier choices and the choice each one became. */
         private val LEGACY_MESSAGES_READ_CHARS: Map<Int, Int> = mapOf(200 to 300, 400 to 600, 800 to 1200)
+        const val DEFAULT_MESSAGES_MUTE_CATCH_UP = true
         const val DEFAULT_MESSAGES_KEEP_MIN = 60
 
         /** Allowed `assistant_messages_keep_min` values. */
@@ -1747,6 +1798,7 @@ class AssistantSettings(
             KEY_CALENDAR_REMINDER_ID,
             KEY_CALENDAR_WRITE_OUTSTANDING,
             KEY_CALENDAR_RESTRICTED_ACCOUNTS,
+            KEY_MESSAGES_MUTES,
             KEY_LAST_OFF_AT_MS,
             KEY_LAST_OFF_PHONE_MS,
             KEY_LAST_ON_AT_MS,

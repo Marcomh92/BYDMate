@@ -180,6 +180,7 @@ class ClockDomainGuardTest {
             every { this@mockk.posted } returns posted
             every { removed } returns MutableSharedFlow<PhoneMessagesRemoved>()
             every { activeThreads } returns MutableSharedFlow<List<PhoneMessageThread>>()
+            every { sessionReady } returns MutableSharedFlow<Unit>()
         }
         val service = MessagesService(
             settings = AssistantSettings(FakeSharedPreferences()).apply { setMessagesKeepMin(60) },

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.bydmate.app.agent.LlmConnectionCheck
 import com.bydmate.app.agent.LlmConnectionResolver
+import com.bydmate.app.assistant.core.MessageTextDisplay
 import com.bydmate.app.data.autoservice.AdbVerdictMonitor
 import com.bydmate.app.data.backup.BackupManager
 import com.bydmate.app.data.local.LocalePreferences
@@ -138,6 +139,25 @@ class AssistantAudioSettingsViewModelTest {
             llmConnectionCheck = LlmConnectionCheck(llmConnectionResolver, openRouterClient, settingsRepo),
             openCodeGoModels = mockk(relaxed = true),
         )
+    }
+
+    // Kept here for this file's ViewModel builder.
+    @Test
+    fun `message text display loads the stored choice and stores a new one`() = runTest(testDispatcher) {
+        val stored = com.bydmate.app.assistant.core.AssistantSettings(voicePrefs())
+        stored.setMessagesTextDisplay(MessageTextDisplay.NEVER)
+        val viewModel = buildViewModel()
+
+        viewModel.refreshAssistantV3Settings()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(MessageTextDisplay.NEVER, viewModel.uiState.value.messagesTextDisplay)
+
+        for (mode in MessageTextDisplay.entries) {
+            viewModel.setMessagesTextDisplay(mode)
+
+            assertEquals(mode, viewModel.uiState.value.messagesTextDisplay)
+            assertEquals(mode, stored.messagesTextDisplay())
+        }
     }
 
     @Test

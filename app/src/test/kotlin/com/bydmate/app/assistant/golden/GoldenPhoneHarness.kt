@@ -127,6 +127,7 @@ class GoldenMessagesHarness(
         every { posted } returns postedFlow
         every { removed } returns removedFlow
         every { activeThreads } returns activeFlow
+        every { sessionReady } returns MutableSharedFlow<Unit>()
         coEvery { markRead(any()) } answers { LinkResult.Ok(Unit) }
         coEvery { routes(any(), any()) } answers {
             routesRequests += firstArg<String?>() to secondArg<List<String>?>()

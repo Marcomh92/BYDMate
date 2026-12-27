@@ -11,7 +11,13 @@ import kotlin.math.roundToInt
 /** Maximum notification strip width in dp (Section 4.12). */
 internal const val STRIP_MAX_WIDTH_DP = 640f
 
-/** Notification strip height in dp: 88 dp, the 76 dp touch targets plus 6 dp padding above and below (Section 4.12). */
+/** Maximum width of a strip with the mute control, which would otherwise leave the sender too little. */
+internal const val STRIP_MUTE_MAX_WIDTH_DP = 800f
+
+/**
+ * Height of the strip's header row in dp: 88 dp, the 76 dp touch targets plus 6 dp padding above
+ * and below (Section 4.12). Message text and the mute panel add to it.
+ */
 internal const val STRIP_HEIGHT_DP = 88f
 
 private const val FALLBACK_DENSITY = 1f
@@ -25,17 +31,21 @@ private const val FAR_MAX = Int.MAX_VALUE / 2
 internal data class StripSizePx(val widthPx: Int, val heightPx: Int)
 
 /**
- * Size of the notification strip window (Section 4.12): at most [STRIP_MAX_WIDTH_DP] dp wide and
- * [STRIP_HEIGHT_DP] dp high, never wider than the safe area inside the side margins, and at
- * least 1 px.
+ * Size of the notification strip window (Section 4.12): at most [maxWidthDp] dp wide, never wider
+ * than the safe area inside the side margins, and at least 1 px. The height is the bare header
+ * row's ([STRIP_HEIGHT_DP] dp), which stands in until the window measured its content.
  */
-internal fun computeStripSize(geometry: OverlayGeometry, profile: CardDisplayProfile): StripSizePx {
+internal fun computeStripSize(
+    geometry: OverlayGeometry,
+    profile: CardDisplayProfile,
+    maxWidthDp: Float = STRIP_MAX_WIDTH_DP,
+): StripSizePx {
     val constrained = clampGeometryOf(geometry, profile)
     val density = constrained.density
     val bounds = stripBoundsOf(constrained)
     val availableWidthPx = (bounds.right - bounds.left).coerceAtLeast(1)
     return StripSizePx(
-        widthPx = minOf(stripPx(STRIP_MAX_WIDTH_DP, density), availableWidthPx).coerceAtLeast(1),
+        widthPx = minOf(stripPx(maxWidthDp, density), availableWidthPx).coerceAtLeast(1),
         heightPx = stripPx(STRIP_HEIGHT_DP, density).coerceAtLeast(1),
     )
 }
@@ -54,22 +64,26 @@ internal data class StripPlacement(
 
 /**
  * Inputs of one strip placement: the live overlay [geometry] (measured pill and dialog rectangles
- * plus the screen bounds), the measured display [profile], the [size] of the strip window and
- * the live card window rectangle ([cardRect], null when no card is visible).
+ * plus the screen bounds), the measured display [profile], the [size] of the strip window, the
+ * live card window rectangle ([cardRect], null when no card is visible) and the slot to stay in
+ * while it is clear ([preferredSlot]), so an open mute panel does not move under the finger.
  */
 internal data class StripPlacementRequest(
     val geometry: OverlayGeometry,
     val profile: CardDisplayProfile,
     val size: StripSizePx,
     val cardRect: OverlayRect? = null,
+    val preferredSlot: StripSlot? = null,
 )
 
 /**
  * Places the strip where it overlaps neither the measured pill/dialog rectangles of the live
- * geometry nor [StripPlacementRequest.cardRect] (Section 4.12). Slots are tried in order:
+ * geometry nor [StripPlacementRequest.cardRect] (Section 4.12). Slots are tried in order, after
+ * [StripPlacementRequest.preferredSlot] when one is given:
  * [StripSlot.TOP_CENTER], [StripSlot.BOTTOM_CENTER] when top center is blocked, then the free top
  * corner ([StripSlot.TOP_LEFT], [StripSlot.TOP_RIGHT]), then the bottom corners; when every slot
- * is blocked the strip falls back to top center so it stays visible.
+ * is blocked the strip falls back to the first slot tried (top center without a preference) so it
+ * stays visible.
  *
  * Every candidate position comes from [OverlayClamp.clampCardPosition] itself, so the overlap
  * test and the safe-area margin/inset clamp share one computation (no duplicated bounds math).
@@ -98,7 +112,8 @@ internal fun computeStripPlacement(request: StripPlacementRequest): StripPlaceme
         StripSlot.BOTTOM_LEFT to OverlayPosition(FAR_MIN, FAR_MAX),
         StripSlot.BOTTOM_RIGHT to OverlayPosition(FAR_MAX, FAR_MAX),
     )
-    val candidates = anchors.map { (slot, anchor) ->
+    val preferredFirst = anchors.sortedByDescending { (slot, _) -> slot == request.preferredSlot }
+    val candidates = preferredFirst.map { (slot, anchor) ->
         slot to OverlayClamp.clampCardPosition(anchor.x, anchor.y, widthPx, heightPx, geometry)
     }
     val chosen = candidates.firstOrNull { (_, position) -> isClear(position, widthPx, heightPx, obstacles) }

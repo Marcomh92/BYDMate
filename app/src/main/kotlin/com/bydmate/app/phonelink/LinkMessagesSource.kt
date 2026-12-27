@@ -32,6 +32,9 @@ class LinkMessagesSource internal constructor(
     /** The `messages.active` catch-up result after each `session.hello`. */
     val activeThreads: SharedFlow<List<PhoneMessageThread>> = pushBus.messagesActive
 
+    /** Once per session with messages ready, after the backlog step, also when that was skipped. */
+    val sessionReady: SharedFlow<Unit> = pushBus.messagesReady
+
     /**
      * Threads whose notification still shows on the phone and whose newest message is at most
      * [maxAgeMin] minutes old, with all their visible messages (LP.9 `messages.active`).

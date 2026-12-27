@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.Resources
 import com.bydmate.app.R
 import com.bydmate.app.assistant.core.VisibleStripKind
+import com.bydmate.app.assistant.ports.MuteDuration
 import com.bydmate.app.util.appLocalizedContext
 
 /**
@@ -20,10 +21,22 @@ internal data class StripLabels(
     val detail: String?,
     val action: String?,
     val closeDescription: String,
+    /** Texts of the mute control; null on a strip without one. */
+    val mute: StripMuteLabels? = null,
 ) {
     /** Combined one-line title for accessibility and simple consumers. */
     val title: String get() = joinParts(sender, secondary)
 }
+
+/** Texts of the split mute button and its panel; [durations] has an entry for every [MuteDuration]. */
+internal data class StripMuteLabels(
+    val trip: String,
+    val tripDescription: String,
+    val openPanelDescription: String,
+    val closePanelDescription: String,
+    val everyone: String,
+    val durations: Map<MuteDuration, String>,
+)
 
 internal const val STRIP_PART_SEPARATOR = " \u00b7 "
 
@@ -49,6 +62,7 @@ internal fun stripLabels(context: Context, view: StripView): StripLabels {
             detail = messageDetail(resources, view),
             action = playLabel(resources, view),
             closeDescription = close,
+            mute = if (view.hasMute) muteLabels(resources) else null,
         )
         VisibleStripKind.EARLIER_MESSAGES -> {
             val headline = earlierHeadline(resources, view.count)
@@ -73,6 +87,23 @@ internal fun stripLabels(context: Context, view: StripView): StripLabels {
             closeDescription = close,
         )
     }
+}
+
+private fun muteLabels(resources: Resources): StripMuteLabels = StripMuteLabels(
+    trip = resources.getString(R.string.assistant_strip_mute_trip),
+    tripDescription = resources.getString(R.string.assistant_strip_mute_trip_description),
+    openPanelDescription = resources.getString(R.string.assistant_strip_mute_open),
+    closePanelDescription = resources.getString(R.string.assistant_strip_mute_close),
+    everyone = resources.getString(R.string.assistant_strip_mute_everyone),
+    durations = MuteDuration.entries.associateWith { resources.getString(durationLabelOf(it)) },
+)
+
+private fun durationLabelOf(duration: MuteDuration): Int = when (duration) {
+    MuteDuration.TRIP -> R.string.assistant_strip_mute_trip
+    MuteDuration.ONE_HOUR -> R.string.assistant_strip_mute_one_hour
+    MuteDuration.FOUR_HOURS -> R.string.assistant_strip_mute_four_hours
+    MuteDuration.TWELVE_HOURS -> R.string.assistant_strip_mute_twelve_hours
+    MuteDuration.ALWAYS -> R.string.assistant_strip_mute_always
 }
 
 private fun joinParts(vararg parts: String?): String =

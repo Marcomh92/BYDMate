@@ -150,6 +150,33 @@
     <string name="settings_v3_messages_sms_fallback_hint" tools:ignore="MissingTranslation">Отправлять SMS, если в приложении не найдено чата.</string>
     <string name="settings_v3_messages_play_marks_read_title" tools:ignore="MissingTranslation">Воспроизведение отмечает прочитанным</string>
     <string name="settings_v3_messages_play_marks_read_hint" tools:ignore="MissingTranslation">Отмечать сообщение прочитанным на телефоне после озвучивания.</string>
+    <string name="settings_v3_messages_text_display_title" tools:ignore="MissingTranslation">Показывать текст сообщений</string>
+    <string name="settings_v3_messages_text_display_hint" tools:ignore="MissingTranslation">«При получении» показывает текст сразу, «При чтении» — только во время озвучивания. «Никогда» не выводит на экран ни текст, ни картинки.</string>
+    <string name="settings_v3_messages_text_on_arrival" tools:ignore="MissingTranslation">При получении</string>
+    <string name="settings_v3_messages_text_when_read" tools:ignore="MissingTranslation">При чтении</string>
+    <string name="settings_v3_messages_text_never" tools:ignore="MissingTranslation">Никогда</string>
+    <string name="settings_v3_messages_muted_title" tools:ignore="MissingTranslation">Заглушённые чаты</string>
+    <string name="settings_v3_messages_muted_count" tools:ignore="MissingTranslation">Заглушено: %1$d</string>
+    <string name="settings_v3_messages_muted_empty" tools:ignore="MissingTranslation">Ничего не заглушено.</string>
+    <string name="settings_v3_messages_muted_manage" tools:ignore="MissingTranslation">Настроить</string>
+    <string name="settings_v3_messages_catch_up_title" tools:ignore="MissingTranslation">Показывать сообщения после отключения звука</string>
+    <string name="settings_v3_messages_catch_up_hint" tools:ignore="MissingTranslation">Вкл.: когда отключение звука заканчивается, объявляются сообщения, ещё не прочитанные на телефоне. Выкл.: они остаются на телефоне, машина о них не сообщает.</string>
+    <string name="settings_v3_messages_mute_everyone" tools:ignore="MissingTranslation">Все</string>
+    <string name="settings_v3_messages_mute_group_value" tools:ignore="MissingTranslation">Группа · %1$s</string>
+    <string name="settings_v3_messages_mute_until" tools:ignore="MissingTranslation">До %1$s</string>
+    <string name="settings_v3_messages_mute_remove" tools:ignore="MissingTranslation">Убрать</string>
+    <string name="settings_v3_messages_mute_trip" tools:ignore="MissingTranslation">Эта поездка</string>
+    <string name="settings_v3_messages_mute_1h" tools:ignore="MissingTranslation">1 час</string>
+    <string name="settings_v3_messages_mute_4h" tools:ignore="MissingTranslation">4 часа</string>
+    <string name="settings_v3_messages_mute_12h" tools:ignore="MissingTranslation">12 часов</string>
+    <string name="settings_v3_messages_mute_always" tools:ignore="MissingTranslation">Всегда</string>
+    <string name="settings_v3_messages_mute_contact_title" tools:ignore="MissingTranslation">Заглушить контакт</string>
+    <string name="settings_v3_messages_mute_search_field" tools:ignore="MissingTranslation">Имя контакта</string>
+    <string name="settings_v3_messages_mute_nothing_found" tools:ignore="MissingTranslation">Контакты не найдены.</string>
+    <string name="settings_v3_messages_mute_loading" tools:ignore="MissingTranslation">Телефонная книга ещё загружается. Повторите через несколько секунд.</string>
+    <string name="settings_v3_messages_mute_no_permission" tools:ignore="MissingTranslation">У BYDMate нет разрешения на чтение контактов.</string>
+    <string name="settings_v3_messages_mute_unavailable" tools:ignore="MissingTranslation">Контакты недоступны. Подключите телефон по Bluetooth.</string>
+    <string name="settings_v3_messages_mute_groups_hint" tools:ignore="MissingTranslation">Группы можно заглушить только с полосы сообщения.</string>
 
     <!-- Calls page -->
     <string name="settings_v3_calls_title" tools:ignore="MissingTranslation">Звонки</string>

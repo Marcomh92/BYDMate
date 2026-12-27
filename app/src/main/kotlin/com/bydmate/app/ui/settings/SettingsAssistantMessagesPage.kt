@@ -15,6 +15,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bydmate.app.R
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.MessageTextDisplay
 import com.bydmate.app.assistant.core.MessagesAiText
 import com.bydmate.app.assistant.core.MessagesGroups
 import com.bydmate.app.phonelink.LinkState
@@ -34,11 +35,11 @@ private val KNOWN_MESSAGE_APPS: List<Pair<String, Int>> = listOf(
 
 /**
  * Settings -> Assistant -> Messages page (Section 4.13): the phone messages capability, the
- * app allowlist, strip and read-out behaviour, model text policy, unread handling and saved
- * reply links.
+ * app allowlist, the way to the muted chats, strip and read-out behaviour, when message text is on
+ * screen, model text policy, unread handling and saved reply links.
  *
  * Stateless: values come from [state] and changes go through [viewModel] (PAT-001); the
- * phone's persisted capabilities come from [linkModel]. The page has one main switch bound to
+ * phone's persisted capabilities come from [linkModel] and the number of mutes from [mutedModel]. The page has one main switch bound to
  * both `link_use_messages` and `messages_enabled` (SET-17). Phone-message rows are disabled
  * with the link/capability reason while the phone does not grant messages; `messages_offline_voice`
  * is additionally disabled with a hint when the assistant language has no local voice (KK, UZ).
@@ -50,8 +51,11 @@ internal fun AssistantMessagesPage(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
     onOpenPhoneLink: () -> Unit = {},
+    onOpenMutedChats: () -> Unit = {},
     linkModel: AssistantV3LinkViewModel = hiltViewModel(),
+    mutedModel: MutedChatsViewModel = hiltViewModel(),
 ) {
+    val mutes by mutedModel.mutes.collectAsStateWithLifecycle()
     val capabilities by linkModel.capabilities.collectAsStateWithLifecycle()
     val linkState by linkModel.linkState.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { viewModel.refreshAssistantV3Settings() }
@@ -103,6 +107,19 @@ internal fun AssistantMessagesPage(
     }
 
     AssistantV3Card {
+        SettingActionRow(
+            title = stringResource(R.string.settings_v3_messages_muted_title),
+            description = if (mutes.isEmpty()) {
+                stringResource(R.string.settings_v3_messages_muted_empty)
+            } else {
+                stringResource(R.string.settings_v3_messages_muted_count, mutes.size)
+            },
+            buttonLabel = stringResource(R.string.settings_v3_messages_muted_manage),
+            onClick = onOpenMutedChats,
+        )
+    }
+
+    AssistantV3Card {
         val stripOptions = AssistantSettings.MESSAGES_STRIP_SECONDS
         SettingChipRow(
             title = stringResource(R.string.settings_v3_messages_strip_title),
@@ -114,6 +131,24 @@ internal fun AssistantMessagesPage(
             options = stripOptions.map { seconds -> stringResource(R.string.settings_v3_seconds_value, seconds) },
             selectedIndex = stripOptions.indexOf(state.messagesStripSec).coerceAtLeast(0),
             onSelect = { index -> stripOptions.getOrNull(index)?.let(viewModel::setMessagesStripSec) },
+            enabled = messagesReady,
+        )
+        SettingDivider()
+        val textModes = MessageTextDisplay.entries
+        SettingSegmentedRow(
+            title = stringResource(R.string.settings_v3_messages_text_display_title),
+            description = gatedDescription(
+                stringResource(R.string.settings_v3_messages_text_display_hint),
+                messagesReady,
+                messagesReason,
+            ),
+            options = listOf(
+                stringResource(R.string.settings_v3_messages_text_on_arrival),
+                stringResource(R.string.settings_v3_messages_text_when_read),
+                stringResource(R.string.settings_v3_messages_text_never),
+            ),
+            selectedIndex = textModes.indexOf(state.messagesTextDisplay),
+            onSelect = { index -> textModes.getOrNull(index)?.let(viewModel::setMessagesTextDisplay) },
             enabled = messagesReady,
         )
         SettingDivider()

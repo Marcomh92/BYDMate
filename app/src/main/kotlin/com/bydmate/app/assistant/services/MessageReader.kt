@@ -7,6 +7,7 @@ import com.bydmate.app.assistant.cards.MessageCardLine
 import com.bydmate.app.assistant.cards.MessageImage
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.ContextSanitizer
+import com.bydmate.app.assistant.core.MessageTextDisplay
 import com.bydmate.app.assistant.core.PhoneContentPolicy
 import com.bydmate.app.assistant.core.TurnOrigin
 import com.bydmate.app.assistant.stage.MessageReadOut
@@ -281,13 +282,6 @@ internal class MessageReader(
         return MessageTextCleanup.isShortCodeSender(message.from, sender.takeUnless { chat.isGroup })
     }
 
-    private fun isImagePlaceholder(raw: String, cleaned: String): Boolean {
-        if (cleaned.isEmpty()) return true
-        val words = raw.trim().split(Regex("\\s+"))
-        if (raw.trim().startsWith(CAMERA_EMOJI) && words.size <= 2) return true
-        return words.singleOrNull()?.lowercase() in PHOTO_WORDS
-    }
-
     /** True when the forced local voice can't read a text of [part] (SET-12). */
     private fun cannotBeSpoken(part: ReadPart, language: VoiceLanguage): Boolean {
         val hasLocalVoice = TtsVoiceCatalog.ALL.any { it.speaks(language) }
@@ -504,13 +498,20 @@ internal class MessageReader(
         releaseCard(floorChatKey())
     }
 
-    private fun linesOf(chat: ChatSnapshot, messages: List<ChatMessage>): List<MessageCardLine> =
-        messages.filter { it.text.isNotBlank() }
+    /** The card's text lines; none when message text is never on screen (T-3). */
+    private fun linesOf(chat: ChatSnapshot, messages: List<ChatMessage>): List<MessageCardLine> {
+        if (isTextHidden()) return emptyList()
+        return messages.filter { it.text.isNotBlank() }
             .map { MessageCardLine(it.text, it.from.takeIf { _ -> chat.isGroup }) }
+    }
 
-    private fun imageOf(messages: List<ChatMessage>): String? =
-        messages.lastOrNull { it.media?.kind == PhoneMediaKind.IMAGE }?.media?.mediaId
+    /** The media id of the card's picture, or null when there is none to show (T-3). */
+    private fun imageOf(messages: List<ChatMessage>): String? {
+        if (isTextHidden()) return null
+        return messages.lastOrNull { it.media?.kind == PhoneMediaKind.IMAGE }?.media?.mediaId
+    }
 
+    private fun isTextHidden(): Boolean = settings.messagesTextDisplay() == MessageTextDisplay.NEVER
 
     /** Fills in the card's picture whenever it arrives; the read-out never waits for it. */
     private fun fetchImage(shown: ShownCard, mediaId: String) {
@@ -595,11 +596,20 @@ internal class MessageReader(
         const val MEDIA_RETRY_MS = 20_000L
         const val DEFAULT_RETRY_MS = 2_000L
         const val MIN_RETRY_MS = 500L
-        const val CAMERA_EMOJI = "\uD83D\uDCF7"
-
-        /** Placeholder texts of a picture without a caption: "photo", "foto", "image" and Russian. */
-        val PHOTO_WORDS = setOf("photo", "foto", "image", "\u0444\u043e\u0442\u043e")
     }
+}
+
+private const val CAMERA_EMOJI = "\uD83D\uDCF7"
+
+/** Placeholder texts of a picture without a caption: "photo", "foto", "image" and Russian. */
+private val PHOTO_WORDS = setOf("photo", "foto", "image", "\u0444\u043e\u0442\u043e")
+
+/** True when [raw], [cleaned] for its use, is no caption but stands for a picture alone. */
+internal fun isImagePlaceholder(raw: String, cleaned: String): Boolean {
+    if (cleaned.isEmpty()) return true
+    val words = raw.trim().split(Regex("\\s+"))
+    if (raw.trim().startsWith(CAMERA_EMOJI) && words.size <= 2) return true
+    return words.singleOrNull()?.lowercase() in PHOTO_WORDS
 }
 
 /** True when the driver asked for the read-out, so silence needs an explanation. */

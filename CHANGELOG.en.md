@@ -8,6 +8,19 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+## [5.0.0-fork.11] - 2026-12-27
+
+Checked with automated tests and on an emulator; not yet with a real phone or in the car.
+
+### Added
+- Messages: choose when the text of a message is on screen (Settings, Assistant, Messages): as soon as it arrives, only while it is read aloud, or never.
+- Messages: mute a contact or group from the message strip, for this trip with one tap, or for 1, 4 or 12 hours or always. The same panel mutes everyone for the trip or for 1, 4 or 12 hours.
+- Messages: a "Muted chats" page shows who is muted and until when. Remove a mute there, or search your contacts to add one.
+- Messages: choose whether messages that are still unread on the phone are announced when a mute ends.
+
+### Fixed
+- Settings: the on-screen keyboard no longer covers the lower part of a settings page.
+
 ## [5.0.0-fork.10] - 2026-12-27
 
 Checked with automated tests; not yet checked in the car or with a live model.

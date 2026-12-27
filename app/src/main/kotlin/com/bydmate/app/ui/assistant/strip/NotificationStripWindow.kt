@@ -21,6 +21,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.setViewTreeLifecycleOwner
@@ -45,10 +47,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * Placement follows the live obstacles ([computeStripPlacement]): the measured pill/dialog
  * rectangles of [ListeningOverlay] when the voice overlay is up (otherwise the screen bounds and
  * system-bar insets), and the live card rectangle from [CardWindow.lastMetrics]. It is re-checked
- * when the strip shows and every [POLL_MS] while it is shown, so a dragged pill, a card on any of
- * the four sides or a dragged card is avoided; the strip moves to bottom center, then to a free
- * top corner, then to the bottom corners. The display profile, insets and fallback geometry are
- * cached and invalidated on configuration changes, so polling does not re-read display services.
+ * when the strip shows, when the content height changes and every [POLL_MS] while it is shown, so
+ * a dragged pill, a card on any of the four sides or a dragged card is avoided; the strip moves to
+ * bottom center, then to a free top corner, then to the bottom corners. While the mute panel is
+ * open it keeps its slot as long as that is clear. The display profile, insets and fallback
+ * geometry are cached and invalidated on configuration changes, so polling does not re-read
+ * display services.
+ *
+ * The window wraps its content height, so it takes no more touches than the strip covers.
  *
  * All window work runs on the main thread. Every [dispatch] posts to the main looper (never runs
  * inline), so operations enqueued by [Notifier] while holding its lock execute in the same order
@@ -73,15 +79,14 @@ internal class NotificationStripWindow(
     private var textSize: CardTextSize = CardTextSize.STANDARD
     private var displayCache: StripDisplay? = null
 
+    /** Measured height of the drawn strip; 0 until the window measured it. */
+    private var contentHeightPx = 0
+
+    private val relayout = Runnable { relayoutShown() }
+
     private val poll = Runnable {
-        val view = shownView ?: return@Runnable
-        val placement = placementFor()
-        val previous = currentPlacement
-        currentPlacement = placement
-        window?.let { handle -> updateLayout(handle, placement) }
-        if (previous?.widthPx != placement.widthPx || previous?.heightPx != placement.heightPx) {
-            state.value = StripPresentation(view, stripLabels(appContext, view), textSize)
-        }
+        if (shownView == null) return@Runnable
+        relayoutShown()
         armPoll()
     }
 
@@ -109,7 +114,7 @@ internal class NotificationStripWindow(
                 onResult(false)
                 return@Runnable
             }
-            val placement = placementFor()
+            val placement = placementFor(view)
             val handle = window ?: attach(placement)
             if (handle == null) {
                 onResult(false)
@@ -117,7 +122,7 @@ internal class NotificationStripWindow(
             }
             currentPlacement = placement
             updateLayout(handle, placement)
-            state.value = StripPresentation(view, stripLabels(appContext, view), textSize)
+            state.value = StripPresentation(view, stripLabels(appContext, view), textSize, placement.isAtBottom)
             armPoll()
             onResult(true)
         })
@@ -128,6 +133,8 @@ internal class NotificationStripWindow(
             shownView = null
             currentPlacement = null
             main.removeCallbacks(poll)
+            main.removeCallbacks(relayout)
+            contentHeightPx = 0
             state.value = null
             val handle = window ?: return@Runnable
             window = null
@@ -140,19 +147,38 @@ internal class NotificationStripWindow(
         main.postDelayed(poll, POLL_MS)
     }
 
-    /** Strip placement against the live pill/dialog and card rectangles. */
-    private fun placementFor(): StripPlacement {
+    /** Places the shown strip again and turns the mute panel towards the screen's free side. */
+    private fun relayoutShown() {
+        val view = shownView ?: return
+        val placement = placementFor(view)
+        currentPlacement = placement
+        window?.let { handle -> updateLayout(handle, placement) }
+        state.value = state.value?.copy(isPanelAbove = placement.isAtBottom)
+    }
+
+    /** Strip placement of [view] against the live pill/dialog and card rectangles. */
+    private fun placementFor(view: StripView): StripPlacement {
         val display = display()
         val geometry = ListeningOverlay.overlayGeometry.value ?: display.fallbackGeometry
-        val size = computeStripSize(geometry, display.profile)
+        val maxWidthDp = if (view.hasMute) STRIP_MUTE_MAX_WIDTH_DP else STRIP_MAX_WIDTH_DP
+        val size = computeStripSize(geometry, display.profile, maxWidthDp)
         return computeStripPlacement(
             StripPlacementRequest(
                 geometry = geometry,
                 profile = display.profile,
-                size = size,
+                size = size.copy(heightPx = contentHeightPx.takeIf { it > 0 } ?: size.heightPx),
                 cardRect = liveCardRect(),
+                preferredSlot = currentPlacement?.slot?.takeIf { view.mutePanel != null },
             ),
         )
+    }
+
+    /** Places the window again after the current layout pass when the drawn height changed. */
+    private fun onContentHeight(heightPx: Int) {
+        if (heightPx == contentHeightPx) return
+        contentHeightPx = heightPx
+        main.removeCallbacks(relayout)
+        main.post(relayout)
     }
 
     /**
@@ -179,7 +205,7 @@ internal class NotificationStripWindow(
             val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val params = WindowManager.LayoutParams(
                 placement.widthPx,
-                placement.heightPx,
+                WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -218,12 +244,11 @@ internal class NotificationStripWindow(
     private fun updateLayout(handle: StripWindowHandle, placement: StripPlacement) {
         val params = handle.params
         val moved = params.x != placement.xPx || params.y != placement.yPx
-        val resized = params.width != placement.widthPx || params.height != placement.heightPx
+        val resized = params.width != placement.widthPx
         if (!moved && !resized) return
         params.x = placement.xPx
         params.y = placement.yPx
         params.width = placement.widthPx
-        params.height = placement.heightPx
         val update = runCatching { handle.windowManager.updateViewLayout(handle.view, params) }
         update.onFailure { error ->
             // A stale/removed window or rejected display leaves the last layout in place; the
@@ -243,9 +268,17 @@ internal class NotificationStripWindow(
                 progress = progress,
                 onAction = { onActionTapped(current) },
                 onClose = { listener?.onCloseTapped() },
+                muteActions = muteActionsFor(current.view.presentationId),
+                modifier = Modifier.onSizeChanged { onContentHeight(it.height) },
             )
         }
     }
+
+    private fun muteActionsFor(presentationId: Long) = StripMuteActions(
+        onPanelToggle = { listener?.onMutePanelTapped(presentationId) },
+        onScopeSelect = { scope -> listener?.onMuteScopeTapped(presentationId, scope) },
+        onMute = { scope, duration -> listener?.onMuteTapped(presentationId, scope, duration) },
+    )
 
     /** Routes the strip's single action button: Call back on a missed call, Play otherwise. */
     private fun onActionTapped(presentation: StripPresentation) {
@@ -253,6 +286,9 @@ internal class NotificationStripWindow(
         if (presentation.view.hasCallBack) taps.onCallBackTapped() else taps.onPlayTapped()
     }
 }
+
+private val StripPlacement.isAtBottom: Boolean
+    get() = slot == StripSlot.BOTTOM_CENTER || slot == StripSlot.BOTTOM_LEFT || slot == StripSlot.BOTTOM_RIGHT
 
 /** Display profile and full-display fallback geometry of the strip window, cached until a configuration change. */
 private data class StripDisplay(

@@ -1,15 +1,26 @@
 package com.bydmate.app.assistant.services
 
 import com.bydmate.app.assistant.entities.EntityRef
+import com.bydmate.app.assistant.ports.MuteDuration
+import com.bydmate.app.assistant.ports.MuteScope
 import com.bydmate.app.phonelink.PhoneMedia
 
 /**
  * What the message queue's execution needs from the inbox. Calls never re-enter the queue, so
- * they may be made while it holds its lock.
+ * they may be made while it holds its lock; [onMuteChosen] is the exception.
  */
 internal interface ExchangeInbox {
     /** The chat with thread ref [chatKey], or null when it is gone or messages are off. */
     fun chat(chatKey: String): ChatSnapshot?
+
+    /** A strip with these messages was shown. */
+    fun onAnnounced(chatKey: String, messageIds: Set<String>)
+
+    /**
+     * The driver muted this chat or everyone on its strip (M-6). Calls back into the queue, so
+     * never call it while holding the queue's lock.
+     */
+    fun onMuteChosen(chatKey: String, scope: MuteScope, duration: MuteDuration)
 
     /** A read-out of these messages started. */
     fun onPresented(chatKey: String, messageIds: Set<String>)
@@ -47,6 +58,8 @@ internal data class ChatSnapshot(
     val senderE164: String?,
     val isSilentGroup: Boolean,
     val messages: List<ChatMessage>,
+    /** A mute in force covers this chat: it is read only when the driver asks (M-1). */
+    val isMuted: Boolean = false,
 ) {
     val unplayedIds: List<String> get() = messages.filter { !it.isPlayed }.map { it.id }
 

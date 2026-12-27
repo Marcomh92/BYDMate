@@ -108,6 +108,7 @@ private enum class AssistantPage(val subpage: String?) {
     PHONE_LINK(SettingsSearchIndex.SUBPAGE_ASSISTANT_PHONE_LINK),
     CALENDAR(SettingsSearchIndex.SUBPAGE_ASSISTANT_CALENDAR),
     MESSAGES(SettingsSearchIndex.SUBPAGE_ASSISTANT_MESSAGES),
+    MUTED_CHATS(SettingsSearchIndex.SUBPAGE_ASSISTANT_MUTED_CHATS),
     CALLS(SettingsSearchIndex.SUBPAGE_ASSISTANT_CALLS),
     PROACTIVE(SettingsSearchIndex.SUBPAGE_ASSISTANT_PROACTIVE),
     ;
@@ -195,7 +196,7 @@ internal fun VoiceSettingsContent(
     }
 
     BackHandler(enabled = page != AssistantPage.MAIN) {
-        openPage(AssistantPage.MAIN)
+        openPage(if (page == AssistantPage.MUTED_CHATS) AssistantPage.MESSAGES else AssistantPage.MAIN)
     }
 
     // RECORD_AUDIO permission flow for the main assistant switch.
@@ -356,6 +357,10 @@ internal fun VoiceSettingsContent(
             viewModel = viewModel,
             onBack = { openPage(AssistantPage.MAIN) },
             onOpenPhoneLink = openPhoneLink,
+            onOpenMutedChats = { openPage(AssistantPage.MUTED_CHATS) },
+        )
+        AssistantPage.MUTED_CHATS -> AssistantMutedChatsPage(
+            onBack = { openPage(AssistantPage.MESSAGES) },
         )
         AssistantPage.CALLS -> AssistantCallsPage(
             state = state,
@@ -372,8 +377,12 @@ internal fun VoiceSettingsContent(
     }
 }
 
+/** Back row of an assistant subpage; [label] names the page it returns to. */
 @Composable
-internal fun AssistantBackRow(onBack: () -> Unit) {
+internal fun AssistantBackRow(
+    onBack: () -> Unit,
+    label: String = stringResource(R.string.settings_section_voice_agent),
+) {
     val colors = BydTheme.colors
     Row(
         modifier = Modifier
@@ -392,7 +401,7 @@ internal fun AssistantBackRow(onBack: () -> Unit) {
             modifier = Modifier.size(24.dp),
         )
         Text(
-            text = stringResource(R.string.settings_section_voice_agent),
+            text = label,
             color = colors.textSecondary,
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,

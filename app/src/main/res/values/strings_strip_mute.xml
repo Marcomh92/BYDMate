@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Mute control of the notification strip: the split button and its panel. -->
+    <string name="assistant_strip_mute_trip" tools:ignore="MissingTranslation">Поездка</string>
+    <string name="assistant_strip_mute_trip_description" tools:ignore="MissingTranslation">Отключить уведомления этого чата на поездку</string>
+    <string name="assistant_strip_mute_open" tools:ignore="MissingTranslation">Варианты отключения уведомлений</string>
+    <string name="assistant_strip_mute_close" tools:ignore="MissingTranslation">Закрыть варианты отключения</string>
+    <string name="assistant_strip_mute_everyone" tools:ignore="MissingTranslation">Все</string>
+    <string name="assistant_strip_mute_one_hour" tools:ignore="MissingTranslation">1 час</string>
+    <string name="assistant_strip_mute_four_hours" tools:ignore="MissingTranslation">4 часа</string>
+    <string name="assistant_strip_mute_twelve_hours" tools:ignore="MissingTranslation">12 часов</string>
+    <string name="assistant_strip_mute_always" tools:ignore="MissingTranslation">Всегда</string>
+</resources>

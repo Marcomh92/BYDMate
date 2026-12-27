@@ -1,6 +1,8 @@
 package com.bydmate.app.phonelink
 
 import com.bydmate.app.assistant.core.AssistantSettings
+import com.bydmate.app.assistant.core.PhoneContentAccess
+import com.bydmate.app.assistant.core.PhoneContentKind
 import com.bydmate.app.phonelink.protocol.JsonValue
 import com.bydmate.app.phonelink.protocol.Lp14Vectors
 import com.bydmate.app.phonelink.protocol.MessagesCodecs
@@ -8,12 +10,17 @@ import com.bydmate.app.phonelink.protocol.MessagesActiveResponse
 import com.bydmate.app.phonelink.protocol.Operation
 import com.bydmate.app.phonelink.protocol.SessionCodecs
 import com.bydmate.app.phonelink.protocol.SessionSettingsResponse
+import com.bydmate.app.phonelink.protocol.SessionStatus
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -143,20 +150,78 @@ class LinkFirstExchangeTest {
         assertEquals(null, harness.storedCapture())
     }
 
+    // The ready signal drives the catch-up after a mute (M-8, M-9).
+
+    private suspend fun TestScope.signalsOf(
+        backlogMin: Int = 15,
+        status: SessionStatus = Lp14Vectors.vectorStatus(),
+        phoneContent: PhoneContentAccess? = null,
+        failure: LinkFailure? = null,
+    ): List<String> {
+        val harness = harness(backgroundScope, backlogMin, phoneContent)
+        harness.backend.failure = failure
+        val signals = mutableListOf<String>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            harness.bus.messagesActive.collect { signals += "backlog" }
+        }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            harness.bus.messagesReady.collect { signals += "ready" }
+        }
+        harness.exchange.run(status)
+        runCurrent()
+        return signals
+    }
+
+    @Test
+    fun `the ready signal follows the backlog`() = runTest {
+        assertEquals(listOf("backlog", "ready"), signalsOf())
+    }
+
+    @Test
+    fun `the ready signal is published when the backlog is switched off`() = runTest {
+        assertEquals(listOf("ready"), signalsOf(backlogMin = 0))
+    }
+
+    @Test
+    fun `the ready signal is published when the backlog request failed`() = runTest {
+        assertEquals(listOf("ready"), signalsOf(failure = LinkFailure(LinkStatus.FAILED)))
+    }
+
+    @Test
+    fun `no ready signal while messages are switched off`() = runTest {
+        val noMessages = mockk<PhoneContentAccess> {
+            every { allows(any()) } answers { firstArg<PhoneContentKind>() != PhoneContentKind.MESSAGES }
+        }
+
+        assertEquals(emptyList<String>(), signalsOf(phoneContent = noMessages))
+    }
+
+    @Test
+    fun `no ready signal while the phone has messages not ready`() = runTest {
+        val status = Lp14Vectors.vectorStatus().copy(capabilities = emptyMap())
+
+        assertEquals(emptyList<String>(), signalsOf(status = status))
+    }
+
     private class Harness(
         val backend: RecordingBackend,
         val exchange: LinkFirstExchange,
         val refreshes: () -> Int,
         val storedCapture: () -> String?,
+        val bus: LinkPushBus,
     )
 
-    private fun harness(scope: CoroutineScope): Harness {
+    private fun harness(
+        scope: CoroutineScope,
+        backlogMin: Int = 15,
+        phoneContent: PhoneContentAccess? = null,
+    ): Harness {
         val backend = RecordingBackend()
         val settings = mockk<AssistantSettings>(relaxed = true)
         every { settings.messagesApps() } returns setOf("com.whatsapp")
         every { settings.messagesSavedLinks() } returns true
         every { settings.messagesLinkDays() } returns 7
-        every { settings.messagesBacklogMin() } returns 15
+        every { settings.messagesBacklogMin() } returns backlogMin
         val pairingStore = mockk<LinkPairingStore>(relaxed = true)
         var stored: String? = null
         every { pairingStore.captureSettings() } answers { stored }
@@ -166,16 +231,18 @@ class LinkFirstExchangeTest {
         val calendarCache = mockk<LinkCalendarCache>(relaxed = true)
         var refreshes = 0
         coEvery { calendarCache.refresh() } answers { refreshes++; true }
+        val bus = LinkPushBus(scope)
         val exchange = LinkFirstExchange(
             backend = backend,
             client = client,
             settings = settings,
             pairingStore = pairingStore,
-            pushBus = LinkPushBus(scope),
+            pushBus = bus,
             calendarCache = calendarCache,
             trace = LinkTrace { 0L },
             scope = scope,
+            phoneContent = phoneContent,
         )
-        return Harness(backend, exchange, { refreshes }, { stored })
+        return Harness(backend, exchange, { refreshes }, { stored }, bus)
     }
 }
