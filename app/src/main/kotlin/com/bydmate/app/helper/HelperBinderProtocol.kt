@@ -788,6 +788,20 @@ object HelperBinderProtocol {
      */
     val TX_READ_TOP_PROCS: Int = IBinder.FIRST_CALL_TRANSACTION + 77  // 78
 
+    /**
+     * Read-only audio state for the assistant output check: the last `setMCUVolume` lines of
+     * logcat and the stream volume section of `dumpsys audio`. Both commands are fixed
+     * daemon-side; the argument only picks one, so that each transaction stays short.
+     *
+     * Request: [int part (AUDIO_DIAG_MCU_LINES or AUDIO_DIAG_STREAMS)]
+     * Reply:   [int status (0=ok, -1=err), String mcuVolumeLines, String streamState], with the
+     *          string of the other part empty
+     * An old daemon without this handler makes transact return false → client returns null.
+     */
+    val TX_READ_AUDIO_DIAG: Int = IBinder.FIRST_CALL_TRANSACTION + 78  // 79
+    const val AUDIO_DIAG_MCU_LINES = 0
+    const val AUDIO_DIAG_STREAMS = 1
+
     const val COVER_OP_CLEAR = 0
     const val COVER_OP_SET = 1
     const val COVER_OP_REASSERT = 2

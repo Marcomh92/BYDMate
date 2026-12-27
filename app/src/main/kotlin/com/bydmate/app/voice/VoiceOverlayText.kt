@@ -70,6 +70,13 @@ object VoiceOverlayText {
         VoiceLanguage.NL -> "Geannuleerd"
     }
 
+    /** The numbered phrase [OutputCheck] speaks for each method, on the assistant-language axis. */
+    fun outputCheckNumber(language: VoiceLanguage, number: Int): String = when (language) {
+        VoiceLanguage.RU -> "Проверка, номер $number."
+        VoiceLanguage.NL -> "Test nummer $number."
+        else -> "Test number $number."
+    }
+
     fun internalError(language: VoiceLanguage): String = strings(language).internalError
 
     fun tempUnknown(language: VoiceLanguage): String = strings(language).tempUnknown

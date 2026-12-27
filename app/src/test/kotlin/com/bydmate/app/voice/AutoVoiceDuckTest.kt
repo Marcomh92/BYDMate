@@ -102,6 +102,78 @@ class AutoVoiceDuckTest {
         assertEquals(listOf<Int?>(20, 20), mediaRestores)
     }
 
+    @Test fun `a refused transact is asked again once the daemon arrives anew`() = runTest {
+        var answer = unsupported.copy(refused = true)
+        val d = duck(onOn = { answer })
+        d.deactivate(d.activate(duckMedia, restoreMedia))
+        assertFalse(d.mayApply())
+
+        answer = applied
+        d.recoverStuck()
+
+        assertTrue(d.mayApply())
+        d.activate(duckMedia, restoreMedia)
+        assertTrue(d.isActive())
+    }
+
+    @Test fun `a firmware verdict survives a new daemon`() = runTest {
+        val d = duck(onOn = { unsupported })
+        d.deactivate(d.activate(duckMedia, restoreMedia))
+
+        d.recoverStuck()
+
+        assertFalse(d.mayApply())
+    }
+
+    @Test fun `a refused off call keeps the marker for the next daemon`() = runTest {
+        var offAnswer: AutoVoiceReply = unsupported.copy(refused = true)
+        val d = duck(onOff = { offAnswer })
+        d.deactivate(d.activate(duckMedia, restoreMedia))
+        advanceUntilIdle()
+        assertTrue(marker())
+
+        offAnswer = applied
+        d.recoverStuck()
+        advanceUntilIdle()
+
+        assertEquals(listOf(true, false, false), calls)
+        assertFalse(marker())
+    }
+
+    @Test fun `a method without voice mode never calls the daemon and leases stay balanced`() = runTest {
+        var isAllowed = false
+        val d = AutoVoiceDuck(
+            setActive = { on -> calls += on; applied },
+            prefs = prefs,
+            scope = duckScope(),
+            offRetryDelaysMs = emptyList(),
+            allowed = { isAllowed },
+        )
+
+        val without = d.activate(duckMedia, restoreMedia)
+        d.deactivate(without)
+        advanceUntilIdle()
+        assertTrue(calls.isEmpty())
+        assertEquals(listOf<Int?>(20), mediaRestores)
+
+        isAllowed = true
+        d.deactivate(d.activate(duckMedia, restoreMedia))
+        advanceUntilIdle()
+        assertEquals("no level was left behind", listOf(true, false), calls)
+    }
+
+    @Test fun `a session that starts on a beep's pending on call waits for its answer`() = runTest {
+        val d = duck(onOn = { delay(100); applied })
+        val tone = launch { d.activateForTone() }
+        runCurrent()
+
+        d.activate(duckMedia, restoreMedia)
+
+        assertTrue("no media duck under the voice mode: $mediaDucks", mediaDucks.isEmpty())
+        assertEquals(listOf(true), calls)
+        tone.cancel()
+    }
+
     @Test fun `failed - media duck, deactivate still sends false and the marker stays`() = runTest {
         val d = duck(onOn = { failed }, onOff = { failed })
 

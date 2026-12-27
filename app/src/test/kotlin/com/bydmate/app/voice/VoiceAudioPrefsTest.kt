@@ -8,6 +8,7 @@ import io.mockk.every
 import io.mockk.mockk
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -274,6 +275,50 @@ class VoiceAudioPrefsTest {
         }
     }
 
+    @Test fun `byd streams keep their place though they read as media, and the saved method goes first`() {
+        for (route in AssistantOutputRoute.entries) {
+            for (legacy in listOf(true, false)) {
+                assertEquals(
+                    "route $route legacy $legacy",
+                    VoiceAudioPrefs.outputRouteCandidates(route, legacy),
+                    VoiceAudioPrefs.trackCandidates(route, legacy),
+                )
+            }
+        }
+
+        val saved = AssistantOutputMethod.CALL_USAGE
+        val plain = VoiceAudioPrefs.trackCandidates(AssistantOutputRoute.VOICE, false)
+        assertEquals(
+            listOf(saved.candidate) + plain,
+            VoiceAudioPrefs.trackCandidates(AssistantOutputRoute.VOICE, false, saved),
+        )
+    }
+
+    @Test fun `only a communication method is set aside during a call`() {
+        fun usable(value: String, isCall: Boolean) = VoiceAudioPrefs.usableMethod(
+            fakeSplitSharedPrefs(
+                mutableMapOf("assistant_output_route" to "voice", "assistant_output_method_voice" to value),
+            ),
+            isCall,
+        )
+
+        assertNull(usable("communication_speaker", isCall = true))
+        assertEquals(AssistantOutputMethod.CALL_USAGE_SPEAKER, usable("communication_speaker", isCall = false))
+        assertEquals(AssistantOutputMethod.STREAM_17, usable("stream_17", isCall = true))
+    }
+
+    @Test fun `a saved method counts only for its own channel and only when known`() {
+        val key = "assistant_output_method_voice"
+        fun saved(value: Any?) = VoiceAudioPrefs.savedMethod(
+            fakeSplitSharedPrefs(mutableMapOf(key to value)),
+            AssistantOutputRoute.VOICE,
+        )
+
+        assertEquals(AssistantOutputMethod.STREAM_17, saved("stream_17"))
+        assertNull(saved("stream_99"))
+        assertNull("a navigation method under the voice key", saved("stream_14"))
+        assertNull(VoiceAudioPrefs.savedMethod(throwingPrefs(), AssistantOutputRoute.VOICE))
+    }
     @Test fun `accessibility usage falls back to stream ten and stream eleven is not a known legacy stream`() {
         // The pure fallback has no public route with an accessibility primary, so pin its
         // constants directly: USAGE_ASSISTANCE_ACCESSIBILITY (11) maps to STREAM_ACCESSIBILITY

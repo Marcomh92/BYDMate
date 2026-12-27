@@ -26,6 +26,57 @@ class AutoVoiceStateTest {
         fun setSomethingElse(a: Boolean) = Unit
     }
 
+    @Suppress("UnusedParameter")
+    class OneFlagAudio {
+        val calls = mutableListOf<List<Any>>()
+        fun setAutoVoiceActiveState(a: Boolean, pkg: String) {
+            calls += listOf(a, pkg)
+        }
+    }
+
+    @Suppress("UnusedParameter")
+    class UnknownParameterAudio {
+        var calls = 0
+        fun setAutoVoiceActiveState(a: Boolean, zone: Int) {
+            calls++
+        }
+
+        fun requestVoiceDuck(on: Boolean) = Unit
+    }
+
+    @Test fun `another parameter list is filled with the flag and the stock package`() {
+        val audio = OneFlagAudio()
+
+        val result = setAutoVoiceActive(true, { null }, { audio })
+
+        assertEquals(HelperBinderProtocol.AUTO_VOICE_APPLIED, result.outcome)
+        assertEquals(listOf(listOf<Any>(true, "com.byd.autovoice")), audio.calls)
+    }
+
+    @Test fun `an unknown parameter type is not called and the related signatures are reported`() {
+        val audio = UnknownParameterAudio()
+
+        val result = setAutoVoiceActive(true, { null }, { audio })
+
+        assertEquals(HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED, result.outcome)
+        assertEquals(0, audio.calls)
+        assertTrue(result.detail, result.detail.contains("setAutoVoiceActiveState(boolean,int)"))
+        assertTrue(result.detail, result.detail.contains("requestVoiceDuck(boolean)"))
+    }
+
+    @Test fun `a throwing method reports the related signatures too`() {
+        val result = setAutoVoiceActive(true, { null }, { ThrowingAudio() })
+
+        assertTrue(result.detail, result.detail.contains("setAutoVoiceActiveState(boolean,boolean,String)"))
+    }
+
+    @Test fun `the dumpsys stream section drops the focus stack of other apps`() {
+        val dump = "Audio Focus stack\n  pack: com.other.app\nStream volumes\n- STREAM_MUSIC\nRinger mode: \n  x"
+
+        assertEquals("Stream volumes\n- STREAM_MUSIC", streamSection(dump))
+        assertEquals("", streamSection("Audio Focus stack\n  pack: com.other.app"))
+    }
+
     @Test fun `method present - applied with both flags and the stock package`() {
         val audio = RecordingAudio()
         val on = setAutoVoiceActive(true, { null }, { audio })

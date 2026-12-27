@@ -99,7 +99,9 @@ enum class CallStatus {
  * or with cards off, no number-picker card exists on that path.
  *
  * Resolution by `name` searches contacts first (unless `kind` is `place`), then places near the
- * car. The contacts search passes an epoch-ms deadline of the remaining tool budget minus
+ * car. Several contact matches are always answered with `multiple`, even when one has exactly the
+ * asked name: the model decides from its context who is meant, and the gate applies to that pick
+ * as to any other. The contacts search passes an epoch-ms deadline of the remaining tool budget minus
  * [AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS]; a phonebook still loading at that deadline is
  * answered with `contacts_loading` and the loading hint, without a place fallthrough (D1.2,
  * D1.4). On an open lookup (no `kind: contact`), a contacts failure for any reason other than a
@@ -284,7 +286,7 @@ class CallTool @Inject constructor(
             CallStatus.MULTIPLE,
             "matches" to entities.map { ModelViews.contactSummary(it).toPayload() },
             "total_found" to maxOf(outcome.totalFound, entities.size),
-            hint = multipleHint(cardsEnabled),
+            hint = contactMultipleHint(cardsEnabled),
         )
     }
 
@@ -509,6 +511,10 @@ class CallTool @Inject constructor(
     /** `multiple` hint: with cards on it offers `show_list`; with cards off it asks aloud only. */
     private fun multipleHint(cardsEnabled: Boolean): String = if (cardsEnabled) MULTIPLE_HINT else MULTIPLE_HINT_VOICE
 
+    /** `multiple` hint for contacts: lets the model pick the clearly meant person before it asks. */
+    private fun contactMultipleHint(cardsEnabled: Boolean): String =
+        "$CLEAR_CONTACT_RULE ${multipleHint(cardsEnabled)}"
+
     /** `choose_number` when a choose-number confirmation card was staged and cards are on: a tap confirms. */
     private fun chooseNumberResult(
         ref: EntityRef,
@@ -596,6 +602,12 @@ class CallTool @Inject constructor(
                 "then call again with the chosen ref."
         const val MULTIPLE_HINT_VOICE =
             "Ask which one aloud and name the differences in one question, then call again with the chosen ref."
+        const val CLEAR_CONTACT_RULE =
+            "Judge who is meant from all you know: the driver's words, this conversation, what you " +
+                "remember about their people. If clear, call again with that ref right away without asking. " +
+                "A contact named exactly as asked is usually meant over one only mentioning that word, " +
+                "unless context points elsewhere. If the driver then says it is someone else, use another " +
+                "of these refs. If unclear:"
         const val ALREADY_CALLED_HINT = "A call was already started in this turn; this second call was not placed."
         const val NO_NUMBER_HINT = "No dialable phone number is available for this target. Tell the driver briefly."
         const val UNKNOWN_NUMBER_HINT = "No number matches that label or index. Use a label from the result or its 1-based index."

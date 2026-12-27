@@ -298,6 +298,14 @@ class SherpaTtsEngine(
     private val recordingDecoder: RecordingDecoder = MediaCodecRecordingDecoder(),
     // True while the local voice is the one selected: the model then stays loaded between uses.
     private val keepModelLoaded: () -> Boolean = { true },
+    // The output method the driver confirmed for the selected route, read at track creation.
+    private val method: () -> AssistantOutputMethod? = { null },
+    // False for the output check: only the method's own candidate, so nothing else can be heard.
+    private val allowsFallback: Boolean = true,
+    // Receives what the framework granted for every created track.
+    private val onTrackOpened: (OpenedTrack) -> Unit = {},
+    // Engaged while sound plays through a method that uses communication mode.
+    private val communicationMode: CommunicationSpeechMode? = null,
 ) : TtsEngine {
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "tts-worker") }
@@ -343,6 +351,9 @@ class SherpaTtsEngine(
     // tail replays at the start of the new utterance. Worker-thread-confined like
     // [trackFramesWritten].
     private var trackOwnerGen = 0
+
+    // The output method [track] was opened for. Worker-thread-confined like [trackFramesWritten].
+    private var trackMethod: AssistantOutputMethod? = null
 
     init {
         // With the local voice selected the very first reply after app start must not pay the
@@ -1015,8 +1026,8 @@ class SherpaTtsEngine(
         }
 
     /** Reuses the current worker-thread-confined [track] when its sample rate already matches
-     *  [sampleRate] and it carries no unplayed tail from an older generation; otherwise releases
-     *  it and creates a fresh one. A same-rate track still owned by an older generation with
+     *  [sampleRate], it was opened for the output method in use now and it carries no unplayed
+     *  tail from an older generation; otherwise releases it and creates a fresh one. A same-rate track still owned by an older generation with
      *  unplayed frames ([shouldDiscardStaleTrack]) is paused, flushed, and released instead of
      *  reused -- the flushed track object is never reused. Shared by speak(), playPcm() and the
      *  offline queue's enqueue() so a mid-reply fallback (online PCM at one rate, then a live
@@ -1029,7 +1040,8 @@ class SherpaTtsEngine(
     internal fun ensureTrackForRate(sampleRate: Int, tailOwnerGen: Int? = null): AudioTrack {
         val existing = track
         val claimGen = tailOwnerGen ?: generation.get()
-        if (existing != null && !shouldRecreateTrack(existing.sampleRate, sampleRate)) {
+        // A call sets a communication method aside, and back: the parked track has the old route.
+        if (existing != null && !shouldRecreateTrack(existing.sampleRate, sampleRate) && trackMethod == method()) {
             if (shouldDiscardStaleTrack(
                     ownerGen = trackOwnerGen,
                     claimGen = claimGen,
@@ -1102,6 +1114,8 @@ class SherpaTtsEngine(
         if (sampleRate <= 0) return
         val now = SystemClock.elapsedRealtime()
         audibleUntilMs = maxOf(audibleUntilMs, now) + writtenFrames * 1000L / sampleRate
+        // Every write passes here, so the mode is on before the first frame sounds.
+        if (method()?.usesCommunicationMode == true) communicationMode?.sync(::audible)
     }
 
     /** Test seam: queue tests pin that enqueue() must not bump the generation. */
@@ -1517,12 +1531,14 @@ class SherpaTtsEngine(
         // BYD DiLink routes STREAM_BTTS(17) to the UI "Voice" volume slider (live-validated on
         // Leopard 3, 2026-07-05). setLegacyStreamType is the only public way to target a custom
         // stream; if this firmware rejects it (exception or uninitialized track), the next
-        // candidate is tried: an explicit user route first, then the capability-detected
-        // default chain (BYD stream then accessibility/navigation usage). Android 10 head units
-        // use the navigation stream and usage as their default (see BYD_STREAM_NAVI).
-        val legacy = LegacyHeadUnit.isAndroid10
+        // candidate is tried: the confirmed method, an explicit user route, then the
+        // capability-detected default chain (BYD stream then accessibility/navigation usage).
+        // Candidates on the media stream come last (VoiceAudioPrefs.trackCandidates). Android 10
+        // head units use the navigation stream and usage as their default (see BYD_STREAM_NAVI).
         val routePref = route()
-        val candidates = VoiceAudioPrefs.outputRouteCandidates(routePref, legacy)
+        val saved = method()
+        trackMethod = saved
+        val candidates = candidatesFor(routePref, saved)
         val chosen = resolveTrack(candidates, format, bufLen)
         val result = chosen.track
         if (result.state != AudioTrack.STATE_INITIALIZED) {
@@ -1547,19 +1563,37 @@ class SherpaTtsEngine(
             val applied = runCatching { result.setStartThresholdInFrames(requested) }.getOrNull()
             Log.i(TAG, "start threshold: requested=$requested applied=$applied")
         }
+        // What the framework really gave the track: firmware may remap the requested route.
+        val grantedStream = runCatching { result.streamType }.getOrNull()
+        val grantedUsage = runCatching { result.audioAttributes.usage }.getOrNull()
         Log.i(
             TAG,
             "track created: rate=$sampleRate state=${result.state} ${routeText(chosen.candidate)} " +
                 "route=${routePref.prefValue} viaFallback=${chosen.viaFallback} gain=$appliedGain",
         )
+        Log.i(TAG, "track granted: stream=$grantedStream usage=$grantedUsage")
         publishOpenedStream(chosen.candidate, routePref)
+        onTrackOpened(OpenedTrack(chosen.candidate, grantedStream, grantedUsage))
         return result
     }
 
+    private fun candidatesFor(
+        routePref: AssistantOutputRoute,
+        saved: AssistantOutputMethod?,
+    ): List<RouteCandidate> {
+        if (!allowsFallback && saved != null) return listOf(saved.candidate)
+        return VoiceAudioPrefs.trackCandidates(routePref, LegacyHeadUnit.isAndroid10, saved)
+    }
+
     // Publishes the stream of the opened track to the media policy and logs it when it changed.
+    // A confirmed method was heard with the media volume at zero, so it never shares that stream,
+    // whatever the framework maps it to. One that needs the voice mode only proved that while the
+    // mode is on, and then the media policy leaves the volume alone anyway.
     private fun publishOpenedStream(candidate: RouteCandidate, routePref: AssistantOutputRoute) {
         val record = speechStream ?: return
-        val stream = VoiceAudioPrefs.streamTypeForCandidate(candidate)
+        val saved = method()
+        val hasOwnVolume = saved != null && !saved.usesVoiceMode && saved.candidate == candidate
+        val stream = if (hasOwnVolume) null else VoiceAudioPrefs.streamTypeForCandidate(candidate)
         if (record.publish(stream, routePref)) {
             Log.i(TAG, "speech stream resolved: stream=$stream ${routeText(candidate)} route=${routePref.prefValue}")
         }
@@ -1591,7 +1625,7 @@ class SherpaTtsEngine(
         val primary = candidates.first()
         return createTrackWithFallback(
             primary = {
-                newTrack(attributesFor(primary), format, bufLen)
+                newTrack(primary.toAudioAttributes(), format, bufLen)
                     .takeIfInitialized()
                     ?.let { ChosenTrack(primary, it, viaFallback = false) }
             },
@@ -1611,7 +1645,7 @@ class SherpaTtsEngine(
         var unresolved: AudioTrack? = null
         var failure: Throwable? = null
         for (candidate in candidates) {
-            val attempt = runCatching { newTrack(attributesFor(candidate), format, bufLen) }
+            val attempt = runCatching { newTrack(candidate.toAudioAttributes(), format, bufLen) }
             val track = attempt.getOrNull()
             when {
                 track == null -> failure = attempt.exceptionOrNull()
@@ -1639,12 +1673,6 @@ class SherpaTtsEngine(
         is RouteCandidate.Usage -> "usage=${candidate.usage}"
     }
 
-    /** Builds [AudioAttributes] for one output-route candidate. */
-    private fun attributesFor(candidate: RouteCandidate): AudioAttributes = when (candidate) {
-        is RouteCandidate.Stream -> streamAttributes(candidate.streamType)
-        is RouteCandidate.Usage -> speechAttributes(candidate.usage)
-    }
-
     private fun newTrack(attrs: AudioAttributes, format: AudioFormat, bufLen: Int) = AudioTrack(
         attrs, format, bufLen, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE,
     )
@@ -1652,14 +1680,6 @@ class SherpaTtsEngine(
     private fun AudioTrack.takeIfInitialized(): AudioTrack? =
         if (state == AudioTrack.STATE_INITIALIZED) this
         else { runCatching { release() }; null }
-
-    private fun streamAttributes(stream: Int): AudioAttributes =
-        AudioAttributes.Builder().setLegacyStreamType(stream).build()
-
-    private fun speechAttributes(usage: Int): AudioAttributes = AudioAttributes.Builder()
-        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-        .setUsage(usage)
-        .build()
 
     // Not private: awaitDrain is a pure poll loop exercised directly by SherpaTtsEngineTest
     // (no real AudioTrack/JNI needed) to pin the barge-in-frees-the-worker-promptly behaviour.

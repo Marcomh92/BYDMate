@@ -1492,6 +1492,34 @@
     <string name="settings_assistant_media_mute" tools:ignore="MissingTranslation">Mute</string>
     <string name="settings_assistant_media_pause" tools:ignore="MissingTranslation">Pause</string>
     <string name="settings_assistant_audio_hint" tools:ignore="MissingTranslation">Assistant volume is a digital adjustment relative to the selected system channel volume.</string>
+    <string name="settings_output_check_title" tools:ignore="MissingTranslation">Output channel test</string>
+    <string name="settings_output_check_button" tools:ignore="MissingTranslation">Test</string>
+    <string name="settings_output_check_hint" tools:ignore="MissingTranslation">Find in the car which method plays at the volume of the selected channel.</string>
+    <string name="settings_output_check_auto_hint" tools:ignore="MissingTranslation">Select Voice, Navigation or Notifications to run the test.</string>
+    <string name="settings_output_check_saved" tools:ignore="MissingTranslation">Chosen method: %1$s</string>
+    <string name="settings_output_check_intro" tools:ignore="MissingTranslation">Numbered phrases are played in different ways while the media volume is 0. Then tap the one you heard at the right volume.</string>
+    <string name="settings_output_check_start" tools:ignore="MissingTranslation">Start</string>
+    <string name="settings_output_check_again" tools:ignore="MissingTranslation">Play again</string>
+    <string name="settings_output_check_clear" tools:ignore="MissingTranslation">Clear choice</string>
+    <string name="settings_output_check_close" tools:ignore="MissingTranslation">Close</string>
+    <string name="settings_output_check_blocked" tools:ignore="MissingTranslation">The test cannot run during a call or while the assistant is active. Try again later.</string>
+    <string name="settings_output_check_playing" tools:ignore="MissingTranslation">Playing %1$d of %2$d: %3$s</string>
+    <string name="settings_output_check_question" tools:ignore="MissingTranslation">Which phrase did you hear at the right volume?</string>
+    <string name="settings_output_check_none" tools:ignore="MissingTranslation">None of these</string>
+    <string name="settings_output_check_voice_mode_failed" tools:ignore="MissingTranslation">The car did not switch on voice mode, so that method was not played.</string>
+    <string name="settings_output_check_voice_mode_stuck" tools:ignore="MissingTranslation">The car did not confirm that voice mode is off, so the test cannot be trusted. Restart the head unit, then run the test again.</string>
+    <string name="settings_output_method_stream_6" tools:ignore="MissingTranslation">Stream 6 (Bluetooth calls)</string>
+    <string name="settings_output_method_voice_mode_17" tools:ignore="MissingTranslation">Voice mode + stream 17</string>
+    <string name="settings_output_method_stream_17" tools:ignore="MissingTranslation">Stream 17</string>
+    <string name="settings_output_method_assistant" tools:ignore="MissingTranslation">Assistant audio</string>
+    <string name="settings_output_method_accessibility" tools:ignore="MissingTranslation">Accessibility audio</string>
+    <string name="settings_output_method_call" tools:ignore="MissingTranslation">Voice communication</string>
+    <string name="settings_output_method_call_speaker" tools:ignore="MissingTranslation">Voice communication on speakers</string>
+    <string name="settings_output_method_stream_14" tools:ignore="MissingTranslation">Stream 14</string>
+    <string name="settings_output_method_stream_15" tools:ignore="MissingTranslation">Stream 15</string>
+    <string name="settings_output_method_navigation" tools:ignore="MissingTranslation">Navigation guidance</string>
+    <string name="settings_output_method_notification_event" tools:ignore="MissingTranslation">Notification event</string>
+    <string name="settings_output_method_notification" tools:ignore="MissingTranslation">Notification</string>
 
     <!-- Agent identity: name + persona + gender -->
     <string name="settings_agent_name_label">Agent name</string>

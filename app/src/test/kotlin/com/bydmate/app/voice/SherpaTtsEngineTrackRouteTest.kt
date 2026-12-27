@@ -3,8 +3,10 @@ package com.bydmate.app.voice
 import android.media.AudioAttributes
 import android.media.AudioTrack
 import io.mockk.mockk
+import io.mockk.verify
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -145,6 +147,80 @@ class SherpaTtsEngineTrackRouteTest {
         assertEquals(listOf(14), FakeAudioAttributesBuilderShadow.legacyStreams)
         assertEquals(0, FakeAudioTrackShadow.releases)
         assertTrue(FakeAudioTrackShadow.volumes.isEmpty())
+    }
+
+    private fun methodEngine(
+        record: SpeechStreamRecord? = null,
+        method: AssistantOutputMethod = AssistantOutputMethod.NOTIFICATION_USAGE,
+        allowsFallback: Boolean = true,
+        opened: MutableList<OpenedTrack> = mutableListOf(),
+        communicationMode: CommunicationSpeechMode? = null,
+    ) = SherpaTtsEngine(
+        mockk(),
+        route = { method.route },
+        speechStream = record,
+        method = { method },
+        allowsFallback = allowsFallback,
+        onTrackOpened = { opened += it },
+        communicationMode = communicationMode,
+    )
+
+    private fun record() = SpeechStreamRecord(currentRoute = { AssistantOutputRoute.NOTIFICATION }, predict = { 7 })
+
+    @Test fun `the saved method opens first and counts as a volume of its own`() {
+        val record = record()
+        val opened = mutableListOf<OpenedTrack>()
+
+        methodEngine(record, opened = opened).ensureTrackForRate(22_050)
+
+        assertEquals(AudioAttributes.USAGE_NOTIFICATION, FakeAudioTrackShadow.constructions.single().usage)
+        assertNull(record.streamType())
+        assertEquals(listOf(AssistantOutputMethod.NOTIFICATION_USAGE.candidate), opened.map { it.requested })
+    }
+
+    @Test fun `a rejected saved method falls back and publishes the stream really opened`() {
+        val record = record()
+        FakeAudioTrackShadow.failNextConstructions = 1
+
+        methodEngine(record).ensureTrackForRate(22_050)
+
+        assertEquals(2, FakeAudioTrackShadow.constructions.size)
+        assertEquals(5, record.streamType())
+    }
+
+    @Test fun `the check engine tries only its method`() {
+        FakeAudioTrackShadow.failNextConstructions = 1
+
+        assertThrows(RuntimeException::class.java) {
+            methodEngine(allowsFallback = false).ensureTrackForRate(22_050)
+        }
+
+        assertEquals(1, FakeAudioTrackShadow.constructions.size)
+    }
+
+    @Test fun `only a communication method takes the communication mode when audio is written`() {
+        val cases = mapOf(AssistantOutputMethod.CALL_USAGE_SPEAKER to 1, AssistantOutputMethod.CALL_USAGE to 0)
+        for ((method, expected) in cases) {
+            val mode = mockk<CommunicationSpeechMode>(relaxed = true)
+            val engine = methodEngine(method = method, communicationMode = mode)
+
+            engine.playPcm(FloatArray(100), 22_050)
+
+            verify(exactly = expected) { mode.sync(any()) }
+            engine.stop()
+        }
+    }
+
+    @Test fun `a parked track is rebuilt when the method in use changes`() {
+        var method: AssistantOutputMethod? = AssistantOutputMethod.CALL_USAGE_SPEAKER
+        val engine = SherpaTtsEngine(mockk(), route = { AssistantOutputRoute.VOICE }, method = { method })
+        engine.ensureTrackForRate(22_050)
+
+        method = null // a call rings
+        engine.ensureTrackForRate(22_050)
+
+        assertEquals(2, FakeAudioTrackShadow.constructions.size)
+        assertEquals(listOf(17), FakeAudioAttributesBuilderShadow.legacyStreams)
     }
 
     @Test fun `gain below unity is applied to the track`() {

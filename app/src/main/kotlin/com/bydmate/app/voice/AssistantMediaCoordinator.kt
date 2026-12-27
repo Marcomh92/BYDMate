@@ -13,6 +13,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
+/** STREAM_MUSIC level while media is paused and the firmware voice mode did not apply. */
+internal const val PAUSED_MEDIA_VOLUME = 20
+
 /**
  * Applies the user's media-handling preferences to playing media across the assistant's phases.
  *
@@ -50,10 +53,25 @@ import kotlinx.coroutines.launch
  * routed through the firmware lease's media lambdas (a late firmware apply must never resume
  * paused media).
  *
+ * While the phase's action is PAUSE and this coordinator paused the player, it alone owns
+ * STREAM_MUSIC ([AudioCapture.claimPausedMedia]). Unless the firmware owns or may still take the
+ * duck, the stream goes to [PAUSED_MEDIA_VOLUME] once the player is silent (waited for a bounded
+ * time; speech that itself plays on the media stream does not wait, since silence cannot be told
+ * apart from it). A level the driver sets then is for the assistant only: the level from before is
+ * restored before the player resumes or another action takes over. When speech does not follow the
+ * media volume (`speechFollowsMediaVolume`), the stream is left alone and a driver change is
+ * adopted as a media level.
+ *
+ * The latched speaking phase holds its own [AutoVoiceDuck] lease, with or without a session, so
+ * speech outside a session also reaches the voice channel and a session ending mid-speech does not
+ * drop it. The media fallback of that lease stays with this coordinator. Outside a session, volume
+ * and focus actions wait for the lease to settle.
+ *
  * All state stays in memory and is guarded by one lock. Session/phase transitions reconcile
  * synchronously on the caller thread and preference-listener updates post to the coordinator scope,
  * with all framework calls fail-soft like [com.bydmate.app.data.automation.ActionDispatcher].
- * Nothing is persisted except the duck stack's existing crash marker.
+ * The coordinator itself persists nothing; the duck stack and the paused-media hold of
+ * [AudioCapture] keep the crash markers.
  */
 @Suppress("LongParameterList", "TooManyFunctions") // policy collaborators, test seams and one state machine
 class AssistantMediaCoordinator(
@@ -81,6 +99,8 @@ class AssistantMediaCoordinator(
     private val replyStuckTimeoutMs: Long = REPLY_STUCK_TIMEOUT_MS,
     // Minimum release grace while a session is open and speech shares the media stream.
     private val batchGapGraceMs: Long = BATCH_GAP_GRACE_MS,
+    // False when speech has its own volume: PAUSE then leaves STREAM_MUSIC where it is.
+    private val speechFollowsMediaVolume: () -> Boolean = { true },
 ) {
     private val stateLock = Any()
 
@@ -96,10 +116,18 @@ class AssistantMediaCoordinator(
     // True between enterSession() and the firmware lease settling: volume actions are deferred
     // until AutoVoiceDuck.activate() reports whether the firmware took the duck.
     private var firmwareAwaiting = false
+    // The firmware lease of the current speaking phase; null outside a phase or without firmware duck.
+    private var speakHold: SpeakHold? = null
+    // True while that lease is not settled yet; separate from the session's flag above.
+    private var speakFirmwareAwaiting = false
     // Pre-duck volume of a hold this coordinator acquired itself via AudioCapture.duckForLevel;
     // null means any live duck is owned by the existing session/automation lease.
     private var ownSavedVolume: Int? = null
     private var pausedByUs = false
+    // True while the paused-media hold is claimed on AudioCapture.
+    private var pausedMediaHeld = false
+    // Waits for the paused player to fall silent.
+    private var silenceJob: Job? = null
     private var lastSnapshot = ""
     // Action and STREAM_MUSIC level of the volume hold currently seated by this coordinator; null
     // when it holds no volume. Idempotent reconciliation skips re-applying an identical hold.
@@ -134,6 +162,7 @@ class AssistantMediaCoordinator(
     fun enterSession() {
         synchronized(stateLock) {
             sessionDepth++
+            dropFailedSpeakLeaseLocked()
             if (autoVoiceDuck.mayApply() && !autoVoiceDuck.isActive()) firmwareAwaiting = true
             reconcileLocked()
         }
@@ -157,6 +186,14 @@ class AssistantMediaCoordinator(
             firmwareAwaiting = false
             reconcileLocked()
         }
+    }
+
+    /**
+     * Called from a session lease's media restore, so a firmware duck that applied late takes effect
+     * at once. Only posts: the caller holds AutoVoiceDuck's lock.
+     */
+    fun onSessionLeaseRestore() {
+        scope.launch { onPrefsChanged() }
     }
 
     /** Re-applies the policy after a media preference changed; also wired to the prefs listener. */
@@ -239,10 +276,14 @@ class AssistantMediaCoordinator(
     }
 
     private fun reconcileLocked() {
+        // First: with an immediate dispatcher the lease settles and reconciles again inside this call.
+        syncSpeakLeaseLocked()
         refreshTtsStreamLocked()
         detectManualVolumeOverrideLocked()
         val desired = desiredActionLocked()
         val keepVolumeHold = manualOverrideLevel == null && !speechSharesMediaStream()
+        // Before any branch below ducks or resumes: the level from before the pause comes back first.
+        if (desired != MediaAction.PAUSE) releasePausedMediaLocked()
         when (desired) {
             null -> {
                 syncTransientFocusLocked(false)
@@ -258,25 +299,134 @@ class AssistantMediaCoordinator(
         logSnapshotLocked(desired)
     }
 
+    // Takes the firmware lease when the speaking phase latches and gives it back when it releases.
+    private fun syncSpeakLeaseLocked() {
+        if (!speakingActive) {
+            releaseSpeakLeaseLocked()
+            return
+        }
+        if (speakHold != null || !autoVoiceDuck.mayApply()) return
+        val hold = SpeakHold()
+        speakHold = hold
+        speakFirmwareAwaiting = true
+        scope.launch { takeSpeakLease(hold) }
+    }
+
+    // activate() suspends, so the phase may be over by the time the lease arrives.
+    private suspend fun takeSpeakLease(hold: SpeakHold) {
+        val lease = runCatching {
+            // restoreMedia runs under AutoVoiceDuck's lock, so it only posts: taking stateLock
+            // there could deadlock against deactivate, which runs under stateLock.
+            autoVoiceDuck.activate(
+                duckMedia = { null },
+                restoreMedia = { scope.launch { onSpeakLeaseRestore(hold) } },
+            )
+        }.getOrNull()
+        synchronized(stateLock) {
+            if (speakHold !== hold) {
+                lease?.let(::deactivateLocked)
+                return
+            }
+            hold.lease = lease
+            speakFirmwareAwaiting = false
+            reconcileLocked()
+        }
+    }
+
+    // The firmware may apply after the activate budget, when this coordinator already ducked the
+    // media itself: hand that hold back so both ducks are never on at once.
+    private fun onSpeakLeaseRestore(hold: SpeakHold) {
+        synchronized(stateLock) {
+            if (speakHold !== hold) return
+            if (autoVoiceDuck.isActive()) releaseOwnVolumeLocked()
+            reconcileLocked()
+        }
+    }
+
+    // AutoVoiceDuck asks the daemon only for a first level: a settled lease whose call failed would
+    // deny a new session its retry. The following reconcile takes a fresh one.
+    private fun dropFailedSpeakLeaseLocked() {
+        if (speakHold?.lease == null) return
+        if (autoVoiceDuck.isActive() || !autoVoiceDuck.mayApply()) return
+        releaseSpeakLeaseLocked()
+    }
+
+    private fun releaseSpeakLeaseLocked() {
+        val hold = speakHold ?: return
+        speakHold = null
+        speakFirmwareAwaiting = false
+        hold.lease?.let(::deactivateLocked)
+    }
+
+    private fun deactivateLocked(lease: AutoVoiceDuck.Lease) {
+        runCatching { autoVoiceDuck.deactivate(lease) }
+    }
+
     private fun reconcilePauseLocked(keepVolumeHold: Boolean) {
         // A focus substitute we held was pausing the player: capture it before abandoning focus so
         // the DUCK fallback below still settles the stream while the player is not active yet.
         val focusPausedPlayer = transientFocusHeld && playerActiveAtFocus
         syncTransientFocusLocked(false)
         if (pausedByUs) {
-            releaseOwnVolumeLocked()
-            liftForeignHoldForSharedSpeechLocked()
+            holdPausedMediaLocked()
         } else if (runCatching { pauser.pause() }.getOrDefault(false)) {
             pausedByUs = true
-            // Playback stopped: hand back our own volume hold so resume uses the user's
-            // level unless the next phase asks for a duck.
-            releaseOwnVolumeLocked()
-            liftForeignHoldForSharedSpeechLocked()
+            holdPausedMediaLocked()
         } else if (keepVolumeHold) {
             applyVolumeLocked(MediaAction.DUCK, forceWhilePaused = pausedByUs || focusPausedPlayer)
         } else {
             bypassVolumeHoldLocked()
         }
+    }
+
+    private fun holdPausedMediaLocked() {
+        // Claim first: releasing our own hold under the claim writes nothing, so media cannot get
+        // louder before the player is silent.
+        pausedMediaHeld = true
+        val followsMedia = speechFollowsMediaVolumeLocked()
+        runCatching { audioCapture.claimPausedMedia(knobSetsAssistantVolume = followsMedia) }
+        releaseOwnVolumeLocked()
+        applyPausedLevelLocked()
+    }
+
+    private fun applyPausedLevelLocked() {
+        if (runCatching { autoVoiceDuck.isActive() }.getOrDefault(false)) {
+            runCatching { audioCapture.restorePausedMedia() }
+            return
+        }
+        if (firmwareOwnsDuck() || manualOverrideLevel != null || !speechFollowsMediaVolumeLocked()) return
+        // Speech on the media stream keeps it "active", and it must be audible at once.
+        if (speechSharesMediaStream() || !audioCapture.isMusicPlaying()) {
+            runCatching { audioCapture.setPausedMediaLevel(PAUSED_MEDIA_VOLUME) }
+            return
+        }
+        if (silenceJob?.isActive == true) return
+        silenceJob = scope.launch { awaitPausedPlayerSilence() }
+    }
+
+    private fun speechFollowsMediaVolumeLocked(): Boolean =
+        runCatching { speechFollowsMediaVolume() }.getOrDefault(true)
+
+    // Gives up after a bounded time: a player that never falls silent keeps its level.
+    private suspend fun awaitPausedPlayerSilence() {
+        repeat(SILENCE_POLL_ATTEMPTS) {
+            delay(SILENCE_POLL_MS)
+            synchronized(stateLock) {
+                if (!pausedMediaHeld) return
+                if (!audioCapture.isMusicPlaying()) {
+                    reconcileLocked()
+                    return
+                }
+            }
+        }
+    }
+
+    private fun releasePausedMediaLocked() {
+        if (!pausedMediaHeld) return
+        pausedMediaHeld = false
+        silenceJob?.cancel()
+        silenceJob = null
+        runCatching { audioCapture.releasePausedMedia() }
     }
 
     // Never lower the stream speech plays on, and never re-hold after the driver took the volume
@@ -304,13 +454,6 @@ class AssistantMediaCoordinator(
         runCatching { audioCapture.setDuckLevel(Int.MAX_VALUE) }
     }
 
-    // PAUSE silences the music but not a foreign hold, which would still lower the shared speech
-    // stream; same conditions as the bypass path.
-    private fun liftForeignHoldForSharedSpeechLocked() {
-        if (manualOverrideLevel != null || firmwareOwnsDuck() || !speechSharesMediaStream()) return
-        liftForeignHoldLocked()
-    }
-
     private fun settleVolumeHoldLocked(desired: MediaAction) {
         // Settle the wanted volume BEFORE abandoning the focus substitute or resuming playback:
         // media must never come back at full volume for a moment and then drop when leaving the
@@ -330,7 +473,8 @@ class AssistantMediaCoordinator(
 
     /** True while the firmware voice duck owns media handling, or may take it after settling. */
     private fun firmwareOwnsDuck(): Boolean =
-        firmwareAwaiting || runCatching { autoVoiceDuck.isActive() }.getOrDefault(false)
+        firmwareAwaiting || (speakFirmwareAwaiting && sessionDepth == 0) ||
+            runCatching { autoVoiceDuck.isActive() }.getOrDefault(false)
 
     /** Ends the volume hold for the session when the driver changed STREAM_MUSIC by hand. */
     private fun detectManualVolumeOverrideLocked() {
@@ -428,6 +572,11 @@ class AssistantMediaCoordinator(
         Log.i(TAG, "reconcile: $snapshot")
     }
 
+    // Identity of one speaking phase's lease: a late settlement must not touch a newer phase.
+    private class SpeakHold {
+        var lease: AutoVoiceDuck.Lease? = null
+    }
+
     private companion object {
         private const val TAG = "AssistantMedia"
         // Release grace after speech really ends (raw speaking false and the reply queue no
@@ -437,5 +586,8 @@ class AssistantMediaCoordinator(
         private const val REPLY_STUCK_TIMEOUT_MS = 12_000L
         // Covers a tool round between Stage batches of one turn on the shared stream.
         private const val BATCH_GAP_GRACE_MS = 1_500L
+        // A player reports itself active for a moment after a pause: polled up to 2 s.
+        private const val SILENCE_POLL_MS = 100L
+        private const val SILENCE_POLL_ATTEMPTS = 20
     }
 }

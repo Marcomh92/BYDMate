@@ -246,7 +246,16 @@ class BackupManagerExportTest {
     fun `export leaves the voice ducking marker behind`() {
         every { appDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)", null) } answers { checkpointCursor(busy = 0) }
         context.getSharedPreferences("voice", Context.MODE_PRIVATE).edit()
-            .putInt("pre_duck_volume", 3).putBoolean("voice_enabled", true).commit()
+            .putInt("pre_duck_volume", 3).putBoolean("voice_enabled", true)
+            .putBoolean("paused_media_hold", true)
+            .putString("assistant_output_method_voice", "stream_17")
+            .putString("assistant_output_method_nav", "stream_15")
+            .putString("output_check_report", "output check: route=voice")
+            .putInt("paused_media_level", 20)
+            .putLong("paused_media_wall_ms", 1L)
+            .putLong("paused_media_elapsed_ms", 1L)
+            .putBoolean("auto_voice_maybe_on", true)
+            .commit()
 
         val zip = BackupManager(
             context, appDatabase, AppStrings(context), BackupManager.PREFS_FILES, BackupManager.EXCLUDED_PREFS_KEYS,

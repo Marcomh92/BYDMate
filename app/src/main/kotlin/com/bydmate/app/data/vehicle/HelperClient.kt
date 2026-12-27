@@ -84,7 +84,15 @@ data class ScreenBacklightReply(val outcome: Int, val status: Int, val detail: S
  * TX_SET_AUTO_VOICE answer (#353): [outcome] is one of HelperBinderProtocol.AUTO_VOICE_*, [detail]
  * the amp type the daemon read and the call it made, or the exception.
  */
-data class AutoVoiceReply(val outcome: Int, val detail: String)
+data class AutoVoiceReply(
+    val outcome: Int,
+    val detail: String,
+    /** The daemon did not take the transact (uid gate or too old): a later daemon may. */
+    val refused: Boolean = false,
+)
+
+/** TX_READ_AUDIO_DIAG answer: newline-joined lines, empty when nothing matched. */
+data class AudioDiagReply(val mcuVolumeLines: String, val streamState: String)
 
 /** Result of TX_SET_CLUSTER_COVER: outcome is HelperBinderProtocol.COVER_*, detail is raw sendInfo return. */
 data class ClusterCoverReply(val outcome: Int, val detail: Int = 0)
@@ -480,6 +488,10 @@ interface HelperClient {
      *  Null when the daemon is unreachable; AUTO_VOICE_UNSUPPORTED when it is too old to know
      *  the transaction. */
     suspend fun setAutoVoiceActive(active: Boolean): AutoVoiceReply?
+
+    /** The daemon's amplifier volume log lines and audio stream state (TX_READ_AUDIO_DIAG), for
+     *  the output check. Null when the daemon is unreachable or too old to know the transaction. */
+    suspend fun readAudioDiag(): AudioDiagReply? = null
 
     /** Starts the daemon's manual fault-code scan (TX_DTC_SCAN_START): 0 started, 1 busy, -1 refused,
      *  -2 daemon too old to know the code; null when the daemon is unreachable. */
@@ -1058,7 +1070,11 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
                 // without the method for the caller (fallback, verdict cached, marker cleared).
                 transactBodyUnlocked(
                     HelperBinderProtocol.TX_SET_AUTO_VOICE, { it.writeInt(if (active) 1 else 0) },
-                    notHandled = AutoVoiceReply(HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED, "daemon does not handle TX_SET_AUTO_VOICE"),
+                    notHandled = AutoVoiceReply(
+                        HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED,
+                        "daemon does not handle TX_SET_AUTO_VOICE",
+                        refused = true,
+                    ),
                 ) { reply ->
                     if (reply.dataAvail() < 4) return@transactBodyUnlocked null
                     AutoVoiceReply(reply.readInt(), reply.readString().orEmpty())
@@ -1067,6 +1083,23 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
                 mutex.unlock()
             }
         }
+
+    // Two transactions, so the shared lock is free between them for a voice mode call.
+    override suspend fun readAudioDiag(): AudioDiagReply? {
+        val mcu = readAudioDiagPart(HelperBinderProtocol.AUDIO_DIAG_MCU_LINES)
+        val streams = readAudioDiagPart(HelperBinderProtocol.AUDIO_DIAG_STREAMS)
+        if (mcu == null && streams == null) return null
+        return AudioDiagReply(mcu?.mcuVolumeLines.orEmpty(), streams?.streamState.orEmpty())
+    }
+
+    private suspend fun readAudioDiagPart(part: Int): AudioDiagReply? = transactParsed(
+        HelperBinderProtocol.TX_READ_AUDIO_DIAG,
+        { it.writeInt(part) },
+        timeoutMs = AUDIO_DIAG_TIMEOUT_MS,
+    ) { reply ->
+        if (reply.dataAvail() < 4 || reply.readInt() != 0) return@transactParsed null
+        AudioDiagReply(reply.readString().orEmpty(), reply.readString().orEmpty())
+    }
 
     // Two-stage budget instead of the single transactParsed timeout: the daemon plans its own work
     // against FORCE_TIMEOUT_MS — resolution capped at RESOLUTION_DEADLINE_MS 9s (atomic probe 3s +
@@ -1899,6 +1932,8 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
         /** How long [setAutoVoiceActive] waits for the channel; NO_ANSWER after that, which
          *  AutoVoiceDuck retries for an off call. */
         private const val AUTO_VOICE_LOCK_WAIT_MS = 5_000L
+        // One bounded shell read in the daemon per transaction (800 ms).
+        private const val AUDIO_DIAG_TIMEOUT_MS = 1_500L
         /** TX_READ_BATCH budget: 58 in-process transacts typically take ~100 ms; 5 s is a 50× margin. */
         const val BATCH_TIMEOUT_MS = 5_000L
         /** TX_RAISE_FREEFORM_TASK budget: two shell spawns (resolve-activity + am start).

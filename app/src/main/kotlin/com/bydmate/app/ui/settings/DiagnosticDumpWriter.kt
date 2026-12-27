@@ -653,6 +653,13 @@ class DiagnosticDumpWriter @Inject @Suppress("LongParameterList") constructor( /
                 val autoVoiceMarker = voicePrefs.getBoolean(com.bydmate.app.voice.AutoVoiceDuck.KEY_MARKER, false)
                 val autoVoiceLast = voicePrefs.getString(com.bydmate.app.voice.AutoVoiceDuck.KEY_LAST, null) ?: "(none)"
                 appendLine("auto_voice: ext_amp_type=$ampType marker=${if (autoVoiceMarker) "set" else "none"} last=$autoVoiceLast")
+                val outputMethods = com.bydmate.app.voice.AssistantOutputRoute.entries.mapNotNull { route ->
+                    com.bydmate.app.voice.VoiceAudioPrefs.savedMethod(voicePrefs, route)
+                        ?.let { "${route.prefValue}=${it.prefValue}" }
+                }
+                val selectedRoute = com.bydmate.app.voice.VoiceAudioPrefs.outputRoute(voicePrefs)
+                appendLine("output_route: ${selectedRoute.prefValue} methods=${outputMethods.joinToString().ifEmpty { "(none)" }}")
+                appendLine(com.bydmate.app.voice.OutputCheck.lastReport(voicePrefs) ?: "output check: (never run)")
             } catch (e: Exception) { appendLine("(failed to gather audio state: ${e.message})") }
 
             appendLine("--- displays ---")

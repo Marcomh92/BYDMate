@@ -2,6 +2,7 @@ package com.bydmate.app.voice
 
 import android.content.SharedPreferences
 import android.media.AudioAttributes
+import com.bydmate.app.assistant.signals.CallActivityProbe
 
 /**
  * Keys and pure resolvers for the assistant's audio output and media handling.
@@ -16,6 +17,7 @@ object VoiceAudioPrefs {
     const val PREFS_NAME = "voice"
     const val KEY_ASSISTANT_VOLUME = "assistant_volume"
     const val KEY_ASSISTANT_OUTPUT_ROUTE = "assistant_output_route"
+    const val KEY_OUTPUT_METHOD_PREFIX = "assistant_output_method_"
     const val KEY_MEDIA_ON_LISTEN = "media_on_listen"
     const val KEY_MEDIA_ON_SPEAK = "media_on_speak"
 
@@ -66,6 +68,37 @@ object VoiceAudioPrefs {
         runCatching { prefs.getString(KEY_MEDIA_ON_SPEAK, null) }.getOrNull(),
     )
 
+    /** The preference key holding the confirmed [AssistantOutputMethod] of [route]. */
+    fun outputMethodKey(route: AssistantOutputRoute): String = KEY_OUTPUT_METHOD_PREFIX + route.prefValue
+
+    /**
+     * Returns the method the driver confirmed for [route] (the selected one by default), or null
+     * when there is none or the stored value is not a method of that route.
+     */
+    fun savedMethod(
+        prefs: SharedPreferences,
+        route: AssistantOutputRoute = outputRoute(prefs),
+    ): AssistantOutputMethod? {
+        val stored = runCatching { prefs.getString(outputMethodKey(route), null) }.getOrNull()
+        return AssistantOutputMethod.forRoute(route).firstOrNull { it.prefValue == stored }
+    }
+
+    /**
+     * True when speech through [saved] has a volume apart from the media volume. A method that
+     * needs the voice mode only has one while [isVoiceModeActive].
+     */
+    fun hasOwnVolume(saved: AssistantOutputMethod?, isVoiceModeActive: Boolean): Boolean =
+        saved != null && (!saved.usesVoiceMode || isVoiceModeActive)
+
+    /**
+     * The [savedMethod] speech and beeps use right now: a method that needs communication mode is
+     * set aside while a call rings or runs, so announcements stay audible on the default route.
+     */
+    fun usableMethod(
+        prefs: SharedPreferences,
+        isCallActive: Boolean = CallActivityProbe.active(),
+    ): AssistantOutputMethod? = savedMethod(prefs)?.takeUnless { it.usesCommunicationMode && isCallActive }
+
     /** True when [key] is one of the two media-phase preference keys. */
     fun isMediaActionKey(key: String?): Boolean =
         key == KEY_MEDIA_ON_LISTEN || key == KEY_MEDIA_ON_SPEAK
@@ -114,7 +147,24 @@ object VoiceAudioPrefs {
     }
 
     /**
-     * Returns the stream type for earcons, matching the assistant's selected output route.
+     * Returns the order in which the engine tries to open a track: the [saved] method first, then
+     * [outputRouteCandidates] with the usage candidates that resolve to the media stream moved to
+     * the end. A BYD stream candidate keeps its place whatever the framework reports for it: some
+     * cars play it with its own volume while it reads as media.
+     */
+    fun trackCandidates(
+        route: AssistantOutputRoute,
+        legacyHeadUnit: Boolean,
+        saved: AssistantOutputMethod? = null,
+    ): List<RouteCandidate> {
+        val ownVolumeFirst = outputRouteCandidates(route, legacyHeadUnit)
+            .sortedBy { it is RouteCandidate.Usage && streamTypeForCandidate(it) == STREAM_MUSIC }
+        return (listOfNotNull(saved?.candidate) + ownVolumeFirst).distinct()
+    }
+
+    /**
+     * Returns the stream type for earcons without a saved method, matching the assistant's selected
+     * output route. With a saved method the beeps go through [MethodBeeper] instead.
      *
      * Earcons follow the spoken replies onto the BYD Voice/Navigation stream so they stay audible
      * while media is ducked, or onto the notification stream when that route is selected.
@@ -127,8 +177,8 @@ object VoiceAudioPrefs {
     }
 
     /**
-     * Returns the legacy volume stream assistant speech plays on for [route]: its first output
-     * candidate, matching the engine's candidate order ("first resolvable candidate wins").
+     * Returns the legacy volume stream assistant speech plays on for [route] without a saved
+     * method: the first of [trackCandidates] ("first resolvable candidate wins").
      *
      * A `Stream` candidate resolves to its own stock id (0..10) or, for a BYD custom id (17/14),
      * through the same [AudioAttributes] the engine builds its track with; an unmapped custom id
@@ -136,12 +186,13 @@ object VoiceAudioPrefs {
      * policy lowers and callers keep the speak-phase volume guard active. A `Usage` candidate
      * resolves through the device's speech attributes with a pure AOSP-equivalent fallback, so
      * an explicit stock usage route (e.g. notifications, USAGE_NOTIFICATION_EVENT) reports its
-     * own stream. Appended fallback candidates are not folded in: this is only a prediction used
-     * until the engine has opened a track (see [SpeechStreamRecord], fed by [streamTypeForCandidate]
-     * with the candidate that was really opened). Never null.
+     * own stream. Only the first candidate counts, although the engine falls back to the next ones
+     * when it cannot be opened: this is a prediction used until the engine has opened a track (see
+     * [SpeechStreamRecord], fed by [streamTypeForCandidate] with the candidate that was really
+     * opened). Never null.
      */
     fun speechOutputStreamType(route: AssistantOutputRoute, legacyHeadUnit: Boolean): Int {
-        val primary = outputRouteCandidates(route, legacyHeadUnit).firstOrNull() ?: return STREAM_MUSIC
+        val primary = trackCandidates(route, legacyHeadUnit).firstOrNull() ?: return STREAM_MUSIC
         return streamTypeForCandidate(primary)
     }
 

@@ -371,6 +371,25 @@ class VoiceModuleAudioWiringTest {
         )
     }
 
+    @Test fun `a saved output method owns the speech volume and decides the voice mode`() {
+        val backing = mutableMapOf<String, Any?>("assistant_output_route" to "voice")
+        val ctx = voiceContext(backing)
+        val helper = mockk<HelperClient>()
+        val duck = VoiceModule.provideAutoVoiceDuck(ctx, helper)
+        val record = VoiceModule.provideSpeechStreamRecord(ctx)
+
+        assertTrue(duck.mayApply())
+        assertNotNull(record.streamType())
+
+        backing["assistant_output_method_voice"] = "stream_17"
+        assertFalse(duck.mayApply())
+        assertNull(record.streamType())
+
+        backing["assistant_output_method_voice"] = "voice_mode_17"
+        assertTrue(duck.mayApply())
+        assertNotNull("no volume of its own until the voice mode is on", record.streamType())
+    }
+
     @Test
     @Config(sdk = [32], shadows = [FakeToneGeneratorShadow::class])
     fun `voice earcon follows the modern auto stream above android 10`() {

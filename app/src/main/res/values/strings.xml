@@ -1639,6 +1639,34 @@
     <string name="settings_assistant_media_mute" tools:ignore="MissingTranslation">Выключить звук</string>
     <string name="settings_assistant_media_pause" tools:ignore="MissingTranslation">Пауза</string>
     <string name="settings_assistant_audio_hint" tools:ignore="MissingTranslation">Громкость ассистента - цифровая поправка к громкости выбранного системного канала.</string>
+    <string name="settings_output_check_title" tools:ignore="MissingTranslation">Проверка канала вывода</string>
+    <string name="settings_output_check_button" tools:ignore="MissingTranslation">Проверить</string>
+    <string name="settings_output_check_hint" tools:ignore="MissingTranslation">Подберите в машине способ, который звучит с громкостью выбранного канала.</string>
+    <string name="settings_output_check_auto_hint" tools:ignore="MissingTranslation">Для проверки выберите «Голос», «Навигация» или «Уведомления».</string>
+    <string name="settings_output_check_saved" tools:ignore="MissingTranslation">Выбранный способ: %1$s</string>
+    <string name="settings_output_check_intro" tools:ignore="MissingTranslation">Прозвучат пронумерованные фразы разными способами, громкость медиа на это время будет 0. Затем отметьте фразу, прозвучавшую с правильной громкостью.</string>
+    <string name="settings_output_check_start" tools:ignore="MissingTranslation">Начать</string>
+    <string name="settings_output_check_again" tools:ignore="MissingTranslation">Повторить</string>
+    <string name="settings_output_check_clear" tools:ignore="MissingTranslation">Сбросить выбор</string>
+    <string name="settings_output_check_close" tools:ignore="MissingTranslation">Закрыть</string>
+    <string name="settings_output_check_blocked" tools:ignore="MissingTranslation">Проверка невозможна во время звонка или работы ассистента. Повторите позже.</string>
+    <string name="settings_output_check_playing" tools:ignore="MissingTranslation">Звучит %1$d из %2$d: %3$s</string>
+    <string name="settings_output_check_question" tools:ignore="MissingTranslation">Какую фразу вы услышали с правильной громкостью?</string>
+    <string name="settings_output_check_none" tools:ignore="MissingTranslation">Ни одну</string>
+    <string name="settings_output_check_voice_mode_failed" tools:ignore="MissingTranslation">Машина не включила голосовой режим, поэтому этот способ не проигрывался.</string>
+    <string name="settings_output_check_voice_mode_stuck" tools:ignore="MissingTranslation">Машина не подтвердила выключение голосового режима, поэтому результату проверки нельзя доверять. Перезагрузите головное устройство и повторите проверку.</string>
+    <string name="settings_output_method_stream_6" tools:ignore="MissingTranslation">Поток 6 (Bluetooth-вызовы)</string>
+    <string name="settings_output_method_voice_mode_17" tools:ignore="MissingTranslation">Голосовой режим + поток 17</string>
+    <string name="settings_output_method_stream_17" tools:ignore="MissingTranslation">Поток 17</string>
+    <string name="settings_output_method_assistant" tools:ignore="MissingTranslation">Звук ассистента</string>
+    <string name="settings_output_method_accessibility" tools:ignore="MissingTranslation">Спец. возможности</string>
+    <string name="settings_output_method_call" tools:ignore="MissingTranslation">Голосовая связь</string>
+    <string name="settings_output_method_call_speaker" tools:ignore="MissingTranslation">Голосовая связь через динамики</string>
+    <string name="settings_output_method_stream_14" tools:ignore="MissingTranslation">Поток 14</string>
+    <string name="settings_output_method_stream_15" tools:ignore="MissingTranslation">Поток 15</string>
+    <string name="settings_output_method_navigation" tools:ignore="MissingTranslation">Подсказки навигации</string>
+    <string name="settings_output_method_notification_event" tools:ignore="MissingTranslation">Событие уведомления</string>
+    <string name="settings_output_method_notification" tools:ignore="MissingTranslation">Уведомление</string>
 
     <!-- Agent identity: name + persona + gender -->
     <string name="settings_agent_name_label">Имя агента</string>

@@ -2,17 +2,26 @@ package com.bydmate.app.voice
 
 import android.content.SharedPreferences
 import android.media.AudioManager
+import com.bydmate.app.data.vehicle.AutoVoiceReply
+import com.bydmate.app.helper.HelperBinderProtocol
 import com.bydmate.app.split.fakeSplitSharedPrefs
+import io.mockk.Runs
+import io.mockk.coEvery
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,8 +31,12 @@ private class FakePauser(
     val events: MutableList<String>,
     var pauseResult: Boolean = true,
 ) : MediaPauseController {
+    /** Set by the cases whose player falls silent the moment it is paused. */
+    var onPause: () -> Unit = {}
+
     override fun pause(): Boolean {
         events += "pause"
+        if (pauseResult) onPause()
         return pauseResult
     }
 
@@ -74,6 +87,8 @@ private fun TestScope.rig(
     replyActive: MutableStateFlow<Boolean>? = null,
     focusPausesPlayer: Boolean = false,
     batchGapGraceMs: Long = 1_500L,
+    realDuck: AutoVoiceDuck? = null,
+    coordinatorScope: CoroutineScope? = null,
 ): Rig {
     val events = mutableListOf<String>()
     val audioState = AudioState(focusPausesPlayer = focusPausesPlayer)
@@ -111,17 +126,20 @@ private fun TestScope.rig(
     val duck = mockk<AutoVoiceDuck>().also {
         every { it.mayApply() } returns mayApply
         every { it.isActive() } answers { rig.firmwareActive }
+        // The speaking phase's own lease; its effect on the duck is steered by rig.firmwareActive.
+        coEvery { it.activate(any(), any()) } returns AutoVoiceDuck.Lease(level = true) {}
+        every { it.deactivate(any()) } just Runs
     }
     val audioCapture = AudioCapture(audioManager, fakeSplitSharedPrefs(mutableMapOf()))
     val coordinator = AssistantMediaCoordinator(
         listenAction = { rig.listenAction },
         speakAction = { rig.speakAction },
         audioCapture = audioCapture,
-        autoVoiceDuck = duck,
+        autoVoiceDuck = realDuck ?: duck,
         pauser = pauser,
         speaking = speaking,
         prefs = prefs ?: fakeSplitSharedPrefs(mutableMapOf()),
-        scope = backgroundScope,
+        scope = coordinatorScope ?: backgroundScope,
         speakReleaseGraceMs = graceMs,
         ttsStreamType = ttsStreamType,
         replyActive = replyActive,
@@ -218,6 +236,7 @@ class AssistantMediaCoordinatorTest {
 
     @Test fun `pause releases the volume hold and resumes only after the next duck is seated`() = runTest {
         val rig = rig(listen = MediaAction.DUCK, speak = MediaAction.PAUSE)
+        rig.pauser.onPause = { rig.audioState.musicActive = false }
 
         rig.coordinator.enterSession() // set:1, own hold 20
         rig.speaking.value = true
@@ -327,6 +346,7 @@ class AssistantMediaCoordinatorTest {
 
     @Test fun `leaving the session while paused keeps the pause until speech ends`() = runTest {
         val rig = rig(listen = MediaAction.DUCK, speak = MediaAction.PAUSE)
+        rig.pauser.onPause = { rig.audioState.musicActive = false }
 
         rig.coordinator.enterSession() // set:1
         rig.speaking.value = true
@@ -378,6 +398,7 @@ class AssistantMediaCoordinatorTest {
 
     @Test fun `reconciling an already-seated pause never re-pauses the transport`() = runTest {
         val rig = rig(listen = MediaAction.DUCK, speak = MediaAction.PAUSE)
+        rig.pauser.onPause = { rig.audioState.musicActive = false }
 
         rig.coordinator.enterSession()
         rig.speaking.value = true
@@ -1203,5 +1224,194 @@ class AssistantMediaCoordinatorRound3Test {
 
         rig.coordinator.leaveSession()
         assertEquals("set:20", rig.events.last())
+    }
+}
+
+/**
+ * The speaking phase's own firmware lease, over a real [AutoVoiceDuck] and a recording daemon:
+ * the daemon must hear exactly one on/off pair per phase and never be left on.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class AssistantMediaCoordinatorSpeakLeaseTest {
+
+    private val applied = AutoVoiceReply(HelperBinderProtocol.AUTO_VOICE_APPLIED, "ok")
+    private val calls = mutableListOf<Boolean>()
+
+    private fun duck(
+        scope: CoroutineScope,
+        initialVerdict: Int? = null,
+        onOn: suspend () -> AutoVoiceReply? = { applied },
+    ) = AutoVoiceDuck(
+        setActive = { on -> calls += on; if (on) onOn() else applied },
+        prefs = fakeSplitSharedPrefs(mutableMapOf()),
+        initialVerdict = initialVerdict,
+        scope = scope,
+        offRetryDelaysMs = emptyList(),
+    )
+
+    @Test fun `speech outside a session holds the firmware duck until the release grace ends`() = runTest {
+        val duck = duck(duckScope())
+        val rig = rig(speak = MediaAction.MUTE, graceMs = 100L, realDuck = duck)
+
+        rig.speaking.value = true
+        runCurrent()
+        assertEquals(listOf(true), calls)
+        assertTrue(duck.isActive())
+
+        rig.speaking.value = false
+        runCurrent()
+        advanceTimeBy(50)
+        runCurrent()
+        assertEquals(listOf(true), calls)
+
+        advanceTimeBy(100)
+        runCurrent()
+        assertEquals(listOf(true, false), calls)
+        assertFalse(duck.isActive())
+        assertTrue("media volume left alone: ${rig.events}", rig.events.isEmpty())
+    }
+
+    @Test fun `firmware unsupported falls back to the speak action and restores it`() =
+        assertMediaFallback(HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED, listOf(true))
+
+    @Test fun `firmware failure falls back to the speak action and still switches off`() =
+        assertMediaFallback(HelperBinderProtocol.AUTO_VOICE_FAILED, listOf(true, false))
+
+    private fun assertMediaFallback(outcome: Int, expectedCalls: List<Boolean>) = runTest {
+        val rig = rig(speak = MediaAction.MUTE, realDuck = duck(duckScope()) { AutoVoiceReply(outcome, "no") })
+
+        rig.speaking.value = true
+        runCurrent()
+        assertEquals(listOf("set:0"), rig.events)
+
+        rig.speaking.value = false
+        runCurrent()
+        assertEquals(listOf("set:0", "set:20"), rig.events)
+        assertEquals(expectedCalls, calls)
+    }
+
+    @Test fun `speech ending while the activate is pending leaves the firmware off and no level behind`() = runTest {
+        val gate = CompletableDeferred<AutoVoiceReply?>()
+        val duck = duck(duckScope()) { gate.await() }
+        val rig = rig(speak = MediaAction.MUTE, realDuck = duck)
+
+        rig.speaking.value = true
+        runCurrent()
+        rig.speaking.value = false
+        runCurrent()
+        gate.complete(applied)
+        runCurrent()
+
+        assertEquals(listOf(true, false), calls)
+        assertFalse(duck.isActive())
+        assertTrue("pending lease must not duck the media: ${rig.events}", rig.events.isEmpty())
+
+        // A leaked level would swallow the next phase's on and off calls.
+        rig.speaking.value = true
+        runCurrent()
+        assertTrue(duck.isActive())
+        rig.speaking.value = false
+        runCurrent()
+        assertEquals(listOf(true, false, true, false), calls)
+    }
+
+    @Test fun `a session ending mid-speech keeps the firmware duck until speech ends`() = runTest {
+        val duck = duck(duckScope())
+        val rig = rig(speak = MediaAction.MUTE, realDuck = duck)
+
+        rig.coordinator.enterSession()
+        val sessionLease = duck.activate(duckMedia = { null }, restoreMedia = {})
+        rig.coordinator.onLeaseSettled()
+        rig.speaking.value = true
+        runCurrent()
+
+        rig.coordinator.leaveSession()
+        duck.deactivate(sessionLease)
+        runCurrent()
+        assertEquals(listOf(true), calls)
+        assertTrue(duck.isActive())
+
+        rig.speaking.value = false
+        runCurrent()
+        assertEquals(listOf(true, false), calls)
+        assertTrue(rig.events.isEmpty())
+    }
+
+    @Test fun `an immediately settling lease is taken once per speaking phase`() = runTest {
+        val immediate = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        val duck = duck(immediate)
+        val rig = rig(speak = MediaAction.MUTE, realDuck = duck, coordinatorScope = immediate)
+
+        rig.speaking.value = true
+        rig.coordinator.onPrefsChanged()
+        rig.speaking.value = false
+
+        // A second level would keep the daemon on after the phase.
+        assertEquals(listOf(true, false), calls)
+        assertFalse(duck.isActive())
+        assertTrue(rig.events.isEmpty())
+    }
+
+    @Test fun `a firmware apply after the activate timeout hands the media duck back`() = runTest {
+        val gate = CompletableDeferred<AutoVoiceReply?>()
+        val duck = duck(duckScope()) { gate.await() }
+        val rig = rig(speak = MediaAction.MUTE, realDuck = duck)
+
+        rig.speaking.value = true
+        runCurrent()
+        advanceTimeBy(AutoVoiceDuck.ACTIVATE_TIMEOUT_MS + 1)
+        runCurrent()
+        assertEquals("fallback duck while the daemon is silent", 0, rig.streamVol())
+
+        gate.complete(applied)
+        runCurrent()
+        assertTrue(duck.isActive())
+        assertEquals("media must not stay ducked under voice mode", 20, rig.streamVol())
+
+        rig.speaking.value = false
+        runCurrent()
+        assertEquals(20, rig.streamVol())
+        assertFalse(duck.isActive())
+        assertEquals(listOf(true, false), calls)
+    }
+
+    @Test fun `a session starting after a failed speech activation asks the firmware again`() = runTest {
+        val replies = ArrayDeque(listOf(AutoVoiceReply(HelperBinderProtocol.AUTO_VOICE_FAILED, "boom"), applied))
+        val duck = duck(duckScope()) { replies.removeFirst() }
+        val rig = rig(speak = MediaAction.MUTE, realDuck = duck)
+
+        rig.speaking.value = true
+        runCurrent()
+        rig.coordinator.enterSession()
+        runCurrent()
+        // The session's own lease, taken after enterSession as the voice controller does.
+        val sessionLease = duck.activate(duckMedia = { null }, restoreMedia = {})
+        rig.coordinator.onLeaseSettled()
+        runCurrent()
+
+        assertEquals("on calls in $calls", 2, calls.count { it })
+        assertTrue(duck.isActive())
+
+        rig.speaking.value = false
+        runCurrent()
+        rig.coordinator.leaveSession()
+        duck.deactivate(sessionLease)
+        runCurrent()
+        assertFalse(duck.isActive())
+        assertFalse("last daemon call must be off: $calls", calls.last())
+        assertEquals(20, rig.streamVol())
+    }
+
+    @Test fun `firmware known to be unavailable is never asked`() = runTest {
+        val duck = duck(duckScope(), initialVerdict = HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED)
+        val rig = rig(speak = MediaAction.MUTE, realDuck = duck)
+
+        rig.speaking.value = true
+        runCurrent()
+        rig.speaking.value = false
+        runCurrent()
+
+        assertTrue(calls.isEmpty())
+        assertEquals(listOf("set:0", "set:20"), rig.events)
     }
 }

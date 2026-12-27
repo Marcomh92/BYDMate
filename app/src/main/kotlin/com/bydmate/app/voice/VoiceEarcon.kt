@@ -18,12 +18,15 @@ import kotlin.math.roundToInt
  * the stream is absent, [AudioManager.STREAM_MUSIC] is used instead (LIVE-1): creating a
  * `ToneGenerator` on the BYD "Voice" stream 17 where that stream does not exist crashes natively
  * with SIGFPE on Android 14, which `runCatching` cannot catch.
+ * @param methodTone plays the tone through the confirmed output method ([MethodBeeper.play]); null
+ * means there is none and the [ToneGenerator] path above applies.
  */
 class VoiceEarcon(
     private val volumePercent: () -> Int = { DEFAULT_EARCON_VOLUME_PERCENT },
     private val gain: () -> Float = { 1f },
     private val stream: () -> Int = { SherpaTtsEngine.BYD_STREAM_BTTS },
     private val streamAvailable: (Int) -> Boolean = { true },
+    private val methodTone: (tone: Int, ms: Int) -> EarconPlayback? = { _, _ -> null },
 ) {
     fun ok() = beep(ToneGenerator.TONE_PROP_ACK, 150)
     fun start() = ok()
@@ -55,6 +58,7 @@ class VoiceEarcon(
     }
 
     private fun play(tone: Int, ms: Int): EarconPlayback = runCatching {
+        methodTone(tone, ms)?.let { return it }
         val (generator, chosen) = toneGenerator()
         val started = generator.startTone(tone, ms)
         Thread { Thread.sleep((ms + 50).toLong()); generator.release() }.start()

@@ -18,8 +18,11 @@ import com.bydmate.app.phonelink.LinkState
 import com.bydmate.app.phonelink.PhoneCallState
 import com.bydmate.app.phonelink.PhoneCallStateEvent
 import com.bydmate.app.phonelink.protocol.ContractNames
+import com.bydmate.app.voice.CommunicationSpeechMode
+import java.time.Duration
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -33,6 +36,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 /**
  * P12-T1 (plan Section 4.7.4): `CallStatePort` prefers the link push over the fallbacks,
@@ -108,6 +112,49 @@ class CallControlServiceTest {
         port.onCallAudioMode(AudioManager.MODE_NORMAL)
         port.refresh()
         assertFalse(CallActivityProbe.active())
+    }
+
+    @Test
+    fun `speech in our own communication mode is not a call, a real call mode still is`() = runTest {
+        val context = RuntimeEnvironment.getApplication() as Context
+        val audioManager = context.getSystemService(AudioManager::class.java)
+        val port = AndroidCallStatePort(context)
+        var isSounding = true
+        CommunicationSpeechMode(context, { false }, backgroundScope).sync { isSounding }
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, audioManager.mode)
+        CallControlService(
+            callState = port,
+            linkStates = MutableStateFlow<LinkState>(LinkState.Disconnected),
+            phoneCallState = MutableStateFlow(event(PhoneCallState.IDLE)),
+            capabilities = MutableStateFlow(LinkCapabilities()),
+            control = FakeControlGateway(),
+            events = CallEventSink {},
+            settings = AssistantSettings(FakeSharedPreferences()),
+            scope = backgroundScope,
+            appContext = context,
+            audioModeRingingEnabled = true,
+        )
+        fun poll() {
+            advanceTimeBy(5_000)
+            runCurrent()
+        }
+
+        poll()
+        assertFalse("own mode", port.current().active)
+
+        isSounding = false
+        poll()
+        audioManager.mode = AudioManager.MODE_IN_CALL
+        poll()
+        assertTrue("phone call", port.current().active)
+
+        audioManager.mode = AudioManager.MODE_NORMAL
+        poll()
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(3))
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        poll()
+        assertTrue("another app's call", port.current().active)
+        audioManager.mode = AudioManager.MODE_NORMAL
     }
 
     @Test

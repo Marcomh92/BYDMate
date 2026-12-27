@@ -22,6 +22,8 @@ import com.bydmate.app.split.SplitPreferencesImpl
 import com.bydmate.app.util.AppStrings
 import com.bydmate.app.voice.AudioCapture
 import com.bydmate.app.voice.AutoVoiceDuck
+import com.bydmate.app.voice.OutputCheck
+import com.bydmate.app.voice.VoiceAudioPrefs
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -154,8 +156,16 @@ class BackupManager(
             // last car-off time, Section 4.13) come from AssistantSettings.BACKUP_EXCLUDED_KEYS.
             "voice" to (setOf(
                 AudioCapture.KEY_PRE_DUCK_VOLUME,
+                AudioCapture.KEY_PAUSED_MEDIA_HOLD,
+                AudioCapture.KEY_PAUSED_MEDIA_LEVEL,
+                AudioCapture.KEY_PAUSED_MEDIA_WALL_MS,
+                AudioCapture.KEY_PAUSED_MEDIA_ELAPSED_MS,
                 AutoVoiceDuck.KEY_MARKER,
+                AutoVoiceDuck.KEY_MAYBE_ON,
                 AutoVoiceDuck.KEY_LAST,
+                // The confirmed output methods and the check report depend on this car's firmware.
+                VoiceAudioPrefs.KEY_OUTPUT_METHOD_PREFIX + "*",
+                OutputCheck.KEY_LAST_REPORT,
                 // Legacy day-memory exchanges (the pre-v2 digest store): kept excluded until
                 // that data is gone from the device.
                 "agent_day_memory",

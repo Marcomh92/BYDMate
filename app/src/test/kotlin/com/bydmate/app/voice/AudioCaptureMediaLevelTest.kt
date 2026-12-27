@@ -25,7 +25,7 @@ class AudioCaptureMediaLevelTest {
         var vol: Int = 20,
         var active: Boolean = true,
         backing: MutableMap<String, Any?> = mutableMapOf(),
-        failSets: Boolean = false,
+        var failSets: Boolean = false,
     ) {
         val prefs: SharedPreferences = fakeSplitSharedPrefs(backing)
         val backingMap: MutableMap<String, Any?> = backing
@@ -159,6 +159,90 @@ class AudioCaptureMediaLevelTest {
 
         assertTrue(rig.capture.isDuckActive())
         assertEquals(20, rig.capture.pendingRestoreVolume())
+    }
+
+    // A new AudioCapture over the same prefs is the service start after a process death.
+    private fun Rig.restart() = AudioCapture(audioManager, prefs).restoreStuckDuck()
+
+    @Test fun `process death during an open paused hold restores the original from any level`() {
+        for (liveLevel in listOf(20, 33)) {
+            val rig = Rig(vol = 30)
+            rig.capture.claimPausedMedia(knobSetsAssistantVolume = true)
+            rig.capture.setPausedMediaLevel(20)
+            rig.vol = liveLevel
+
+            rig.restart()
+
+            assertEquals("live level $liveLevel", 30, rig.vol)
+            assertTrue("markers cleared", rig.backingMap.isEmpty())
+        }
+    }
+
+    @Test fun `a hold marker from before a reboot restores only over the level it set itself`() {
+        for ((liveLevel, expected) in listOf(20 to 30, 33 to 33)) {
+            val rig = Rig(vol = 30)
+            rig.capture.claimPausedMedia(knobSetsAssistantVolume = true)
+            rig.capture.setPausedMediaLevel(20)
+            // The wall clock moved on an hour while the uptime clock did not: another boot.
+            val written = rig.backingMap[AudioCapture.KEY_PAUSED_MEDIA_WALL_MS] as Long
+            rig.backingMap[AudioCapture.KEY_PAUSED_MEDIA_WALL_MS] = written - 3_600_000L
+            rig.vol = liveLevel
+
+            rig.restart()
+
+            assertEquals("live level $liveLevel", expected, rig.vol)
+            assertTrue("markers cleared", rig.backingMap.isEmpty())
+        }
+    }
+
+    // Original 30, hold at 20, and the release write is rejected.
+    private fun rigWithFailedRelease() = Rig(vol = 30).apply {
+        capture.claimPausedMedia(knobSetsAssistantVolume = true)
+        capture.setPausedMediaLevel(20)
+        failSets = true
+        capture.releasePausedMedia()
+        failSets = false
+    }
+
+    @Test fun `a failed restore is made good by the next hold unless a newer level replaced it`() {
+        val between: List<Triple<String, Rig.() -> Unit, Int>> = listOf(
+            Triple("nothing", {}, 30),
+            Triple("driver knob", { vol = 25 }, 25),
+            Triple("volume command", { capture.applyExplicitVolume(11) }, 11),
+        )
+        for ((name, change, expected) in between) {
+            val rig = rigWithFailedRelease()
+            rig.change()
+
+            rig.capture.claimPausedMedia(knobSetsAssistantVolume = true)
+            rig.capture.setPausedMediaLevel(20)
+            rig.capture.releasePausedMedia()
+
+            assertEquals(name, expected, rig.vol)
+        }
+    }
+
+    @Test fun `process death after the hold closed changes nothing`() {
+        val rig = Rig(vol = 30)
+        rig.capture.claimPausedMedia(knobSetsAssistantVolume = true)
+        rig.capture.setPausedMediaLevel(20)
+        rig.capture.releasePausedMedia()
+        rig.vol = 25
+
+        rig.restart()
+
+        assertEquals(25, rig.vol)
+    }
+
+    @Test fun `a hold over speech with its own volume leaves no death marker`() {
+        val rig = Rig(vol = 30)
+        rig.capture.claimPausedMedia(knobSetsAssistantVolume = false)
+        rig.vol = 25
+
+        rig.restart()
+
+        assertEquals(25, rig.vol)
+        assertFalse(rig.backingMap.containsKey(AudioCapture.KEY_PAUSED_MEDIA_HOLD))
     }
 
     @Test fun `mute hold restores the pre-duck volume on teardown`() {

@@ -58,6 +58,16 @@ class SpeechStreamRecordTest {
         assertEquals(3, record.streamType()) // the observed value is retained, not cleared
     }
 
+    @Test fun `an observed own volume beats the prediction until the record is forgotten`() {
+        val record = newRecord { AssistantOutputRoute.AUTO }
+
+        assertTrue(record.publish(null, AssistantOutputRoute.AUTO))
+        assertNull(record.streamType())
+
+        record.forget()
+        assertEquals(101, record.streamType())
+    }
+
     @Test fun `publish reports change once and fires onChanged once per change`() {
         val record = newRecord { AssistantOutputRoute.AUTO }
         var calls = 0

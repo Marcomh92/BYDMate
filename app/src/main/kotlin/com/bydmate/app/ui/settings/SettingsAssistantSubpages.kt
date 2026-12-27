@@ -506,6 +506,7 @@ private fun VoiceTuningCard(state: SettingsUiState, viewModel: SettingsViewModel
                     viewModel.setAssistantOutputRoute(route)
                 },
             )
+            OutputCheckRow(route = state.assistantOutputRoute)
             SettingHint(
                 text = stringResource(R.string.settings_assistant_audio_hint),
                 color = colors.textSecondary,

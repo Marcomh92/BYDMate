@@ -34,14 +34,15 @@ internal const val FIRMWARE_VOICE_DUCK_ENABLED = true
  * it later the media duck is restored, so a session never has both. Leases nest like the media
  * duck (session, speak): the first one calls the daemon, the last [deactivate] turns it off. An
  * UNSUPPORTED verdict holds for the process lifetime, so a firmware without the method is asked
- * once.
+ * once; a refused transact only holds until the daemon arrives anew ([recoverStuck]). While
+ * [allowed] answers false (the confirmed output method does without it) no lease asks for it.
  *
  * Daemon calls run in order on [scope], never on the caller: a call in flight cannot delay the
  * listening start past the budget. A marker persisted before the on call and cleared after a
  * definite answer to an off call keeps the off call coming: retried with [offRetryDelaysMs],
  * again on every daemon arrival and service start ([recoverStuck]), until it lands.
  */
-@Suppress("TooManyFunctions") // one state machine under one lock: its transitions stay together
+@Suppress("TooManyFunctions", "LongParameterList") // one state machine under one lock, with test seams
 class AutoVoiceDuck(
     private val setActive: suspend (Boolean) -> AutoVoiceReply?,
     private val prefs: SharedPreferences?,
@@ -49,6 +50,7 @@ class AutoVoiceDuck(
     private val activateTimeoutMs: Long = ACTIVATE_TIMEOUT_MS,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val offRetryDelaysMs: List<Long> = OFF_RETRY_DELAYS_MS,
+    private val allowed: () -> Boolean = { true },
 ) {
     companion object {
         private const val TAG = "AutoVoiceDuck"
@@ -59,6 +61,8 @@ class AutoVoiceDuck(
         internal val OFF_RETRY_DELAYS_MS = listOf(2_000L, 5_000L, 15_000L, 40_000L)
         internal const val KEY_MARKER = "auto_voice_marker"
         internal const val KEY_LAST = "auto_voice_last"
+        internal const val KEY_MAYBE_ON = "auto_voice_maybe_on"
+        private const val CONFIRM_POLL_MS = 100L
 
         /** Never asks the daemon: the default for callers built without one (unit tests). */
         val OFF = AutoVoiceDuck({ null }, null, HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED)
@@ -92,6 +96,8 @@ class AutoVoiceDuck(
     private val state = Any()
     // UNSUPPORTED once the daemon said so; null = still worth asking.
     @Volatile private var verdict: Int? = initialVerdict
+    // The verdict came from a refused transact, not from the firmware.
+    private var refused = false
     private var depth = 0
     // Bumped by every first level: tells an answer for an ended session from the live one's.
     private var nesting = 0
@@ -99,14 +105,28 @@ class AutoVoiceDuck(
     @Volatile private var applied = false
     // In-memory copy of KEY_MARKER (prefs may be null).
     @Volatile private var marker = prefs?.getBoolean(KEY_MARKER, false) == true
+    // KEY_MAYBE_ON: false when only calls that threw stand behind the marker, so the voice mode
+    // cannot be on; null when unknown.
+    @Volatile private var maybeOn: Boolean? = runCatching {
+        prefs?.takeIf { it.contains(KEY_MAYBE_ON) }?.getBoolean(KEY_MAYBE_ON, true)
+    }.getOrNull()
     private var retryJob: Job? = null
+    // The pending on call of a tone's level: a session that nests on it waits for the answer too.
+    private var toneCall: Job? = null
+    // The answer to the latest on call, for the output check.
+    @Volatile private var lastOnReply: AutoVoiceReply? = null
 
     // Daemon calls, strictly in the order they were queued. Every call is queued under [state],
     // with the transition it belongs to, so on/off calls cannot overtake each other.
     private val calls = SerialCalls(scope)
 
-    /** False when the firmware duck is off or this firmware lacks it: duck the media at once. */
-    fun mayApply(): Boolean = FIRMWARE_VOICE_DUCK_ENABLED && verdict == null
+    /**
+     * False when the firmware duck is off, this firmware lacks it or the confirmed output method
+     * does without it: duck the media at once.
+     */
+    fun mayApply(): Boolean = canAsk() && runCatching(allowed).getOrDefault(true)
+
+    private fun canAsk(): Boolean = FIRMWARE_VOICE_DUCK_ENABLED && verdict == null
 
     /** The firmware owns the duck right now: inner media ducks must stay off. */
     fun isActive(): Boolean = applied
@@ -117,10 +137,55 @@ class AutoVoiceDuck(
      * through [restoreMedia] on [deactivate], or as soon as a late apply lands. Cancelled while
      * waiting, it gives the level back itself and the caller holds nothing.
      */
-    suspend fun activate(duckMedia: () -> Int?, restoreMedia: (Int?) -> Unit): Lease {
+    suspend fun activate(duckMedia: () -> Int?, restoreMedia: (Int?) -> Unit): Lease =
+        takeLevel(duckMedia, restoreMedia, ::mayApply)
+
+    /**
+     * A level around a beep, without a media duck. A session that starts while the daemon has not
+     * answered yet waits for that answer as if it had asked itself.
+     */
+    suspend fun activateForTone(): Lease = takeLevel({ null }, {}, ::mayApply, isTone = true)
+
+    /**
+     * A level for the output check, which tries the voice mode whatever method is saved, with the
+     * daemon's answer to this on call: null when none came within [replyTimeoutMs].
+     */
+    suspend fun activateForCheck(replyTimeoutMs: Long): Pair<Lease, AutoVoiceReply?> {
+        lastOnReply = null
+        val lease = takeLevel({ null }, {}, ::canAsk)
+        try {
+            withTimeoutOrNull(replyTimeoutMs) { calls.enqueue {}.join() }
+        } catch (e: CancellationException) {
+            deactivate(lease)
+            throw e
+        }
+        return lease to (lastOnReply ?: verdict?.let { AutoVoiceReply(it, "cached") })
+    }
+
+    /**
+     * Turns a left-over voice mode off and returns true once it is known to be off: the firmware
+     * confirmed it, or no call that could have switched it on is outstanding. False while a level
+     * is held or after [timeoutMs] without an answer.
+     */
+    suspend fun confirmOff(timeoutMs: Long): Boolean {
+        recoverStuck()
+        val isOff = withTimeoutOrNull(timeoutMs) {
+            calls.enqueue {}.join()
+            while (marker && maybeOn != false) delay(CONFIRM_POLL_MS)
+            true
+        } == true
+        return isOff && synchronized(state) { depth == 0 }
+    }
+
+    private suspend fun takeLevel(
+        duckMedia: () -> Int?,
+        restoreMedia: (Int?) -> Unit,
+        asks: () -> Boolean,
+        isTone: Boolean = false,
+    ): Lease {
         var call: Job? = null
         val lease = synchronized(state) {
-            if (!mayApply()) return@synchronized Lease(level = false, restoreMedia)
+            if (!asks()) return@synchronized Lease(level = false, restoreMedia)
             val lease = Lease(level = true, restoreMedia)
             leases += lease
             depth++
@@ -131,6 +196,9 @@ class AutoVoiceDuck(
                 retryJob = null
                 val n = nesting
                 call = calls.enqueue { onCall(n) }
+                toneCall = call.takeIf { isTone }
+            } else if (!isTone) {
+                call = toneCall?.takeIf { it.isActive }
             }
             lease
         }
@@ -187,10 +255,14 @@ class AutoVoiceDuck(
         calls.enqueue { offCall("deactivate", 0) }
     }
 
-    /** Service start and every daemon arrival: a marker means the firmware duck may still be on
-     *  (a process death, or off calls that never landed). Turns it off unless a live session in
-     *  this process owns it. */
+    /** Service start and every daemon arrival: a refused transact is asked again. A marker means
+     *  the firmware duck may still be on (a process death, or off calls that never landed): turns
+     *  it off unless a live session in this process owns it. */
     fun recoverStuck(): Unit = synchronized(state) {
+        if (refused) {
+            refused = false
+            verdict = null
+        }
         if (depth > 0) {
             Log.i(TAG, "recoverStuck: skipped, owned by a live session in this process")
             return
@@ -206,8 +278,13 @@ class AutoVoiceDuck(
             Log.i(TAG, "activate: session ended before the call, not sent")
             return
         }
+        val wasMaybeOn = maybeOn == true
+        writeMaybeOn(true)
         writeMarker(true)
         val reply = ask(true, "activate")
+        lastOnReply = reply
+        // A call that threw switched nothing on; the marker still keeps the off call coming.
+        if (reply?.outcome == HelperBinderProtocol.AUTO_VOICE_FAILED) writeMaybeOn(wasMaybeOn)
         synchronized(state) {
             val live = nesting == n && depth > 0
             // Late apply: callers that already fell back to the media duck get it restored, the
@@ -220,10 +297,11 @@ class AutoVoiceDuck(
                 }
                 HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED -> {
                     verdict = reply.outcome
+                    refused = reply.refused
                     writeMarker(false)
                 }
-                // FAILED or no answer: the daemon may still have applied it, so the off call
-                // at session end is sent anyway.
+                // FAILED or no answer: the marker stays and the off call at session end is sent
+                // anyway.
                 else -> Unit
             }
             Log.i(TAG, "activate: ${statusName(reply)} ${reply?.detail.orEmpty()} -> " + when {
@@ -244,9 +322,11 @@ class AutoVoiceDuck(
         val reply = ask(false, what)
         when (reply?.outcome) {
             HelperBinderProtocol.AUTO_VOICE_APPLIED -> writeMarker(false)
-            HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED -> {
+            HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED -> synchronized(state) {
                 verdict = reply.outcome
-                writeMarker(false)
+                refused = reply.refused
+                // A refusing daemon turned nothing off: the next one may still have to.
+                if (!reply.refused) writeMarker(false)
             }
             else -> Unit
         }
@@ -281,7 +361,17 @@ class AutoVoiceDuck(
      *  definite answer. */
     private fun writeMarker(set: Boolean) {
         marker = set
-        if (set) prefs?.edit()?.putBoolean(KEY_MARKER, true)?.commit() else prefs?.edit()?.remove(KEY_MARKER)?.apply()
+        if (set) {
+            prefs?.edit()?.putBoolean(KEY_MARKER, true)?.commit()
+        } else {
+            maybeOn = false
+            prefs?.edit()?.remove(KEY_MARKER)?.remove(KEY_MAYBE_ON)?.apply()
+        }
+    }
+
+    private fun writeMaybeOn(isMaybeOn: Boolean) {
+        maybeOn = isMaybeOn
+        prefs?.edit()?.putBoolean(KEY_MAYBE_ON, isMaybeOn)?.commit()
     }
 
     /** Runs the queued tasks one at a time, in order, on [scope]. */

@@ -733,10 +733,10 @@ class ContextAssembler(
             "- Events: \"interrupted after\" = heard part. \"local command\" = offline."
 
         private const val MULTIPLE_HINT_ON =
-            "show_list candidate refs + question in one response"
+            "one person clearly meant: call; else show_list and ask"
 
         private const val MULTIPLE_HINT_OFF =
-            "ask aloud which one, naming at most three options"
+            "one person clearly meant: call; else ask, ≤3 options"
 
         private const val MATCH_RULE_ON =
             "One match by branch/street/station/city: use its ref + show_card(ref), never ask/list. Distance/popularity/order never identify. Bare category (\"Find an Albert Heijn\"): ask one question on differences + show_list, never nearest."

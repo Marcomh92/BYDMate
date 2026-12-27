@@ -227,7 +227,17 @@ object VoiceModule {
         val prefs = { ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE) }
         return SpeechStreamRecord(
             currentRoute = { VoiceAudioPrefs.outputRoute(prefs()) },
-            predict = { route -> VoiceAudioPrefs.speechOutputStreamType(route, LegacyHeadUnit.isAndroid10) },
+            // A confirmed method has a volume of its own: nothing to predict, never the media stream.
+            // Not one that needs the voice mode: while that is on the media volume is left alone
+            // anyway.
+            predict = { route ->
+                val saved = VoiceAudioPrefs.savedMethod(prefs(), route)
+                if (VoiceAudioPrefs.hasOwnVolume(saved, isVoiceModeActive = false)) {
+                    null
+                } else {
+                    VoiceAudioPrefs.speechOutputStreamType(route, LegacyHeadUnit.isAndroid10)
+                }
+            },
         )
     }
 
@@ -244,22 +254,13 @@ object VoiceModule {
         selectedTtsVoice: () -> TtsVoice,
         @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard,
         latencyStats: TtsLatencyStats,
+        communicationMode: CommunicationSpeechMode = CommunicationSpeechMode(ctx),
     ): TtsEngine {
         if (BuildConfig.DEBUG) DebugVoiceSeam.ttsEngine?.let { return ReplyTrackedTtsEngine(it) }
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
         val phraseDir = File(ctx.filesDir, "tts_phrases")
         clearOutdatedPhraseCache(prefs(), phraseDir)
-        val selectedSource = {
-            val p = prefs()
-            val stored = p.getString("tts_source", TtsRouter.OFFLINE) ?: TtsRouter.OFFLINE
-            val migrated = migrateLegacyTtsSource(stored) { newVal ->
-                Log.i("VoiceModule", "legacy tts_source 'openai' migrated to offline")
-                p.edit().putString("tts_source", newVal).apply()
-            }
-            val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
-            val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
-            effectiveTtsSource(migrated, gender, lang)
-        }
+        val selectedSource = selectedTtsSource(prefs)
         val offline = SherpaTtsEngine(
             mm,
             selectedVoice = selectedTtsVoice,
@@ -272,6 +273,8 @@ object VoiceModule {
             route = { VoiceAudioPrefs.outputRoute(prefs()) },
             speechStream = speechStream,
             keepModelLoaded = { selectedSource() == TtsRouter.OFFLINE },
+            method = { VoiceAudioPrefs.usableMethod(prefs()) },
+            communicationMode = communicationMode,
         )
         // Tells the driver why the online voice went quiet, once per voice and reason, and what
         // covered the rest of the reply.
@@ -304,6 +307,63 @@ object VoiceModule {
                 latencyStats = latencyStats,
             ),
         )
+    }
+
+    /**
+     * The engine of the output check: the same voices as speech, played only through
+     * [OutputCheckTarget.method]. It is not the one the media policy watches.
+     */
+    @Provides @Singleton @Named(OutputCheck.ENGINE_NAME)
+    @Suppress("LongParameterList")
+    fun provideOutputCheckEngine(
+        target: OutputCheckTarget,
+        mm: TtsModelManager,
+        marker: RuStressMarker,
+        @ApplicationContext ctx: Context,
+        http: OkHttpClient,
+        connections: LlmConnectionResolver,
+        settings: SettingsRepository,
+        selectedTtsVoice: () -> TtsVoice,
+        @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard,
+        communicationMode: CommunicationSpeechMode,
+    ): TtsEngine {
+        val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
+        val offline = SherpaTtsEngine(
+            mm,
+            selectedVoice = selectedTtsVoice,
+            rate = { prefs().getFloat("tts_rate", 1.0f) },
+            liveliness = { prefs().getInt("tts_liveliness", 33) },
+            marker = marker,
+            loadGuard = ttsGuard,
+            voiceLanguage = languageFor(prefs),
+            gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
+            route = { target.method?.route ?: AssistantOutputRoute.AUTO },
+            keepModelLoaded = { false },
+            method = { target.method },
+            allowsFallback = false,
+            onTrackOpened = { target.openedTrack = it },
+            communicationMode = communicationMode,
+        )
+        return TtsRouter(
+            delegate = offline,
+            backends = buildOnlineBackends(prefs, http, connections, settings),
+            selectedSource = selectedTtsSource(prefs),
+            selectedGender = { if (prefs().getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE },
+            selectedLanguage = languageFor(prefs),
+        )
+    }
+
+    // The effective TTS source of the `voice` prefs, migrating a legacy stored value on the way.
+    private fun selectedTtsSource(prefs: () -> android.content.SharedPreferences): () -> String = {
+        val p = prefs()
+        val stored = p.getString("tts_source", TtsRouter.OFFLINE) ?: TtsRouter.OFFLINE
+        val migrated = migrateLegacyTtsSource(stored) { newVal ->
+            Log.i("VoiceModule", "legacy tts_source 'openai' migrated to offline")
+            p.edit().putString("tts_source", newVal).apply()
+        }
+        val gender = if (p.getString("agent_gender", "m") == "f") TtsGender.FEMALE else TtsGender.MALE
+        val lang = VoiceLanguage.fromCode(p.getString(VoiceLanguage.PREF_KEY, null))
+        effectiveTtsSource(migrated, gender, lang)
     }
 
     /**
@@ -425,8 +485,18 @@ object VoiceModule {
     }
 
     @Provides @Singleton
-    fun provideAutoVoiceDuck(@ApplicationContext ctx: Context, helper: com.bydmate.app.data.vehicle.HelperClient) =
-        AutoVoiceDuck(helper::setAutoVoiceActive, ctx.getSharedPreferences("voice", Context.MODE_PRIVATE))
+    fun provideAutoVoiceDuck(
+        @ApplicationContext ctx: Context,
+        helper: com.bydmate.app.data.vehicle.HelperClient,
+    ): AutoVoiceDuck {
+        val prefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
+        return AutoVoiceDuck(
+            helper::setAutoVoiceActive,
+            prefs,
+            // A confirmed method without the voice mode must not switch it on.
+            allowed = { VoiceAudioPrefs.savedMethod(prefs)?.usesVoiceMode != false },
+        )
+    }
 
     @Provides @Singleton
     fun provideAudioCapture(@ApplicationContext ctx: Context, autoVoiceDuck: AutoVoiceDuck): AudioCapture {
@@ -443,19 +513,36 @@ object VoiceModule {
         )
     }
 
+    // One instance for speech, beeps and the output check: the mode has a single owner.
     @Provides @Singleton
-    fun provideVoiceEarcon(@ApplicationContext ctx: Context): VoiceEarcon {
+    fun provideCommunicationSpeechMode(@ApplicationContext ctx: Context) = CommunicationSpeechMode(ctx)
+
+    @Provides @Singleton
+    fun provideMethodBeeper(
+        @ApplicationContext ctx: Context,
+        communicationMode: CommunicationSpeechMode,
+        autoVoiceDuck: AutoVoiceDuck,
+    ): MethodBeeper {
+        val prefs = { ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE) }
+        return MethodBeeper(
+            method = { VoiceAudioPrefs.usableMethod(prefs()) },
+            gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
+            communicationMode = communicationMode,
+            autoVoiceDuck = autoVoiceDuck,
+        )
+    }
+
+    @Provides @Singleton
+    fun provideVoiceEarcon(@ApplicationContext ctx: Context, beeper: MethodBeeper? = null): VoiceEarcon {
         val prefs = { ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE) }
         val audioManager = runCatching { ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
         return VoiceEarcon(
             gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
             stream = {
-                VoiceAudioPrefs.earconStreamType(
-                    VoiceAudioPrefs.outputRoute(prefs()),
-                    LegacyHeadUnit.isAndroid10,
-                )
+                VoiceAudioPrefs.earconStreamType(VoiceAudioPrefs.outputRoute(prefs()), LegacyHeadUnit.isAndroid10)
             },
             streamAvailable = { stream -> audioStreamAvailable(audioManager, stream) },
+            methodTone = { tone, ms -> beeper?.play(tone, ms) },
         )
     }
 
@@ -480,6 +567,9 @@ object VoiceModule {
             prefs = prefs,
             ttsStreamType = speechStream::streamType,
             replyActive = replyActiveOf(ttsEngine),
+            speechFollowsMediaVolume = {
+                !VoiceAudioPrefs.hasOwnVolume(VoiceAudioPrefs.usableMethod(prefs), autoVoiceDuck.isActive())
+            },
         )
         // A track that opens after the speaking edge may change the stream the policy decided on.
         speechStream.onChanged = coordinator::onPrefsChanged

@@ -55,6 +55,24 @@ class HelperClientAutoVoiceTest {
         assertEquals(HelperBinderProtocol.TX_SET_AUTO_VOICE, seenCode)
         assertNotNull(r)
         assertEquals(HelperBinderProtocol.AUTO_VOICE_UNSUPPORTED, r!!.outcome)
+        assertTrue("a later daemon is asked again", r.refused)
+    }
+
+    @Test fun `audio diag - both texts, and nothing from an old or failing daemon`() = runBlocking {
+        fun daemon(handles: Boolean, status: Int) = object : FakeIBinder() {
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                assertEquals(HelperBinderProtocol.TX_READ_AUDIO_DIAG, code)
+                reply!!.writeInt(status)
+                reply.writeString("mcu")
+                reply.writeString("streams")
+                reply.setDataPosition(0)
+                return handles
+            }
+        }
+
+        assertEquals(AudioDiagReply("mcu", "streams"), clientOver(daemon(true, 0)).readAudioDiag())
+        assertNull(clientOver(daemon(true, -1)).readAudioDiag())
+        assertNull(clientOver(daemon(false, 0)).readAudioDiag())
     }
 
     @Test fun `daemon that throws is no answer, not unsupported`() = runBlocking {

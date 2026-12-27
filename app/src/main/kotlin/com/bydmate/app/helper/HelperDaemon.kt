@@ -405,6 +405,8 @@ fun main(args: Array<String>) {
                     true
                 }
 
+                HelperBinderProtocol.TX_READ_AUDIO_DIAG -> handleReadAudioDiagTransact(data, reply)
+
                 HelperBinderProtocol.TX_LAUNCH_AND_FORCE -> runCatching {
                     val pkg = data.readString() ?: ""
                     val displayId = data.readInt(); val width = data.readInt(); val height = data.readInt()

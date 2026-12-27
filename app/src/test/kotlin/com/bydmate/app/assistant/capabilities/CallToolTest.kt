@@ -162,7 +162,7 @@ class CallToolTest {
 
         assertEquals("multiple", result.status)
         assertEquals(
-            "Ask which one and name the differences in one question, or show_list with these refs; " +
+            "$clearContactRule Ask which one and name the differences in one question, or show_list with these refs; " +
                 "then call again with the chosen ref.",
             json(result).getString("hint"),
         )
@@ -183,9 +183,66 @@ class CallToolTest {
 
         assertEquals("multiple", result.status)
         assertEquals(
-            "Ask which one aloud and name the differences in one question, then call again with the chosen ref.",
+            "$clearContactRule Ask which one aloud and name the differences in one question, " +
+                "then call again with the chosen ref.",
             json(result).getString("hint"),
         )
+    }
+
+    private val clearContactRule =
+        "Judge who is meant from all you know: the driver's words, this conversation, what you " +
+            "remember about their people. If clear, call again with that ref right away without asking. " +
+            "A contact named exactly as asked is usually meant over one only mentioning that word, " +
+            "unless context points elsewhere. If the driver then says it is someone else, use another " +
+            "of these refs. If unclear:"
+
+    private fun namedContact(providerId: String, name: String) = ContactDetailsRecord(
+        providerId = providerId,
+        name = name,
+        numbers = listOf(Entity.ContactNumber(label = "mobile", number = "+31 6 1000 0001")),
+    )
+
+    @Test
+    fun `an exact name does not narrow the matches and each picked ref is confirmed on its own`() = runTest {
+        val ports = FakePorts()
+        ports.contacts.contacts = listOf(
+            namedContact("mum", "Mother"),
+            namedContact("john", "John Smith - friend mother"),
+            namedContact("anna", "Anna - friend mother"),
+        )
+        val tool = CallTool(ports.contacts, ports.places, ports.dialer)
+        val scope = ScopeFixture()
+
+        val result = tool.execute(validatedArgs(tool, """{"name":"Mother"}"""), scope.context())
+
+        assertEquals("multiple", result.status)
+        val matches = json(result).getJSONArray("matches")
+        assertEquals(
+            listOf("Mother", "John Smith - friend mother", "Anna - friend mother"),
+            (0 until matches.length()).map { matches.getJSONObject(it).getString("name") },
+        )
+        assertEquals(3, json(result).getInt("total_found"))
+        assertTrue("the app must not pick a contact itself", ports.contacts.detailsRequests.isEmpty())
+        assertNull(scope.scope.pendingDial())
+
+        val mumRef = matches.getJSONObject(0).getString("ref")
+        val picked = tool.execute(validatedArgs(tool, """{"ref":"$mumRef"}"""), scope.context())
+
+        assertEquals("needs_confirmation", picked.status)
+        assertEquals("Mother", json(picked).getString("name"))
+        assertNull(scope.scope.pendingDial())
+
+        // The question about Mother was on screen; that must not allow a call to anyone else.
+        scope.gate.markShown(SensitiveActionKind.CALL, ActionTarget.Entity(EntityRef.parseOrNull(mumRef)!!))
+        val next = scope.nextTurn()
+        val johnRef = matches.getJSONObject(1).getString("ref")
+        val corrected = tool.execute(validatedArgs(tool, """{"ref":"$johnRef"}"""), next.context())
+
+        assertEquals("needs_confirmation", corrected.status)
+        assertEquals("John Smith - friend mother", json(corrected).getString("name"))
+        assertNull(next.scope.pendingDial())
+        assertTrue(ports.dialer.preflightedNumbers.isEmpty())
+        assertTrue(ports.dialer.dialedNumbers.isEmpty())
     }
 
     @Test

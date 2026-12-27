@@ -620,6 +620,7 @@ class LogRecorder internal constructor(
             // sources and call starters (exception class, counts and outcomes only, INV-311) and
             // the online TTS backends with their voice catalog, samples and journal.
             "MemoryStore:*", "AutoVoiceDuck:*", "MediaSessionPauser:*", "GoogleMapsA11y:*",
+            "OutputCheck:*", "CommunicationSpeech:*",
             "BravePlacePoi:*", "GooglePlacesPoi:*", "OverpassPoiClient:*", "PoiBackendResolver:*",
             "CompositeContacts:*", "PbapContacts:*", "VendorContacts:*", "ContactsPrewarmer:*",
             "BydBtCallStarter:*", "AndroidCallStarter:*",

@@ -24,8 +24,11 @@ class SpeechStreamRecord(
     /** Invoked after the record changed; a failing callback never surfaces to [publish]'s caller. */
     @Volatile var onChanged: (() -> Unit)? = null
 
-    /** Records the stream of a track opened under [route]; returns true when the record changed. */
-    fun publish(stream: Int, route: AssistantOutputRoute): Boolean {
+    /**
+     * Records the stream of a track opened under [route]; a null [stream] is speech with a volume
+     * of its own. Returns true when the record changed.
+     */
+    fun publish(stream: Int?, route: AssistantOutputRoute): Boolean {
         val changed = synchronized(lock) {
             val differs = openedStream != stream || openedRoute != route
             openedStream = stream
@@ -36,7 +39,18 @@ class SpeechStreamRecord(
         return changed
     }
 
-    /** Returns the stream speech plays on, or null when it is neither observed nor predictable. */
+    /** Drops the observed stream: the output of the selected route changed without a new track. */
+    fun forget() {
+        synchronized(lock) {
+            openedStream = null
+            openedRoute = null
+        }
+    }
+
+    /**
+     * Returns the stream speech plays on, or null when it is neither observed nor predictable or
+     * has a volume of its own.
+     */
     fun streamType(): Int? {
         val route = currentRoute()
         synchronized(lock) {

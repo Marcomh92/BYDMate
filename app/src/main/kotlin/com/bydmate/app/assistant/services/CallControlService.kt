@@ -25,6 +25,7 @@ import com.bydmate.app.phonelink.LinkState
 import com.bydmate.app.phonelink.PhoneCallState
 import com.bydmate.app.phonelink.PhoneCallStateEvent
 import com.bydmate.app.phonelink.isConnected
+import com.bydmate.app.voice.CommunicationSpeechMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -355,7 +356,8 @@ class CallControlService(
         val port = androidPort ?: return
         val audioManager = appContext.getSystemService(AudioManager::class.java) ?: return
         while (currentCoroutineContext().isActive) {
-            port.onCallAudioMode(audioManager.mode)
+            // Assistant speech in communication mode is not a call.
+            port.onCallAudioMode(audioManager.mode.takeUnless { CommunicationSpeechMode.isOwnMode(it) })
             delay(AUDIO_MODE_POLL_MS)
         }
     }

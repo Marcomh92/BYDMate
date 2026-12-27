@@ -84,6 +84,8 @@ music_stream: vol=0/15 active=false
 byd_btts_stream17: present vol=0/0
 pre_duck_volume: (none)
 auto_voice: ext_amp_type=(none) marker=none last=(none)
+output_route: auto methods=(none)
+output check: (never run)
 --- displays ---
 id=0 name="Built-in screen" 320x470 state=2
 --- hud ---

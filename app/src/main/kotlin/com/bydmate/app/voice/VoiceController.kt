@@ -721,8 +721,12 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 // budget). Applied = STREAM_MUSIC is left alone (its volume is the amp's); otherwise
                 // the duck runs the media duck as before and gives it back on deactivate.
                 duckLease = if (askFirmwareDuck) {
-                    runCatching { autoVoiceDuck.activate(audioCapture::duckMusic, audioCapture::restoreMusic) }
-                        .getOrNull()
+                    runCatching {
+                        autoVoiceDuck.activate(audioCapture::duckMusic) { saved ->
+                            audioCapture.restoreMusic(saved)
+                            mediaCoordinator?.onSessionLeaseRestore()
+                        }
+                    }.getOrNull()
                 } else null
                 runCatching { mediaCoordinator?.onLeaseSettled() }
                 ensureActive()
