@@ -28,6 +28,7 @@ import com.bydmate.app.assistant.ports.DialerPort
 import com.bydmate.app.assistant.ports.LocationPort
 import com.bydmate.app.assistant.ports.MediaPort
 import com.bydmate.app.assistant.ports.MemoryPort
+import com.bydmate.app.assistant.ports.NameHintsPort
 import com.bydmate.app.assistant.ports.NavigatorAppsPort
 import com.bydmate.app.assistant.ports.PlaceSearchPort
 import com.bydmate.app.assistant.ports.RouteLauncherPort
@@ -180,6 +181,10 @@ abstract class AssistantPortsModule {
     @Binds
     @Singleton
     abstract fun memoryPort(impl: MemoryService): MemoryPort
+
+    @Binds
+    @Singleton
+    abstract fun nameHintsPort(impl: MemoryStore): NameHintsPort
 
     @Binds
     @Singleton

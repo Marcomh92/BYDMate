@@ -39,9 +39,12 @@ import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.ports.AddressCandidate
 import com.bydmate.app.assistant.ports.AddressLookupOutcome
 import com.bydmate.app.assistant.ports.ComfortPreference
+import com.bydmate.app.assistant.ports.ContactSearchOutcome
+import com.bydmate.app.assistant.ports.ContactsPort
 import com.bydmate.app.assistant.ports.GeoFix
 import com.bydmate.app.assistant.ports.MemoryFact
 import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.ports.NameHint
 import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.PlaceSlotSaveOutcome
 import com.bydmate.app.assistant.ports.PlaceSlotWrite
@@ -203,6 +206,19 @@ enum class MemoryPlaceSaveState {
     FAILED,
 }
 
+/** Contact lookup of the name dialog (Settings → Assistant → Memory). */
+sealed interface NameContactsState {
+    data object Idle : NameContactsState
+
+    data object Searching : NameContactsState
+
+    /** Distinct contact names that matched; empty when nothing did. */
+    data class Found(val names: List<String>) : NameContactsState
+
+    /** The contacts could not be read or were still loading. */
+    data object Unavailable : NameContactsState
+}
+
 /**
  * State of the Settings → Assistant → Memory page (MemoryStore v3, Section 4.12).
  *
@@ -237,9 +253,14 @@ data class MemoryUiState(
      * can never close or mark the next one.
      */
     val placeSaveSession: Long = 0L,
+    /** Names speech recognition gets wrong, oldest first. */
+    val names: List<NameHint> = emptyList(),
+    /** Progress and result of the name dialog's contact lookup. */
+    val nameContacts: NameContactsState = NameContactsState.Idle,
 ) {
-    /** True when at least one place slot, comfort preference or fact is stored. */
-    val hasContent: Boolean get() = places.isNotEmpty() || comfort.isNotEmpty() || facts.isNotEmpty()
+    /** True when at least one place slot, comfort preference, fact or name is stored. */
+    val hasContent: Boolean
+        get() = places.isNotEmpty() || comfort.isNotEmpty() || facts.isNotEmpty() || names.isNotEmpty()
 
     /** The slot stored under the normalized [label], or null when not set. */
     fun placeSlot(label: String): PlaceSlot? = places.firstOrNull { it.label == label }
@@ -616,6 +637,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
     private val vehicleKindMonitor: com.bydmate.app.data.nativestack.VehicleKindMonitor,
     private val llmConnectionCheck: LlmConnectionCheck,
     private val openCodeGoModels: OpenCodeGoModels,
+    private val contacts: ContactsPort? = null,
 ) : ViewModel(), AssistantSettingsPort {
 
     /** Capture-settings push hook; resolved lazily because direct-construction tests do not build the Hilt graph. */
@@ -3124,6 +3146,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
 
     private var memoryAddressSearchJob: Job? = null
     private var memoryPlaceSaveJob: Job? = null
+    private var nameContactsJob: Job? = null
     private var memoryPlaceSaveSession = 0L
 
     /**
@@ -3180,10 +3203,48 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         return outcome
     }
 
-    /** Deletes the fact [id] from the Memory page. */
+    /** Deletes the fact or name [id] from the Memory page. */
     fun deleteMemoryFact(id: String) {
         memoryService.settingsDeleteFact(id)
         updateMemoryState()
+    }
+
+    /** Saves a name and its misheard forms from the Memory page; a null [id] adds a new name. */
+    fun saveMemoryName(id: String?, name: String, heard: List<String>): RememberOutcome {
+        val outcome = memoryService.settingsSaveName(id, name, heard)
+        updateMemoryState()
+        return outcome
+    }
+
+    /** Looks up contacts named like [query] for the name dialog. */
+    fun searchNameContacts(query: String) {
+        clearNameContacts()
+        val port = contacts ?: return
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+        setNameContacts(NameContactsState.Searching)
+        nameContactsJob = viewModelScope.launch {
+            val deadlineMs = System.currentTimeMillis() + NAME_CONTACTS_TIMEOUT_MS
+            val outcome = port.search(trimmed, NAME_CONTACTS_LIMIT, deadlineMs)
+            setNameContacts(
+                when (outcome) {
+                    is ContactSearchOutcome.Matches ->
+                        NameContactsState.Found(outcome.matches.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct())
+                    is ContactSearchOutcome.Failure, ContactSearchOutcome.Loading -> NameContactsState.Unavailable
+                },
+            )
+        }
+    }
+
+    /** Drops the name dialog's contact lookup and cancels one in flight. */
+    fun clearNameContacts() {
+        nameContactsJob?.cancel()
+        nameContactsJob = null
+        setNameContacts(NameContactsState.Idle)
+    }
+
+    private fun setNameContacts(value: NameContactsState) {
+        _uiState.update { it.copy(memory = it.memory.copy(nameContacts = value)) }
     }
 
     /** Stores the comfort preference [preference] from the Memory page; returns the store outcome. */
@@ -3390,6 +3451,7 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
             places = snapshot.places,
             comfort = snapshot.comfort,
             facts = snapshot.facts,
+            names = snapshot.names,
             maxFacts = assistantSettings.memoryMaxFacts(),
         )
     }
@@ -3457,6 +3519,10 @@ class SettingsViewModel @Inject @Suppress("LongParameterList") constructor( // H
         /** Tool-name spelling accepted from restored or hand-edited prefs; normalized to `brave`. */
         private const val POI_SOURCE_BRAVE_ALIAS = "brave_place_search"
         private const val PREF_AGENT_ON_FOR_LANGUAGE = "agent_on_for_language"
+        private const val NAME_CONTACTS_LIMIT = 8
+
+        // A cold Bluetooth phonebook takes longer than a voice turn allows; the dialog can wait.
+        private const val NAME_CONTACTS_TIMEOUT_MS = 15_000L
         /** Providers tried for "use current location" when the tracking service has no live fix. */
         private val LAST_LOCATION_PROVIDERS = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
         /** Telegram bind code: six digits. */

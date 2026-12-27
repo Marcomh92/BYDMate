@@ -24,10 +24,19 @@ class ToolResult @Suppress("LongParameterList") private constructor( // one fiel
     val json: String,
     /** The origin mark carried by this result (D-9). */
     val origin: ContentOrigin = ContentOrigin.CAR,
+    private val fields: Map<String, Any?>,
 ) {
     /** Returns a copy of this result marked with [origin]. */
     fun withOrigin(origin: ContentOrigin): ToolResult =
-        if (origin == this.origin) this else ToolResult(ok, status, hint, endsTurn, untrusted, json, origin)
+        if (origin == this.origin) this else ToolResult(ok, status, hint, endsTurn, untrusted, json, origin, fields)
+
+    /** Returns a copy of this result with [extra] after its hint. */
+    fun withExtraHint(extra: String): ToolResult {
+        val joined = listOfNotNull(hint, extra).joinToString(" ")
+        val extended = fields + ("hint" to joined)
+        return ToolResult(ok, status, joined, endsTurn, untrusted, ToolJson.encode(extended), origin, extended)
+    }
+
     /** True for `ok=false` results. */
     val isFailure: Boolean get() = !ok
 
@@ -141,7 +150,8 @@ class ToolResult @Suppress("LongParameterList") private constructor( // one fiel
             if (envelope.untrusted) fields["untrusted"] = true
             val cleanHint = envelope.hint?.takeIf { it.isNotBlank() }
             if (cleanHint != null) fields["hint"] = cleanHint
-            return ToolResult(ok, status, cleanHint, envelope.endsTurn, envelope.untrusted, ToolJson.encode(fields), origin)
+            val json = ToolJson.encode(fields)
+            return ToolResult(ok, status, cleanHint, envelope.endsTurn, envelope.untrusted, json, origin, fields)
         }
 
         private val RESERVED_KEYS = setOf("ok", "status", "hint", "error")

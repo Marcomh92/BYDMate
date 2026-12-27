@@ -72,6 +72,9 @@ class MemoryService(
     override suspend fun comfort(preference: ComfortPreference): ComfortOutcome =
         ComfortOutcome.Value(store.comfortText(preference))
 
+    override suspend fun rememberHeardName(name: String, heard: String): RememberOutcome =
+        store.addHeardName(name, heard)
+
     override suspend fun forgetFact(id: String): ForgetOutcome = store.forgetFact(id)
 
     override suspend fun forgetAll(): ForgetOutcome {
@@ -122,7 +125,14 @@ class MemoryService(
         return outcome
     }
 
-    /** Settings delete of a fact. */
+    /** Settings save of a name and its misheard forms; a null [id] adds a new name. */
+    fun settingsSaveName(id: String?, name: String, heard: List<String>): RememberOutcome {
+        val (outcome, changes) = store.mutateWithChanges { store.saveName(id, name, heard) }
+        emitChanges(changes)
+        return outcome
+    }
+
+    /** Settings delete of a fact or saved name. */
     fun settingsDeleteFact(id: String): ForgetOutcome {
         val (outcome, changes) = store.mutateWithChanges { store.forgetFact(id) }
         emitChanges(changes)

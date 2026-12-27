@@ -1752,6 +1752,20 @@
     <string name="settings_assistant_memory_comfort_title" tools:ignore="MissingTranslation">Комфорт</string>
     <string name="settings_assistant_memory_comfort_hint" tools:ignore="MissingTranslation">Значения для голосовых команд «включи климат» и «подогрев сиденья», когда вы не называете число.</string>
     <string name="settings_assistant_memory_comfort_field" tools:ignore="MissingTranslation">Значение</string>
+    <string name="settings_assistant_memory_names_title" tools:ignore="MissingTranslation">Имена, которые я использую</string>
+    <string name="settings_assistant_memory_names_hint" tools:ignore="MissingTranslation">Для имён, которые распознавание речи записывает неправильно. Ассистент использует их, только если они подходят к сказанному.</string>
+    <string name="settings_assistant_memory_name_add_title" tools:ignore="MissingTranslation">Добавить имя</string>
+    <string name="settings_assistant_memory_name_edit_title" tools:ignore="MissingTranslation">Изменить имя</string>
+    <string name="settings_assistant_memory_name_field" tools:ignore="MissingTranslation">Имя, как оно записано в контактах</string>
+    <string name="settings_assistant_memory_name_find_contact" tools:ignore="MissingTranslation">Найти в контактах</string>
+    <string name="settings_assistant_memory_name_no_contacts" tools:ignore="MissingTranslation">Подходящих контактов нет</string>
+    <string name="settings_assistant_memory_name_contacts_unavailable" tools:ignore="MissingTranslation">Не удалось прочитать контакты. Повторите попытку или введите имя.</string>
+    <string name="settings_assistant_memory_name_heard_field" tools:ignore="MissingTranslation">Что услышал ассистент (необязательно)</string>
+    <string name="settings_assistant_memory_name_heard_hint" tools:ignore="MissingTranslation">Например, «wie hem». Несколько вариантов разделяйте запятыми, не более %1$d.</string>
+    <string name="settings_assistant_memory_name_heard" tools:ignore="MissingTranslation">Распознано как: %1$s</string>
+    <string name="settings_assistant_memory_name_duplicate" tools:ignore="MissingTranslation">Это имя уже есть в списке</string>
+    <string name="settings_assistant_memory_name_full" tools:ignore="MissingTranslation">Список заполнен. Сначала удалите одно из имён.</string>
+    <string name="settings_assistant_memory_name_failed" tools:ignore="MissingTranslation">Не удалось сохранить имя</string>
     <string name="settings_assistant_memory_facts_title" tools:ignore="MissingTranslation">Факты</string>
     <string name="settings_assistant_memory_fact_count" tools:ignore="MissingTranslation">Сохранено фактов: %1$d из %2$d</string>
     <string name="settings_assistant_memory_you_said" tools:ignore="MissingTranslation">Вы сказали: %1$s</string>
@@ -1766,8 +1780,8 @@
     <string name="settings_assistant_memory_fact_duplicate" tools:ignore="MissingTranslation">Такой факт уже сохранён</string>
     <string name="settings_assistant_memory_fact_full" tools:ignore="MissingTranslation">Память заполнена: фактов %1$d. Удалите факт или увеличьте лимит.</string>
     <string name="settings_assistant_memory_fact_failed" tools:ignore="MissingTranslation">Не удалось сохранить факт</string>
-    <string name="settings_assistant_memory_forget_all_confirm" tools:ignore="MissingTranslation">Удалить все места, предпочтения комфорта, факты и записи «сегодня ранее»? Отменить это нельзя.</string>
-    <string name="settings_assistant_memory_forget_all_hint" tools:ignore="MissingTranslation">Очищает все места, предпочтения комфорта, факты и записи «сегодня ранее»</string>
+    <string name="settings_assistant_memory_forget_all_confirm" tools:ignore="MissingTranslation">Удалить все места, предпочтения комфорта, факты, имена и записи «сегодня ранее»? Отменить это нельзя.</string>
+    <string name="settings_assistant_memory_forget_all_hint" tools:ignore="MissingTranslation">Очищает все места, предпочтения комфорта, факты, имена и записи «сегодня ранее»</string>
 
     <!-- Assistant settings (Section 4.20, P5-U1) -->
     <string name="settings_assistant_conversation_section" tools:ignore="MissingTranslation">Разговор</string>

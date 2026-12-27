@@ -11,6 +11,8 @@ import com.bydmate.app.assistant.ports.MemoryChange
 import com.bydmate.app.assistant.ports.MemoryChangeKind
 import com.bydmate.app.assistant.ports.MemoryFact
 import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.ports.NameHint
+import com.bydmate.app.assistant.ports.NameHintsPort
 import com.bydmate.app.assistant.ports.PLACE_SLOT_HOME
 import com.bydmate.app.assistant.ports.PLACE_SLOT_WORK
 import com.bydmate.app.assistant.ports.PlaceSlot
@@ -21,6 +23,7 @@ import com.bydmate.app.assistant.ports.RememberOutcome
 import com.bydmate.app.assistant.ports.homeWorkSlotLabel
 import com.bydmate.app.assistant.ports.normalizeCoordPrecision
 import com.bydmate.app.assistant.ports.normalizePlaceSlotLabel
+import com.bydmate.app.assistant.ports.spokenKey
 import com.bydmate.app.data.local.entity.PlaceEntity
 import com.bydmate.app.data.repository.PlaceRepository
 import com.bydmate.app.voice.VoiceLanguage
@@ -36,9 +39,11 @@ data class MemorySnapshot(
     val places: List<PlaceSlot> = emptyList(),
     val comfort: Map<ComfortPreference, String> = emptyMap(),
     val facts: List<MemoryFact> = emptyList(),
+    /** Names with their misheard forms, oldest first; rendered by [NameHintsBlock], not [MemoryPromptBlock]. */
+    val names: List<NameHint> = emptyList(),
 ) {
-    /** True when no place slot, comfort preference or fact is stored. */
-    val isEmpty: Boolean get() = places.isEmpty() && comfort.isEmpty() && facts.isEmpty()
+    /** True when no place slot, comfort preference, fact or name is stored. */
+    val isEmpty: Boolean get() = places.isEmpty() && comfort.isEmpty() && facts.isEmpty() && names.isEmpty()
 }
 
 /** One fact imported by [MemoryMigration] from the legacy prefs memory store (`agent_memory`). */
@@ -71,6 +76,9 @@ data class MigratedMemory(
  * [PlaceSlotSaveOutcome.MemoryFull]) and nothing is evicted. Only the legacy migration import
  * ([MemoryMigration]) merges data without that guard.
  *
+ * Names speech recognition gets wrong ([NameHint], ids `n<n>`) are kept in the same JSON and
+ * rendered as the separate NAMES block with its own budget ([NameHintsBlock]).
+ *
  * Every mutation appends a [MemoryChange] to the conversation change list (oldest first). The
  * store also implements [DriverMemorySource] by rendering [MemoryPromptBlock] from a snapshot, so
  * System[1] carries the DRIVER MEMORY block.
@@ -94,7 +102,7 @@ class MemoryStore(
     private val places: PlaceRepository? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val language: () -> VoiceLanguage = { settings?.voiceLanguage() ?: VoiceLanguage.RU },
-) : DriverMemorySource {
+) : DriverMemorySource, NameHintsPort {
 
     private data class StoredComfort(val text: String, val source: String, val updatedAtMs: Long)
 
@@ -105,6 +113,8 @@ class MemoryStore(
         val facts: List<MemoryFact> = emptyList(),
         /** Normalized labels the driver explicitly cleared; the startup Home/Work link skips them. */
         val clearedPlaces: Set<String> = emptySet(),
+        val nextNameId: Int = 1,
+        val names: List<NameHint> = emptyList(),
     )
 
     /** Result of linking a slot to a saved Place; [ok] is false when the Place repository failed. */
@@ -117,8 +127,13 @@ class MemoryStore(
 
     // --- Reads ---
 
-    /** The DRIVER MEMORY block for System[1]; blank when nothing is stored. */
-    override fun promptBlock(): String = MemoryPromptBlock.render(snapshot())
+    /** The DRIVER MEMORY and NAMES blocks for System[1]; blank when nothing is stored. */
+    override fun promptBlock(): String {
+        val snapshot = snapshot()
+        return listOf(MemoryPromptBlock.render(snapshot), NameHintsBlock.render(snapshot.names))
+            .filter { it.isNotEmpty() }
+            .joinToString("\n\n")
+    }
 
     /** Snapshot of the stored memory: places in canonical order, comfort values, facts oldest first. */
     @Synchronized
@@ -128,6 +143,7 @@ class MemoryStore(
             places = orderedPlaces(state.places.values),
             comfort = orderedComfort(state.comfort),
             facts = state.facts,
+            names = state.names,
         )
     }
 
@@ -180,6 +196,9 @@ class MemoryStore(
     /** Stored facts, oldest first (creation order). */
     @Synchronized
     fun facts(): List<MemoryFact> = load().facts
+
+    @Synchronized
+    override fun names(): List<NameHint> = load().names
 
     /** Memory changes made during the current conversation, oldest first (capped at [MAX_CONVERSATION_CHANGES]). */
     @Synchronized
@@ -510,11 +529,61 @@ class MemoryStore(
     private fun fitsPromptBlock(state: State, facts: List<MemoryFact>): Boolean =
         MemoryPromptBlock.fits(snapshot(state, facts = facts))
 
-    /** Removes the fact [id]; [ForgetOutcome.NotFound] when no fact has that id. */
+    // --- Names ---
+
+    /**
+     * Adds the misheard form [heard] to the name [name], saving the name first when it is new.
+     * [RememberOutcome.Duplicate] when nothing would change.
+     */
+    @Synchronized
+    fun addHeardName(name: String, heard: String): RememberOutcome {
+        val clean = cleanName(name)
+        val existing = load().names.firstOrNull { spokenKey(it.name) == spokenKey(clean) }
+        val forms = cleanHeard(existing?.name ?: clean, existing?.heard.orEmpty() + heard)
+        if (existing != null && forms == existing.heard) return RememberOutcome.Duplicate
+        return saveName(existing?.id, existing?.name ?: clean, forms)
+    }
+
+    /**
+     * Saves a new name (null [id]) or replaces the name [id] and its misheard forms. Only the last
+     * [MAX_HEARD_FORMS] forms are kept. Returns [RememberOutcome.Duplicate] when another entry has
+     * this name, [RememberOutcome.MemoryFull] with the oldest name ids at [MAX_NAMES] or over
+     * [NameHintsBlock.MAX_BLOCK_BYTES], and [RememberOutcome.Failure] for a name without letters or
+     * digits or an unknown [id].
+     */
+    @Synchronized
+    fun saveName(id: String?, name: String, heard: List<String>): RememberOutcome {
+        val clean = cleanName(name)
+        val key = spokenKey(clean)
+        if (key.isEmpty()) return RememberOutcome.Failure(PortFailure.FAILED)
+        val state = load()
+        if (state.names.any { it.id != id && spokenKey(it.name) == key }) return RememberOutcome.Duplicate
+        val index = state.names.indexOfFirst { it.id == id }
+        if (id != null && index < 0) return RememberOutcome.Failure(PortFailure.NOT_FOUND)
+        val hint = NameHint(id ?: "$NAME_ID_PREFIX${state.nextNameId}", clean, cleanHeard(clean, heard))
+        val names = if (id == null) state.names + hint else state.names.map { if (it.id == id) hint else it }
+        if (names.size > MAX_NAMES || !NameHintsBlock.fits(names)) {
+            return RememberOutcome.MemoryFull(state.names.take(OLDEST_IDS_IN_HINT).map { it.id })
+        }
+        save(state.copy(names = names, nextNameId = if (id == null) state.nextNameId + 1 else state.nextNameId))
+        val forms = hint.heard.joinToString(", ") { "\"$it\"" }.ifEmpty { "similar-sounding words" }
+        record(MemoryChangeKind.NAME_SAVED, "Speech recognition may write the name ${hint.name} as $forms")
+        return if (id == null) RememberOutcome.Saved(hint.id) else RememberOutcome.Updated(hint.id)
+    }
+
+    /**
+     * Removes the fact or name [id] (`m<n>` or `n<n>`); [ForgetOutcome.NotFound] when neither has
+     * that id.
+     */
     @Synchronized
     fun forgetFact(id: String): ForgetOutcome {
         val key = id.trim()
         val state = load()
+        state.names.firstOrNull { it.id == key }?.let { hint ->
+            save(state.copy(names = state.names - hint))
+            record(MemoryChangeKind.NAME_FORGOTTEN, "Forgot the misheard forms of the name ${hint.name}")
+            return ForgetOutcome.Forgotten
+        }
         val fact = state.facts.firstOrNull { it.id == key } ?: return ForgetOutcome.NotFound
         save(state.copy(facts = state.facts.filterNot { it.id == key }))
         record(MemoryChangeKind.FACT_FORGOTTEN, "Forgot fact $key: ${fact.text}")
@@ -522,7 +591,7 @@ class MemoryStore(
     }
 
     /**
-     * Removes every fact, place slot and comfort preference, marks `home` and `work` as cleared
+     * Removes every fact, name, place slot and comfort preference, marks `home` and `work` as cleared
      * so the startup link does not recreate them, and deletes the legacy assistant prefs keys
      * (`agent_memory`, `agent_day_memory`, `close_after_command`) and the raw backup of an
      * unreadable store ([KEY_MEMORY_V3_CORRUPT]). The fact id counter is kept so
@@ -532,10 +601,10 @@ class MemoryStore(
     @Synchronized
     fun forgetAll(): ForgetOutcome {
         val state = load()
-        val hadItems = state.places.isNotEmpty() || state.comfort.isNotEmpty() || state.facts.isNotEmpty()
+        val hadItems = !snapshot().isEmpty
         val cleared = state.clearedPlaces + HOME_WORK_LABELS
         if (hadItems || cleared != state.clearedPlaces) {
-            save(State(nextFactId = state.nextFactId, clearedPlaces = cleared))
+            save(State(nextFactId = state.nextFactId, clearedPlaces = cleared, nextNameId = state.nextNameId))
             if (hadItems) record(MemoryChangeKind.ALL_FORGOTTEN, "Forgot all memory")
         }
         purgeLegacyKeys()
@@ -680,6 +749,18 @@ class MemoryStore(
         /** Maximum number of conversation changes kept in memory (the oldest are dropped). */
         const val MAX_CONVERSATION_CHANGES = 200
 
+        /** Maximum number of saved names. */
+        const val MAX_NAMES = 30
+
+        /** Maximum length of a name and of each misheard form. */
+        const val MAX_NAME_CHARS = 60
+
+        /** Misheard forms kept per name. */
+        const val MAX_HEARD_FORMS = 6
+
+        private const val NAME_ID_PREFIX = "n"
+        private val NAME_BREAKING = Regex("[\"<>\\[\\];]")
+
         /** Number of oldest fact ids reported in [RememberOutcome.MemoryFull]. */
         const val OLDEST_IDS_IN_HINT = 5
 
@@ -739,6 +820,20 @@ class MemoryStore(
 
         private fun cleanSource(raw: String): String = cleanText(raw).take(MAX_TEXT_CHARS)
 
+        /** One line without the characters that delimit an entry of the NAMES block. */
+        private fun cleanName(raw: String): String =
+            cleanText(raw.replace(NAME_BREAKING, " ")).take(MAX_NAME_CHARS).trim()
+
+        /**
+         * Distinct, non-blank forms that differ from [name] itself; the newest are kept. Commas are
+         * dropped because Settings separates forms with them.
+         */
+        private fun cleanHeard(name: String, heard: List<String>): List<String> = heard
+            .map { cleanName(it.replace(',', ' ')) }
+            .filter { form -> spokenKey(form).let { it.isNotEmpty() && it != spokenKey(name) } }
+            .distinctBy(::spokenKey)
+            .takeLast(MAX_HEARD_FORMS)
+
         private fun validCoordinates(lat: Double?, lon: Double?): Pair<Double, Double>? {
             if (lat == null || lon == null) return null
             if (!lat.isFinite() || !lon.isFinite()) return null
@@ -784,6 +879,12 @@ class MemoryStore(
             }
             val clearedArray = JSONArray()
             state.clearedPlaces.sorted().forEach(clearedArray::put)
+            val namesArray = JSONArray()
+            state.names.forEach { hint ->
+                namesArray.put(
+                    JSONObject().put("id", hint.id).put("name", hint.name).put("heard", JSONArray(hint.heard)),
+                )
+            }
             return JSONObject()
                 .put("v", SCHEMA_VERSION)
                 .put("nextFactId", state.nextFactId)
@@ -791,6 +892,8 @@ class MemoryStore(
                 .put("comfort", comfortObject)
                 .put("facts", factsArray)
                 .put("clearedPlaces", clearedArray)
+                .put("nextNameId", state.nextNameId)
+                .put("names", namesArray)
                 .toString()
         }
 
@@ -803,13 +906,30 @@ class MemoryStore(
             val facts = decodeFacts(root.optJSONArray("facts"))
             val maxNumericId = facts.mapNotNull { it.id.removePrefix("m").toIntOrNull() }.maxOrNull() ?: 0
             val nextFactId = maxOf(root.optInt("nextFactId", 1), maxNumericId + 1, 1)
+            val names = decodeNames(root.optJSONArray("names"))
+            val maxNameId = names.mapNotNull { it.id.removePrefix(NAME_ID_PREFIX).toIntOrNull() }.maxOrNull() ?: 0
             return State(
                 nextFactId = nextFactId,
                 places = places,
                 comfort = comfort,
                 facts = facts,
                 clearedPlaces = decodeClearedPlaces(root.optJSONArray("clearedPlaces")),
+                nextNameId = maxOf(root.optInt("nextNameId", 1), maxNameId + 1),
+                names = names,
             )
+        }
+
+        private fun decodeNames(array: JSONArray?): List<NameHint> {
+            if (array == null) return emptyList()
+            return (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val id = item.optString("id", "").trim()
+                val name = cleanName(item.optString("name", ""))
+                if (id.isEmpty() || spokenKey(name).isEmpty()) return@mapNotNull null
+                val heard = item.optJSONArray("heard")
+                val forms = (0 until (heard?.length() ?: 0)).map { heard?.optString(it, "").orEmpty() }
+                NameHint(id, name, cleanHeard(name, forms))
+            }
         }
 
         private fun decodeClearedPlaces(array: JSONArray?): Set<String> {

@@ -8,12 +8,15 @@ import com.bydmate.app.agent.LlmConnectionResolver
 import com.bydmate.app.assistant.core.AssistantSettings
 import com.bydmate.app.assistant.core.EarlierTodayEntry
 import com.bydmate.app.assistant.core.EarlierTodayStore
+import com.bydmate.app.assistant.fakes.FakeContactsPort
 import com.bydmate.app.assistant.fakes.FakePlaceDao
 import com.bydmate.app.assistant.memory.MemoryStore
 import com.bydmate.app.assistant.ports.AddressCandidate
 import com.bydmate.app.assistant.ports.AddressLookupOutcome
 import com.bydmate.app.assistant.ports.ComfortPreference
+import com.bydmate.app.assistant.ports.ContactDetailsRecord
 import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.ports.NameHint
 import com.bydmate.app.assistant.ports.PortFailure
 import com.bydmate.app.assistant.ports.RememberOutcome
 import com.bydmate.app.assistant.services.AddressLookupSource
@@ -105,6 +108,7 @@ class SettingsMemoryViewModelTest {
         val earlierToday = EarlierTodayStore(prefs, clock = { nowMs })
         val service = MemoryService(store, earlierToday = earlierToday, clock = { nowMs })
         val savedPlaces = SavedPlacesService(places, lookup)
+        val contacts = FakeContactsPort()
 
         init {
             prefs.edit().clear().commit()
@@ -176,6 +180,7 @@ class SettingsMemoryViewModelTest {
                 vehicleKindMonitor = mockk<VehicleKindMonitor>(relaxed = true),
                 llmConnectionCheck = LlmConnectionCheck(llmConnectionResolver, openRouterClient, settingsRepo),
                 openCodeGoModels = mockk(relaxed = true),
+                contacts = contacts,
             )
         }
     }
@@ -421,6 +426,67 @@ class SettingsMemoryViewModelTest {
         assertNull(f.memory().addressQuery)
         assertFalse(f.memory().addressSearching)
         assertFalse(f.memory().addressFailed)
+    }
+
+    // --- Names speech recognition gets wrong ---
+
+    @Test
+    fun `saving and deleting a name update the page state`() {
+        val f = Fixture()
+
+        val outcome = f.vm.saveMemoryName(null, "Ouiam", listOf("wie hem"))
+
+        assertEquals(RememberOutcome.Saved("n1"), outcome)
+        assertEquals(listOf(NameHint("n1", "Ouiam", listOf("wie hem"))), f.memory().names)
+        assertTrue("a name alone counts as stored memory", f.memory().hasContent)
+
+        f.vm.deleteMemoryFact("n1")
+
+        assertTrue(f.memory().names.isEmpty())
+        assertFalse(f.memory().hasContent)
+    }
+
+    @Test
+    fun `contact search for a name lists each matching contact name once`() {
+        val f = Fixture()
+        f.contacts.contacts = listOf("Ouiam", "Ouiam", "Ouiam Work", "Noor").mapIndexed { index, name ->
+            ContactDetailsRecord(providerId = "c$index", name = name)
+        }
+
+        f.vm.searchNameContacts("Ouiam")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(NameContactsState.Found(listOf("Ouiam", "Ouiam Work")), f.memory().nameContacts)
+    }
+
+    @Test
+    fun `contact search reports Unavailable when contacts fail or are still loading`() {
+        val f = Fixture()
+
+        f.contacts.failure = PortFailure.PERMISSION_DENIED
+        f.vm.searchNameContacts("Ouiam")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(NameContactsState.Unavailable, f.memory().nameContacts)
+
+        f.contacts.failure = null
+        f.contacts.loading = true
+        f.vm.searchNameContacts("Ouiam")
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(NameContactsState.Unavailable, f.memory().nameContacts)
+    }
+
+    @Test
+    fun `a cleared contact search never lands its late result`() {
+        val f = Fixture()
+        f.contacts.searchDelayMs = 1_000L
+        f.vm.searchNameContacts("Jan")
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(NameContactsState.Searching, f.memory().nameContacts)
+
+        f.vm.clearNameContacts()
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(NameContactsState.Idle, f.memory().nameContacts)
     }
 
     @Test

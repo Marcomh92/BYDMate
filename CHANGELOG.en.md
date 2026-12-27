@@ -8,6 +8,14 @@ Full releases with APK builds: <https://github.com/AndyShaman/BYDMate/releases>.
 
 ## [Unreleased]
 
+## [5.0.0-fork.10] - 2026-12-27
+
+Checked with automated tests; not yet checked in the car or with a live model.
+
+### Added
+- Voice assistant: a "Names I use" list (Settings, Assistant, Memory) for names that speech recognition writes down wrong. Pick a contact or type a name and, if you like, add what was heard. The assistant decides from the sentence whether the name was meant.
+- Voice assistant: when no contact matches, it checks this list first, and once it is clear who you meant it offers to remember what was heard.
+
 ## [5.0.0-fork.7] - 2026-12-26
 
 Checked with automated tests; not yet in the car.

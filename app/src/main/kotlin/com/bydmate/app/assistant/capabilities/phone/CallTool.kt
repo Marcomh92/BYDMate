@@ -24,6 +24,7 @@ import com.bydmate.app.assistant.ports.ContactSearchOutcome
 import com.bydmate.app.assistant.ports.ContactsPort
 import com.bydmate.app.assistant.ports.DialPreflight
 import com.bydmate.app.assistant.ports.DialerPort
+import com.bydmate.app.assistant.ports.NameHintsPort
 import com.bydmate.app.assistant.ports.PlaceDetailsOutcome
 import com.bydmate.app.assistant.ports.PlaceDetailsRequest
 import com.bydmate.app.assistant.ports.PlaceNear
@@ -32,6 +33,9 @@ import com.bydmate.app.assistant.ports.PlaceSearchOutcome
 import com.bydmate.app.assistant.ports.PlaceSearchPort
 import com.bydmate.app.assistant.ports.PlaceSearchRequest
 import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.contactMissHint
+import com.bydmate.app.assistant.ports.namesHeardAs
+import com.bydmate.app.assistant.ports.notFoundHint
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.ConfirmationStatus
 import com.bydmate.app.assistant.safety.GateContext
@@ -42,6 +46,7 @@ import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
 import com.bydmate.app.assistant.tools.ToolConcurrency
 import com.bydmate.app.assistant.tools.ToolContext
+import com.bydmate.app.assistant.tools.ToolJson
 import com.bydmate.app.assistant.tools.ToolPolicy
 import com.bydmate.app.assistant.tools.ToolResult
 import com.bydmate.app.assistant.tools.ToolRisk
@@ -110,6 +115,10 @@ enum class CallStatus {
  * (`call-contacts-fallthrough`, with its lookup stage and reason) before the place search runs.
  * When the phone's contacts were unavailable, a place search that matches nothing or fails answers
  * `unavailable` with the contacts hint, never `not_found`.
+ * A name that matched no contact but is a saved misheard form ([NameHintsPort]) is answered with
+ * `not_found` naming the saved names instead of a place search; `kind: place` still searches places.
+ * Any other place answer after a contact miss says that no contact matched, so the model can still
+ * recognise a misheard person.
  * Repeated lookups for the same contact lookup key or place provider id
  * reuse the stored entity and its ref, so a confirmation retry by name targets the ref the
  * question staged. A contact summary upgrades its numbers within
@@ -122,6 +131,7 @@ class CallTool @Inject constructor(
     private val contacts: ContactsPort,
     private val places: PlaceSearchPort,
     private val dialer: DialerPort,
+    private val names: NameHintsPort = NameHintsPort.None,
 ) : Tool {
     override val name: String = "call"
 
@@ -194,9 +204,13 @@ class CallTool @Inject constructor(
         if (kind != KIND_PLACE) {
             val contactResult = searchContacts(name, kind, number, scope, ctx)
             if (contactResult != null) return contactResult
-            if (kind == KIND_CONTACT) return notFound()
+            if (kind == KIND_CONTACT) return notFound(name)
+            if (names.namesHeardAs(name).isNotEmpty()) return notFound(name, MISHEARD_OR_PLACE_HINT)
         }
-        return searchPlaces(name, scope, ctx)
+        val result = searchPlaces(name, scope, ctx)
+        // A miss already carries the name hint; every other place answer may hide a misheard person.
+        val missed = result.status == ToolJson.wireName(CallStatus.NOT_FOUND)
+        return if (kind == KIND_PLACE || missed || result.endsTurn) result else result.withExtraHint(names.contactMissHint())
     }
 
     /**
@@ -317,7 +331,7 @@ class CallTool @Inject constructor(
         return when (val outcome = places.search(request)) {
             is PlaceSearchOutcome.Failure -> onNoPlace ?: placeFailure(outcome.reason)
             is PlaceSearchOutcome.Matches -> if (outcome.places.isEmpty()) {
-                onNoPlace ?: notFound()
+                onNoPlace ?: notFound(name)
             } else {
                 placesMatched(outcome, scope, ctx)
             }
@@ -572,6 +586,9 @@ class CallTool @Inject constructor(
 
     private fun notFound(): ToolResult = ToolResult.ok(CallStatus.NOT_FOUND, hint = NOT_FOUND_HINT)
 
+    private fun notFound(asked: String, askHint: String = NOT_FOUND_HINT): ToolResult =
+        ToolResult.ok(CallStatus.NOT_FOUND, hint = names.notFoundHint(asked, askHint))
+
     private fun contactFailure(reason: PortFailure): ToolResult = when (reason) {
         PortFailure.NOT_FOUND -> notFound()
         PortFailure.PERMISSION_DENIED -> ToolResult.fail(CallStatus.PERMISSION_DENIED, hint = CONTACTS_PERMISSION_HINT)
@@ -597,6 +614,8 @@ class CallTool @Inject constructor(
         const val CONTACT_STAGE_SEARCH = "search"
         const val CONTACT_STAGE_DETAILS = "details"
         const val NOT_FOUND_HINT = "No contact or place matched. Ask the driver which one they mean."
+        const val MISHEARD_OR_PLACE_HINT =
+            "if the driver means a place with this name, call again with kind \"place\"; else ask who they mean."
         const val MULTIPLE_HINT =
             "Ask which one and name the differences in one question, or show_list with these refs; " +
                 "then call again with the chosen ref."

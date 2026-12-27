@@ -1605,6 +1605,20 @@
     <string name="settings_assistant_memory_comfort_title" tools:ignore="MissingTranslation">Comfort</string>
     <string name="settings_assistant_memory_comfort_hint" tools:ignore="MissingTranslation">Values for the voice commands “set the climate” and “heat the seat” when you do not name a number.</string>
     <string name="settings_assistant_memory_comfort_field" tools:ignore="MissingTranslation">Value</string>
+    <string name="settings_assistant_memory_names_title" tools:ignore="MissingTranslation">Names I use</string>
+    <string name="settings_assistant_memory_names_hint" tools:ignore="MissingTranslation">For names that speech recognition writes down wrong. The assistant uses them only when they fit what you say.</string>
+    <string name="settings_assistant_memory_name_add_title" tools:ignore="MissingTranslation">Add name</string>
+    <string name="settings_assistant_memory_name_edit_title" tools:ignore="MissingTranslation">Edit name</string>
+    <string name="settings_assistant_memory_name_field" tools:ignore="MissingTranslation">Name, spelled as in your contacts</string>
+    <string name="settings_assistant_memory_name_find_contact" tools:ignore="MissingTranslation">Find in contacts</string>
+    <string name="settings_assistant_memory_name_no_contacts" tools:ignore="MissingTranslation">No matching contacts</string>
+    <string name="settings_assistant_memory_name_contacts_unavailable" tools:ignore="MissingTranslation">Contacts could not be read. Try again or type the name.</string>
+    <string name="settings_assistant_memory_name_heard_field" tools:ignore="MissingTranslation">What the assistant heard (optional)</string>
+    <string name="settings_assistant_memory_name_heard_hint" tools:ignore="MissingTranslation">For example “wie hem”. Separate several with commas, up to %1$d.</string>
+    <string name="settings_assistant_memory_name_heard" tools:ignore="MissingTranslation">Heard as: %1$s</string>
+    <string name="settings_assistant_memory_name_duplicate" tools:ignore="MissingTranslation">This name is already in the list</string>
+    <string name="settings_assistant_memory_name_full" tools:ignore="MissingTranslation">The list is full. Delete a name first.</string>
+    <string name="settings_assistant_memory_name_failed" tools:ignore="MissingTranslation">Could not save the name</string>
     <string name="settings_assistant_memory_facts_title" tools:ignore="MissingTranslation">Facts</string>
     <string name="settings_assistant_memory_fact_count" tools:ignore="MissingTranslation">Facts saved: %1$d of %2$d</string>
     <string name="settings_assistant_memory_you_said" tools:ignore="MissingTranslation">You said: %1$s</string>
@@ -1619,8 +1633,8 @@
     <string name="settings_assistant_memory_fact_duplicate" tools:ignore="MissingTranslation">This fact is already saved</string>
     <string name="settings_assistant_memory_fact_full" tools:ignore="MissingTranslation">Memory is full (%1$d facts). Delete a fact or raise the fact limit.</string>
     <string name="settings_assistant_memory_fact_failed" tools:ignore="MissingTranslation">Could not save the fact</string>
-    <string name="settings_assistant_memory_forget_all_confirm" tools:ignore="MissingTranslation">Delete all places, comfort preferences, facts and the earlier-today digests? This cannot be undone.</string>
-    <string name="settings_assistant_memory_forget_all_hint" tools:ignore="MissingTranslation">Clears all places, comfort preferences, facts and the earlier-today digests</string>
+    <string name="settings_assistant_memory_forget_all_confirm" tools:ignore="MissingTranslation">Delete all places, comfort preferences, facts, names and the earlier-today digests? This cannot be undone.</string>
+    <string name="settings_assistant_memory_forget_all_hint" tools:ignore="MissingTranslation">Clears all places, comfort preferences, facts, names and the earlier-today digests</string>
 
     <!-- Assistant settings (Section 4.20, P5-U1) -->
     <string name="settings_assistant_conversation_section" tools:ignore="MissingTranslation">Conversation</string>

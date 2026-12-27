@@ -161,6 +161,8 @@ enum class MemoryChangeKind {
     ALL_FORGOTTEN,
     PLACE_SAVED,
     COMFORT_SAVED,
+    NAME_SAVED,
+    NAME_FORGOTTEN,
 }
 
 /** One memory change made during the current conversation, oldest first. */
@@ -256,10 +258,18 @@ interface MemoryPort {
     /** Reads one comfort preference; [ComfortOutcome.Value] with a null text means it was never set. */
     suspend fun comfort(preference: ComfortPreference): ComfortOutcome
 
-    /** Removes one fact by id. */
+    /**
+     * Saves [heard] as something speech recognition wrote for the name [name]; the name is added
+     * when it is new. Returns [RememberOutcome.Duplicate] when that form is already known and
+     * [RememberOutcome.MemoryFull] with the oldest name ids when no more names fit.
+     */
+    suspend fun rememberHeardName(name: String, heard: String): RememberOutcome =
+        RememberOutcome.Failure(PortFailure.UNAVAILABLE)
+
+    /** Removes one fact (`m<n>`) or saved name (`n<n>`) by id. */
     suspend fun forgetFact(id: String): ForgetOutcome
 
-    /** Removes every fact, place slot and comfort preference. */
+    /** Removes every fact, saved name, place slot and comfort preference. */
     suspend fun forgetAll(): ForgetOutcome
 
     /** Memory changes made during the current conversation, oldest first (compaction deltas). */

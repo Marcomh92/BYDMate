@@ -17,7 +17,9 @@ import com.bydmate.app.assistant.ports.ContactDetailsRecord
 import com.bydmate.app.assistant.ports.ContactMatch
 import com.bydmate.app.assistant.ports.ContactSearchOutcome
 import com.bydmate.app.assistant.ports.ContactsPort
+import com.bydmate.app.assistant.ports.NameHintsPort
 import com.bydmate.app.assistant.ports.PortFailure
+import com.bydmate.app.assistant.ports.notFoundHint
 import com.bydmate.app.assistant.tools.Tool
 import com.bydmate.app.assistant.tools.ToolAutomation
 import com.bydmate.app.assistant.tools.ToolContext
@@ -58,6 +60,7 @@ enum class ContactDetailsStatus {
  */
 class ContactDetailsTool @Inject constructor(
     private val contacts: ContactsPort,
+    private val names: NameHintsPort = NameHintsPort.None,
 ) : Tool {
     override val name: String = "contact_details"
 
@@ -94,15 +97,21 @@ class ContactDetailsTool @Inject constructor(
             (budgetMs - AssistantBudgets.CONTACT_DEADLINE_MARGIN_MS).coerceAtLeast(1L)
         return when (val outcome = contacts.search(query, MAX_MATCHES, deadlineMs)) {
             is ContactSearchOutcome.Failure -> failure(outcome.reason)
-            is ContactSearchOutcome.Matches -> matched(outcome, scope)
+            is ContactSearchOutcome.Matches -> matched(query, outcome, scope)
             ContactSearchOutcome.Loading ->
                 ToolResult.fail(ContactDetailsStatus.CONTACTS_LOADING, hint = CONTACTS_LOADING_HINT)
         }
     }
 
-    private suspend fun matched(outcome: ContactSearchOutcome.Matches, scope: CapabilityScope): ToolResult {
+    private suspend fun matched(
+        query: String,
+        outcome: ContactSearchOutcome.Matches,
+        scope: CapabilityScope,
+    ): ToolResult {
         val matches = outcome.matches.take(MAX_MATCHES)
-        if (matches.isEmpty()) return ToolResult.fail(ContactDetailsStatus.NOT_FOUND, hint = NOT_FOUND_HINT)
+        if (matches.isEmpty()) {
+            return ToolResult.fail(ContactDetailsStatus.NOT_FOUND, hint = names.notFoundHint(query, NOT_FOUND_HINT))
+        }
         if (matches.size > 1) return multiple(matches, outcome, scope)
         val match = matches.single()
         return when (val details = contacts.details(match.providerId)) {

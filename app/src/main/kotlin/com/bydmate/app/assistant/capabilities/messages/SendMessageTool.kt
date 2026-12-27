@@ -18,12 +18,14 @@ import com.bydmate.app.assistant.ports.LinkFailure
 import com.bydmate.app.assistant.ports.LinkMessagesSource
 import com.bydmate.app.assistant.ports.LinkStatus
 import com.bydmate.app.assistant.ports.MessagesPort
+import com.bydmate.app.assistant.ports.NameHintsPort
 import com.bydmate.app.assistant.ports.PhoneContactNumber
 import com.bydmate.app.assistant.ports.PhoneLinkContract
 import com.bydmate.app.assistant.ports.PhoneNumberKind
 import com.bydmate.app.assistant.ports.PhoneRoute
 import com.bydmate.app.assistant.ports.PhoneRouteKind
 import com.bydmate.app.assistant.ports.failureOrNull
+import com.bydmate.app.assistant.ports.notFoundHint
 import com.bydmate.app.assistant.ports.valueOrNull
 import com.bydmate.app.assistant.safety.ActionTarget
 import com.bydmate.app.assistant.safety.GateContext
@@ -109,6 +111,7 @@ class SendMessageTool @Inject constructor(
     private val linkMessages: LinkMessagesSource,
     private val linkContacts: LinkContactsSource,
     private val settings: AssistantSettings,
+    private val names: NameHintsPort = NameHintsPort.None,
 ) : Tool {
 
     override val name: String = "send_message"
@@ -260,7 +263,10 @@ class SendMessageTool @Inject constructor(
         }
         val combined = MessageContacts.combine(local, phone)
         return when {
-            combined.isEmpty() -> ContactResolution.Failed(SendMessageStatus.NOT_FOUND, CONTACT_NOT_FOUND_HINT)
+            combined.isEmpty() -> ContactResolution.Failed(
+                SendMessageStatus.NOT_FOUND,
+                names.notFoundHint(to, CONTACT_NOT_FOUND_HINT),
+            )
             combined.size > 1 -> ContactResolution.Multiple(combined)
             else -> ContactResolution.One(combined.first())
         }

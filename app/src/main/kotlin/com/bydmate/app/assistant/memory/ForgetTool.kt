@@ -49,7 +49,7 @@ class ForgetTool @Inject constructor(
     override val name: String = "forget"
 
     override val description: String =
-        "Remove a fact from driver memory by id, when the driver asks or it is wrong or outdated. " +
+        "Remove a fact or name from driver memory by id, when the driver asks or it is wrong or outdated. " +
             "To erase all driver memory, call forget with all:true — call it without a spoken sentence, " +
             "then ask. It returns needs_confirmation and the app shows a confirmation card: ask the " +
             "driver and wait; after a yes, call forget with all:true again."

@@ -44,6 +44,7 @@ import com.bydmate.app.assistant.ports.COORD_PRECISION_EXACT
 import com.bydmate.app.assistant.ports.ComfortPreference
 import com.bydmate.app.assistant.ports.MemoryFact
 import com.bydmate.app.assistant.ports.MemoryTopic
+import com.bydmate.app.assistant.ports.NameHint
 import com.bydmate.app.assistant.ports.PlaceSlot
 import com.bydmate.app.assistant.ports.RememberOutcome
 import com.bydmate.app.assistant.ports.keepsSlotCoordinates
@@ -69,6 +70,13 @@ private sealed interface MemoryFactTarget {
     data class Edit(val fact: MemoryFact) : MemoryFactTarget
 }
 
+/** Name dialog target: adding a new name or editing [hint]. */
+private sealed interface MemoryNameTarget {
+    data object Add : MemoryNameTarget
+
+    data class Edit(val hint: NameHint) : MemoryNameTarget
+}
+
 /**
  * Settings → Assistant → Memory page (MemoryStore v3, Section 4.12). Stateless: every value comes
  * from [state] and every change goes through [viewModel] callbacks (PAT-001).
@@ -83,6 +91,7 @@ internal fun AssistantMemoryPage(
     var limitDialogVisible by remember { mutableStateOf(false) }
     var factTarget by remember { mutableStateOf<MemoryFactTarget?>(null) }
     var comfortPreference by remember { mutableStateOf<ComfortPreference?>(null) }
+    var nameTarget by remember { mutableStateOf<MemoryNameTarget?>(null) }
     var placeTarget by remember { mutableStateOf<MemoryPlaceTarget?>(null) }
     var forgetAllDialogVisible by remember { mutableStateOf(false) }
 
@@ -169,6 +178,29 @@ internal fun AssistantMemoryPage(
         }
     }
 
+    SettingSubhead(stringResource(R.string.settings_assistant_memory_names_title))
+    MemoryCard {
+        SettingActionRow(
+            title = stringResource(R.string.settings_assistant_memory_name_add_title),
+            description = stringResource(R.string.settings_assistant_memory_names_hint),
+            buttonLabel = stringResource(R.string.settings_agent_memory_add),
+            onClick = { nameTarget = MemoryNameTarget.Add },
+        )
+        memory.names.forEach { hint ->
+            SettingDivider()
+            SettingActionRow(
+                title = hint.name,
+                description = hint.heard.takeIf { it.isNotEmpty() }?.let {
+                    stringResource(R.string.settings_assistant_memory_name_heard, it.joinToString(", "))
+                },
+                buttonLabel = stringResource(R.string.settings_agent_memory_edit),
+                onClick = { nameTarget = MemoryNameTarget.Edit(hint) },
+                secondButtonLabel = stringResource(R.string.settings_agent_memory_forget_one),
+                onSecondClick = { viewModel.deleteMemoryFact(hint.id) },
+            )
+        }
+    }
+
     SettingSubhead(stringResource(R.string.settings_assistant_memory_facts_title))
     MemoryCard {
         SettingActionRow(
@@ -215,6 +247,14 @@ internal fun AssistantMemoryPage(
             maxFacts = memory.maxFacts,
             factsCount = memory.facts.size,
             onDismiss = { factTarget = null },
+            viewModel = viewModel,
+        )
+    }
+    nameTarget?.let { target ->
+        MemoryNameDialog(
+            target = target,
+            contacts = memory.nameContacts,
+            onDismiss = { nameTarget = null },
             viewModel = viewModel,
         )
     }
@@ -513,6 +553,131 @@ private fun MemoryFactDialog(
             }
         },
     )
+}
+
+/**
+ * Adds or edits a name speech recognition gets wrong. The name is typed or picked from the contacts
+ * found for the typed text; misheard forms are entered separated by commas.
+ */
+@Composable
+private fun MemoryNameDialog(
+    target: MemoryNameTarget,
+    contacts: NameContactsState,
+    onDismiss: () -> Unit,
+    viewModel: SettingsViewModel,
+) {
+    val colors = BydTheme.colors
+    val editing = (target as? MemoryNameTarget.Edit)?.hint
+    var name by remember(target) { mutableStateOf(editing?.name.orEmpty()) }
+    var heard by remember(target) { mutableStateOf(editing?.heard.orEmpty().joinToString(", ")) }
+    var error by remember(target) { mutableStateOf<String?>(null) }
+    val duplicateMessage = stringResource(R.string.settings_assistant_memory_name_duplicate)
+    val fullMessage = stringResource(R.string.settings_assistant_memory_name_full)
+    val failedMessage = stringResource(R.string.settings_assistant_memory_name_failed)
+
+    DisposableEffect(Unit) { onDispose { viewModel.clearNameContacts() } }
+
+    AppAlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            BydModalHeader(
+                title = stringResource(
+                    if (editing == null) R.string.settings_assistant_memory_name_add_title
+                    else R.string.settings_assistant_memory_name_edit_title,
+                ),
+                onClose = onDismiss,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SettingsTextField(
+                    label = stringResource(R.string.settings_assistant_memory_name_field),
+                    value = name,
+                    onValueChange = {
+                        name = it.take(MemoryStore.MAX_NAME_CHARS)
+                        error = null
+                        if (contacts != NameContactsState.Idle) viewModel.clearNameContacts()
+                    },
+                    keyboardType = KeyboardType.Text,
+                )
+                BydSecondaryButton(
+                    text = stringResource(R.string.settings_assistant_memory_name_find_contact),
+                    onClick = { viewModel.searchNameContacts(name) },
+                    enabled = name.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                NameContactResults(
+                    contacts = contacts,
+                    onPick = {
+                        name = it.take(MemoryStore.MAX_NAME_CHARS)
+                        error = null
+                        viewModel.clearNameContacts()
+                    },
+                )
+                SettingsTextField(
+                    label = stringResource(R.string.settings_assistant_memory_name_heard_field),
+                    value = heard,
+                    onValueChange = {
+                        heard = it
+                        error = null
+                    },
+                    keyboardType = KeyboardType.Text,
+                )
+                SettingHint(
+                    stringResource(R.string.settings_assistant_memory_name_heard_hint, MemoryStore.MAX_HEARD_FORMS),
+                )
+                error?.let {
+                    Text(it, color = colors.socRed, fontSize = 12.sp, lineHeight = 16.sp)
+                }
+            }
+        },
+        confirmButton = {
+            BydPrimaryButton(
+                text = stringResource(R.string.settings_agent_memory_save),
+                enabled = name.isNotBlank(),
+                onClick = {
+                    when (viewModel.saveMemoryName(editing?.id, name, heard.split(","))) {
+                        is RememberOutcome.Saved, is RememberOutcome.Updated -> onDismiss()
+                        RememberOutcome.Duplicate -> error = duplicateMessage
+                        is RememberOutcome.MemoryFull -> error = fullMessage
+                        is RememberOutcome.Failure -> error = failedMessage
+                    }
+                },
+            )
+        },
+        dismissButton = {
+            BydSecondaryButton(
+                text = stringResource(R.string.settings_cancel_button),
+                onClick = onDismiss,
+            )
+        },
+    )
+}
+
+/** Progress and matches of the name dialog's contact lookup. */
+@Composable
+private fun NameContactResults(contacts: NameContactsState, onPick: (String) -> Unit) {
+    when (contacts) {
+        NameContactsState.Idle -> Unit
+        NameContactsState.Searching ->
+            SettingHint(stringResource(R.string.settings_assistant_memory_place_searching))
+        NameContactsState.Unavailable ->
+            SettingHint(stringResource(R.string.settings_assistant_memory_name_contacts_unavailable))
+        is NameContactsState.Found -> if (contacts.names.isEmpty()) {
+            SettingHint(stringResource(R.string.settings_assistant_memory_name_no_contacts))
+        } else {
+            contacts.names.forEach { contact ->
+                BydSecondaryButton(
+                    text = contact,
+                    onClick = { onPick(contact) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
 }
 
 /**
