@@ -2,6 +2,7 @@ package com.bydmate.app.voice
 
 import android.media.AudioManager
 import android.media.ToneGenerator
+import com.bydmate.app.diagnostics.AudioMonitor
 import kotlin.math.roundToInt
 
 /**
@@ -20,6 +21,7 @@ import kotlin.math.roundToInt
  * with SIGFPE on Android 14, which `runCatching` cannot catch.
  * @param methodTone plays the tone through the confirmed output method ([MethodBeeper.play]); null
  * means there is none and the [ToneGenerator] path above applies.
+ * @param takesFocus true while the confirmed output method takes audio focus for its beeps.
  */
 class VoiceEarcon(
     private val volumePercent: () -> Int = { DEFAULT_EARCON_VOLUME_PERCENT },
@@ -27,7 +29,15 @@ class VoiceEarcon(
     private val stream: () -> Int = { SherpaTtsEngine.BYD_STREAM_BTTS },
     private val streamAvailable: (Int) -> Boolean = { true },
     private val methodTone: (tone: Int, ms: Int) -> EarconPlayback? = { _, _ -> null },
+    private val takesFocus: () -> Boolean = { false },
 ) {
+    /**
+     * True when a beep makes other players stop by itself: play it only after the media handling,
+     * or a player stops before it can be paused and then starts again on its own.
+     */
+    val stopsPlayers: Boolean
+        get() = runCatching(takesFocus).getOrDefault(false)
+
     fun ok() = beep(ToneGenerator.TONE_PROP_ACK, 150)
     fun start() = ok()
     fun fail() = beep(ToneGenerator.TONE_PROP_NACK, 250)
@@ -62,7 +72,12 @@ class VoiceEarcon(
         val (generator, chosen) = toneGenerator()
         val started = generator.startTone(tone, ms)
         Thread { Thread.sleep((ms + 50).toLong()); generator.release() }.start()
+        AudioMonitor.event("beep", "tone") {
+            listOf("tone" to tone, "ms" to ms, "stream" to chosen, "started" to started)
+        }
         EarconPlayback(stream = chosen, started = started)
+    }.onFailure {
+        AudioMonitor.event("beep", "failed") { listOf("tone" to tone, "error" to errorText(it)) }
     }.getOrDefault(EarconPlayback(stream = null, started = false))
 
     // BYD "Voice" stream (17), same route as agent TTS: beeps stay audible while a session

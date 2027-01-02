@@ -1,6 +1,7 @@
 package com.bydmate.app.voice
 
 import android.util.Log
+import com.bydmate.app.diagnostics.AudioMonitor
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import java.util.Locale
@@ -39,6 +40,10 @@ internal class SpeakerClaim(
     // no words, or to be the assistant's own voice, gives up its hold.
     private val holds = HashSet<Int>()
     private val speakers = LinkedHashMap<Int, SpeakerSeat?>()
+    // Monitor bookkeeping only.
+    private val frameReport = SeatFrameReport()
+    private var isSessionReported = false
+    private var reportedVerdict: Pair<Int, Verdict>? = null
 
     /** The seat that claimed the session, or null while it is free. */
     val owner: SpeakerSeat? @Synchronized get() = claimant
@@ -48,11 +53,37 @@ internal class SpeakerClaim(
      * hear instead of the driver side microphone, or null for that microphone itself.
      */
     @Synchronized
-    fun onFrame(frame: CabinFrame?): ShortArray? =
-        tape.add(frame, if (isOpenToAll()) null else claimant ?: opening?.seat)
+    fun onFrame(frame: CabinFrame?): ShortArray? {
+        if (!isSessionReported && AudioMonitor.isOn) reportSession(isPair = frame != null)
+        return tape.add(frame, if (isOpenToAll()) null else claimant ?: opening?.seat)
+    }
+
+    // Once per session, on its first frame: what recalculating a decision needs.
+    private fun reportSession(isPair: Boolean) {
+        isSessionReported = true
+        AudioMonitor.event("speaker", "session") {
+            listOf(
+                "microphones" to if (isPair) 2 else 1,
+                "open_to_all" to isOpenToAll(),
+                "seat_confident" to SeatReading.CONFIDENT,
+                "clear_seat" to CLEAR_SEAT,
+                "certain_seat" to CERTAIN_SEAT,
+                "one_voice" to ONE_VOICE,
+                "other_voice_db" to OTHER_VOICE_DB,
+                "other_phrase_db" to OTHER_PHRASE_DB,
+                "undecided_frames" to UNDECIDED_FRAMES,
+                "onset_frames" to ONSET_FRAMES,
+                "lead_frames" to LEAD_FRAMES,
+                "learn_frames" to LEARN_FRAMES,
+                "max_lag" to SeatEvidence.MAX_LAG,
+                "locator_cutoff_hz" to CabinFrameSplitter.LOCATOR_CUTOFF_HZ,
+            ) + SEAT_LOCATOR_CONSTANTS + tape.constants + acoustics.constants
+        }
+    }
 
     @Synchronized
     override fun isHeard(firstFrame: Int, lastFrame: Int): Boolean {
+        frameReport.report(tape, firstFrame, lastFrame)
         if (isOpenToAll()) return true
         val seat = claimant
         if (seat == null) {
@@ -80,7 +111,10 @@ internal class SpeakerClaim(
     @Synchronized
     override fun accepts(phrase: PhraseTiming): Boolean {
         val first = phrase.firstFrame - ONSET_FRAMES
+        frameReport.report(tape, phrase.firstFrame, phrase.lastFrame)
+        val ownerBefore = claimant
         val reading = tape.reading(first, phrase.lastFrame)
+        val noise = tape.noiseOfLastReading
         val began = opening?.takeIf { it.firstFrame == phrase.firstFrame }?.seat
         opening = null
         val isShared = isOpenToAll()
@@ -93,11 +127,21 @@ internal class SpeakerClaim(
             if (seat != null) hold(phrase, seat, isCertain = seat == reading?.seat || seat == began)
             remember(phrase, seat ?: reading?.seat)
         }
-        if (reading != null || seat != null) report(reading, balance(phrase, seat), isOther)
+        val balance = balance(phrase, seat)
+        if (reading != null || seat != null) report(reading, balance, isOther)
+        reportPhraseDecision(
+            PhraseDecision(phrase, reading, noise, balance, ownerBefore, began, seat, isShared, isOther),
+            ownerAfter = claimant,
+        )
         return !isOther
     }
 
     private fun hold(phrase: PhraseTiming, seat: SpeakerSeat, isCertain: Boolean) {
+        if (claimant == null) {
+            AudioMonitor.event("speaker", "claim-taken") {
+                listOf("seat" to seat, "first" to phrase.firstFrame, "certain" to isCertain)
+            }
+        }
         claimant = seat
         if (isCertain) holds += phrase.firstFrame
     }
@@ -128,7 +172,12 @@ internal class SpeakerClaim(
     /** The phrase that began at [firstFrame] was not somebody addressing the assistant. */
     @Synchronized
     fun dismiss(firstFrame: Int) {
-        if (holds.remove(firstFrame) && holds.isEmpty()) claimant = null
+        val isHeld = holds.remove(firstFrame)
+        val isReleased = isHeld && holds.isEmpty()
+        if (isReleased) claimant = null
+        AudioMonitor.event("speaker", "claim-dismissed") {
+            listOf("first" to firstFrame, "held" to isHeld, "released" to isReleased)
+        }
     }
 
     /** Who spoke the accepted phrase that began at [firstFrame], or null when unknown. */
@@ -143,12 +192,26 @@ internal class SpeakerClaim(
     private fun judge(firstFrame: Int, lastFrame: Int, seat: SpeakerSeat): Verdict {
         val score = tape.reading(firstFrame - ONSET_FRAMES, lastFrame)?.towards(seat)
         val balance = tape.balance(firstFrame, lastFrame, seat)
-        return when {
+        val verdict = when {
             score != null && score >= 0 -> Verdict.CLAIMANT
             score == null || score > -SeatReading.CONFIDENT -> Verdict.UNCLEAR
             balance == null -> if (score <= -CLEAR_SEAT) Verdict.OTHER else Verdict.UNCLEAR
             balance.best <= -OTHER_VOICE_DB || balance.whole <= -OTHER_PHRASE_DB -> Verdict.OTHER
             else -> Verdict.UNCLEAR
+        }
+        reportVerdict(firstFrame to verdict, lastFrame, score, balance)
+        return verdict
+    }
+
+    // A phrase is judged on every frame: only its first verdict and each change are reported.
+    private fun reportVerdict(judged: Pair<Int, Verdict>, lastFrame: Int, score: Double?, balance: SeatBalance?) {
+        if (!AudioMonitor.isOn || judged == reportedVerdict) return
+        reportedVerdict = judged
+        AudioMonitor.event("speaker", "verdict") {
+            listOf(
+                "first" to judged.first, "at" to lastFrame, "verdict" to judged.second, "owner" to claimant,
+                "score_to_owner" to score, "own_db" to balance?.whole, "best_db" to balance?.best,
+            )
         }
     }
 
@@ -164,6 +227,12 @@ internal class SpeakerClaim(
         if (!isAlone) return
         val frames = tape.frames(phrase.firstFrame, phrase.lastFrame, seat.takeUnless { isOther })
         acoustics.learn(speaker, frames.takeLast(LEARN_FRAMES))
+        AudioMonitor.event("speaker", "learned") {
+            listOf(
+                "seat" to speaker, "first" to phrase.firstFrame, "frames" to minOf(frames.size, LEARN_FRAMES),
+                "score" to reading.score, "corr" to reading.correlation,
+            )
+        }
     }
 
     private fun report(reading: SeatReading?, balance: SeatBalance?, isOther: Boolean) {

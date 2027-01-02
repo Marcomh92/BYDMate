@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Channel volumes: the row and its dialog under Settings, Assistant, Additional. -->
+    <string name="settings_channel_volumes_title" tools:ignore="MissingTranslation">Channel volumes</string>
+    <string name="settings_channel_volumes_description" tools:ignore="MissingTranslation">Shows the level of every audio channel of the car and lets you change it.</string>
+    <string name="settings_channel_volumes_button" tools:ignore="MissingTranslation">Open</string>
+    <string name="settings_channel_volumes_close" tools:ignore="MissingTranslation">Close</string>
+    <string name="settings_channel_volumes_hint" tools:ignore="MissingTranslation">On some cars several channels move together with media, and a level may only be heard while that channel plays.</string>
+    <string name="settings_channel_volumes_level" tools:ignore="MissingTranslation">Stream %1$d: level %2$d of %3$d</string>
+    <string name="settings_channel_volumes_muted" tools:ignore="MissingTranslation">muted</string>
+    <string name="settings_channel_volumes_not_taken" tools:ignore="MissingTranslation">The car did not set level %1$d.</string>
+    <string name="settings_channel_volumes_unknown" tools:ignore="MissingTranslation">Channel %1$d</string>
+    <string name="settings_channel_volumes_stream_call" tools:ignore="MissingTranslation">Call</string>
+    <string name="settings_channel_volumes_stream_system" tools:ignore="MissingTranslation">System</string>
+    <string name="settings_channel_volumes_stream_ring" tools:ignore="MissingTranslation">Ring</string>
+    <string name="settings_channel_volumes_stream_media" tools:ignore="MissingTranslation">Media</string>
+    <string name="settings_channel_volumes_stream_alarm" tools:ignore="MissingTranslation">Alarm</string>
+    <string name="settings_channel_volumes_stream_notification" tools:ignore="MissingTranslation">Notification</string>
+    <string name="settings_channel_volumes_stream_bluetooth_call" tools:ignore="MissingTranslation">Bluetooth call</string>
+    <string name="settings_channel_volumes_stream_enforced_system" tools:ignore="MissingTranslation">Enforced system sounds</string>
+    <string name="settings_channel_volumes_stream_dtmf" tools:ignore="MissingTranslation">Dial tones (DTMF)</string>
+    <string name="settings_channel_volumes_stream_tts" tools:ignore="MissingTranslation">Text to speech (TTS)</string>
+    <string name="settings_channel_volumes_stream_accessibility" tools:ignore="MissingTranslation">Accessibility</string>
+    <string name="settings_channel_volumes_stream_assistant" tools:ignore="MissingTranslation">Assistant</string>
+    <string name="settings_channel_volumes_stream_fm" tools:ignore="MissingTranslation">FM radio</string>
+    <string name="settings_channel_volumes_stream_aux" tools:ignore="MissingTranslation">AUX</string>
+    <string name="settings_channel_volumes_stream_bluetooth_music" tools:ignore="MissingTranslation">Bluetooth music</string>
+    <string name="settings_channel_volumes_stream_navigation" tools:ignore="MissingTranslation">Navigation</string>
+    <string name="settings_channel_volumes_stream_mute" tools:ignore="MissingTranslation">Mute</string>
+    <string name="settings_channel_volumes_stream_voice" tools:ignore="MissingTranslation">Voice (BTTS)</string>
+</resources>

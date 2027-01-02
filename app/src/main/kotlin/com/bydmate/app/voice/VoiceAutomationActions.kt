@@ -27,7 +27,8 @@ import javax.inject.Singleton
  * edge would close the DI cycle ActionDispatcher -> here -> AssistantEngine -> TurnRunner tools
  * -> automation port -> ActionDispatcher. Owns what the voice session normally owns: orb
  * lifecycle (announce() alone never shows the orb), music ducking (TtsEngine plays raw, no
- * audio focus), and busy arbitration (a live voice session always wins; automation requests
+ * audio focus; none of its own when the speaking action is PAUSE, which the media coordinator
+ * handles), and busy arbitration (a live voice session always wins; automation requests
  * are dropped with a journaled reason, never queued — a stale morning summary must not play
  * after a real dialog).
  *
@@ -60,6 +61,11 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
     internal var showOrb: suspend (String) -> Unit = { ListeningOverlay.show(context, it) }
     internal var showOrbAnswer: (String) -> Unit = { ListeningOverlay.showAnswer(it) }
     internal var hideOrb: () -> Unit = { ListeningOverlay.hide() }
+    internal var speakAction: () -> MediaAction = {
+        VoiceAudioPrefs.mediaOnSpeak(
+            context.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE),
+        )
+    }
 
     /** Automation action "speak": say [text] verbatim (no persona wrapper -- the text is the
      *  user's own rule content, not an agent reply). */
@@ -105,8 +111,11 @@ class VoiceAutomationActions @Inject @Suppress("LongParameterList") constructor(
             var ok = false
             var timedOut = false
             try {
-                duckLease = autoVoiceDuck.activate(audioCapture::duckMusic, audioCapture::restoreMusic)
-                focusTaken = prepareSharedMediaSpeech()
+                // With PAUSE the media coordinator handles the players on the speaking edge.
+                val isPauseOnSpeak = runCatching { speakAction() == MediaAction.PAUSE }.getOrDefault(false)
+                val duckMedia: () -> Int? = { if (isPauseOnSpeak) null else audioCapture.duckMusic() }
+                duckLease = autoVoiceDuck.activate(duckMedia, audioCapture::restoreMusic)
+                focusTaken = !isPauseOnSpeak && prepareSharedMediaSpeech()
                 ok = runCatching { ttsEngine.speak(text) }.getOrDefault(false)
                 if (ok) {
                     echoFilter.noteSpoken(text)

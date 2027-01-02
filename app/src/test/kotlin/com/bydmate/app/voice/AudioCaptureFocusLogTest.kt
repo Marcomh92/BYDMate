@@ -4,6 +4,9 @@ import android.media.AudioManager
 import com.bydmate.app.split.fakeSplitSharedPrefs
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -67,6 +70,28 @@ class AudioCaptureFocusLogTest {
         focusResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED
         assertFalse(capture.requestTransientMediaFocus())
         assertEquals(2, denialLines().size)
+    }
+
+    // With the speech focus a media focus would put speech back on the media volume; the null
+    // listener is shared, so an abandon without a request would drop another holder's focus.
+    @Test fun `a capture session takes and abandons its own focus only without the speech focus`() = runTest {
+        for (isSpeechFocusUsed in listOf(false, true)) {
+            val audioManager = mockk<AudioManager>(relaxed = true)
+            val capture = AudioCapture(
+                audioManager, fakeSplitSharedPrefs(mutableMapOf()),
+                isSpeechFocusUsed = { isSpeechFocusUsed },
+            )
+
+            capture.captureSession(maxMs = 0) { it }.toList()
+
+            val times = if (isSpeechFocusUsed) 0 else 1
+            verify(exactly = times) {
+                audioManager.requestAudioFocus(
+                    null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                )
+            }
+            verify(exactly = times) { audioManager.abandonAudioFocus(null) }
+        }
     }
 
     @Test fun `a different denial result logs again within a streak`() {

@@ -789,18 +789,29 @@ object HelperBinderProtocol {
     val TX_READ_TOP_PROCS: Int = IBinder.FIRST_CALL_TRANSACTION + 77  // 78
 
     /**
-     * Read-only audio state for the assistant output check: the last `setMCUVolume` lines of
-     * logcat and the stream volume section of `dumpsys audio`. Both commands are fixed
-     * daemon-side; the argument only picks one, so that each transaction stays short.
+     * Read-only audio state. For the assistant output check: the last `setMCUVolume` lines of
+     * logcat and the stream volume section of `dumpsys audio`. For the audio monitor: the full
+     * `dumpsys audio`, `dumpsys media.audio_policy`, `dumpsys media.audio_flinger` and the recent
+     * audio log lines, each with phone numbers, MAC addresses and device names (other than
+     * built-in and bus devices) masked and at most 200,000 characters. All
+     * commands are fixed daemon-side; the app only picks one and may give the log lines a start
+     * time. The app sends the two check parts under its shared lock, one short command each, and
+     * the monitor's parts outside it; the daemon runs one of those at a time and refuses a second.
      *
-     * Request: [int part (AUDIO_DIAG_MCU_LINES or AUDIO_DIAG_STREAMS)]
-     * Reply:   [int status (0=ok, -1=err), String mcuVolumeLines, String streamState], with the
-     *          string of the other part empty
-     * An old daemon without this handler makes transact return false → client returns null.
+     * Request: [int part (one of AUDIO_DIAG_*), then only for AUDIO_DIAG_LOG_LINES an optional
+     *          long sinceMs (wall clock), which a daemon that does not know it leaves unread]
+     * Reply:   [int status (0=ok, -1=err), String text, String streamState]; AUDIO_DIAG_STREAMS
+     *          fills streamState, every other part fills text, and the other string is empty
+     * An old daemon without this handler makes transact return false → client returns null; one
+     * that does not know a part answers status -1.
      */
     val TX_READ_AUDIO_DIAG: Int = IBinder.FIRST_CALL_TRANSACTION + 78  // 79
     const val AUDIO_DIAG_MCU_LINES = 0
     const val AUDIO_DIAG_STREAMS = 1
+    const val AUDIO_DIAG_DUMP_AUDIO = 2
+    const val AUDIO_DIAG_DUMP_POLICY = 3
+    const val AUDIO_DIAG_DUMP_FLINGER = 4
+    const val AUDIO_DIAG_LOG_LINES = 5
 
     const val COVER_OP_CLEAR = 0
     const val COVER_OP_SET = 1

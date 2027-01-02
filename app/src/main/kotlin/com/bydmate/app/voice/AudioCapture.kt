@@ -8,7 +8,9 @@ import android.media.MediaRecorder
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import com.bydmate.app.diagnostics.AudioMonitor
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
@@ -16,6 +18,21 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
+/**
+ * Microphone capture and the one owner of STREAM_MUSIC writes: the duck stack, the paused-media
+ * hold, their crash markers and the transient media focus.
+ *
+ * While a phone call rings or runs, and shortly after ([carCall]), the stream belongs to the car: no
+ * duck, hold or level write starts and no level is read as a baseline. A duck or hold that was open
+ * when the call started gives back the level from before it, once. Only [applyExplicitVolume], the
+ * user's own command, writes as usual. When such a stack ends during the call the write may not
+ * stick, so the level stays owed under its own crash marker until the call is over
+ * ([CallAftermath]).
+ *
+ * The channel volumes dialog of Settings writes the media stream through [applyExplicitVolume] too.
+ * Its writes to streams the car couples to media go directly to [AudioManager] and reach this stack
+ * like a knob turn.
+ */
 @Suppress("TooManyFunctions") // one capture/duck stack under one lock: capture, duck, restore, level and focus
 class AudioCapture(
     private val audioManager: AudioManager,
@@ -24,6 +41,10 @@ class AudioCapture(
     private val autoVoiceDuck: AutoVoiceDuck = AutoVoiceDuck.OFF,
     // Asked at every session start: whether to record both cabin microphones to place the speaker.
     private val useCabinMicrophones: () -> Boolean = { false },
+    // Shared with the media coordinator, so both see the same call.
+    val carCall: CarCallTracker = CarCallTracker(),
+    // Asked at every session start: whether assistant sound holds its own focus ([SpeechAudioFocus]).
+    private val isSpeechFocusUsed: () -> Boolean = { false },
 ) {
 
     companion object {
@@ -56,9 +77,15 @@ class AudioCapture(
         internal const val KEY_PAUSED_MEDIA_LEVEL = "paused_media_level"
         internal const val KEY_PAUSED_MEDIA_WALL_MS = "paused_media_wall_ms"
         internal const val KEY_PAUSED_MEDIA_ELAPSED_MS = "paused_media_elapsed_ms"
+        // A level still owed after a call, and the level the stack had left on the stream.
+        internal const val KEY_CALL_RESTORE_LEVEL = "call_restore_level"
+        internal const val KEY_CALL_RESTORE_LEFTOVER = "call_restore_leftover"
         private const val PAUSED_HOLD_FRESH_MS = 10 * 60_000L
         // Both clocks age alike within one boot; a bigger gap means a reboot or a set clock.
         private const val CLOCK_SKEW_MS = 30_000L
+        private const val CAR_CALL_POLL_MS = 500L
+        // A call number no call ever has.
+        private const val NO_CALL = -1
     }
 
     // Depth of nested active ducks (session-level duck, per-listen-window ducks, speak
@@ -82,9 +109,29 @@ class AudioCapture(
     // recognize a driver's hand-set level during a hold. Guarded by duckLock.
     private var lastAppliedLevel: Int? = null
 
+    // The call number when lastAppliedLevel was noted outside a call. Another number since means a
+    // call came in between and the live level may be the car's. Guarded by duckLock.
+    private var baselineCall = 0
+
+    // The call during which the level from before was already given back. Guarded by duckLock.
+    private var givenBackCall = NO_CALL
+
+    // What the last phone call left to make good. Guarded by duckLock.
+    private val aftermath = CallAftermath()
+
+    // restoreStuckDuck() ran during a call and waits for its end.
+    @Volatile private var isStuckRestoreDeferred = false
+
     // True while a paused-media hold owns the volume (see claimPausedMedia): ducks write nothing.
     // Guarded by duckLock.
     private var pausedMediaClaimed = false
+
+    // True while the media policy pauses instead of ducking, also while a call keeps it from
+    // claiming the hold (see setDuckingBlocked). Guarded by duckLock.
+    private var isDuckingBlocked = false
+
+    // True once the open hold wrote a level of its own. Guarded by duckLock.
+    private var hasPausedLevel = false
 
     // Whether a knob turn during that hold is meant for the assistant. Guarded by duckLock.
     private var pausedKnobIsForAssistant = false
@@ -149,15 +196,20 @@ class AudioCapture(
             return@callbackFlow
         }
 
+        // A media focus on top of the speech focus would put speech and beeps back on the media
+        // volume, so none is taken then.
+        val takesFocus = !runCatching(isSpeechFocusUsed).getOrDefault(false)
+
         // Fix C — release the already-initialized recording and abandon focus if
         // requestAudioFocus or startRecording throw (otherwise both resources leak
         // because awaitClose has not been registered yet at this point).
         try {
-            audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            requestCaptureFocus(takesFocus)
             input.start()
         } catch (t: Throwable) {
+            AudioMonitor.event("mic", "start-failed") { listOf("error" to errorText(t)) }
             runCatching { input.release() }
-            runCatching { audioManager.abandonAudioFocus(null) }
+            abandonCaptureFocus(takesFocus)
             restoreDuck()
             close(t)
             return@callbackFlow
@@ -182,36 +234,72 @@ class AudioCapture(
             runCatching { input.release() }
             // Each cleanup step is independent: a throw in one must not skip the
             // volume restore below (otherwise media stays ducked at 15%).
-            runCatching { audioManager.abandonAudioFocus(null) }
+            abandonCaptureFocus(takesFocus)
+            AudioMonitor.event("mic", "close") { listOf("pair" to (input is CabinMicInput)) }
             restoreDuck()
             worker.interrupt()
         }
     }.buffer(CAPTURE_BUFFER_FRAMES)
 
+    private fun requestCaptureFocus(isWanted: Boolean) {
+        if (!isWanted) return
+        val focus = audioManager.requestAudioFocus(
+            null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+        )
+        AudioMonitor.event("media", "focus-request") { listOf("kind" to "capture", "result" to focus) }
+    }
+
+    // Only what was taken: the null listener is shared, so an extra call would drop another's focus.
+    private fun abandonCaptureFocus(isTaken: Boolean) {
+        if (isTaken) runCatching { audioManager.abandonAudioFocus(null) }
+    }
+
     /** Lower background media so it doesn't drown out the speaker / force the user to
      *  shout into the mic. Only acts when music is actually playing and louder than the
      *  duck target. Returns the pre-duck volume to restore later, or null if nothing
      *  was changed (so restoreMusic is a no-op and never bumps volume up unexpectedly).
-     *  Also does nothing while a paused-media hold owns the volume (see claimPausedMedia). */
+     *  Also does nothing while ducking is blocked or a paused-media hold or phone call owns the
+     *  volume. */
     // internal for direct unit tests
     internal fun duckMusic(): Int? = synchronized(duckLock) {
-        if (pausedMediaClaimed || !audioManager.isMusicActive) return null
+        catchUpLocked()
+        if (isDuckRefusedLocked() || !audioManager.isMusicActive) return null
+        // Under a live stack, a level set by hand since the last write counts before this duck.
+        adoptManualVolumeLocked()
         val saved = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         // Near-zero, not 15%: DiLink's MUSIC scale is 0..39, so 15% (~index 5) is still clearly
         // audible over the mic and over the agent's own replies (field defect APK 336). Index 1
         // keeps playback alive (position keeps advancing) while being effectively silent.
         val target = DUCK_VOLUME_INDEX
         if (saved <= target) return null
-        val applied = runCatching {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-        }.isSuccess
+        val applied = writeStream("duck", target).isSuccess
         if (!applied) return null
-        duckDepth++
-        pendingRestore = saved
-        lastAppliedLevel = target
-        prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, saved).apply()
+        registerDuckLocked(saved, target)
         Log.i(TAG, "duckMusic: $saved -> $target")
         return saved
+    }
+
+    private fun isDuckRefusedLocked(): Boolean = pausedMediaClaimed || isDuckingBlocked || isCarsStream()
+
+    /**
+     * Makes new ducks of every owner no-ops while [isBlocked]. It covers the time in which the media
+     * policy wants the paused-media hold but a phone call keeps it from claiming it, up to its next
+     * claim. Ducks already live are not touched.
+     */
+    internal fun setDuckingBlocked(isBlocked: Boolean): Unit = synchronized(duckLock) {
+        isDuckingBlocked = isBlocked
+    }
+
+    // Books a duck that lowered the stream from [saved] to [target]. A live stack keeps its restore
+    // level: what the driver set is already adopted, anything else may be the car's doing.
+    private fun registerDuckLocked(saved: Int, target: Int) {
+        if (duckDepth == 0) pendingRestore = aftermath.takeBaseline(saved, carCall.nowMs())
+        duckDepth++
+        noteLevelLocked(target)
+        prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, pendingRestore ?: saved).apply()
+        AudioMonitor.event("media", "duck-begin") {
+            listOf("saved" to saved, "target" to target, "restore" to pendingRestore, "depth" to duckDepth)
+        }
     }
 
     /**
@@ -224,25 +312,29 @@ class AudioCapture(
      * driver's level instead of the stale pre-duck value.
      *
      * Under a paused-media hold only the duck depth is given back; the hold restores the level.
+     * During a phone call the level is written only by the first restore of that call.
      */
     // internal for direct unit tests
     internal fun restoreMusic(saved: Int?): Unit = synchronized(duckLock) {
         saved ?: return
         adoptManualVolumeLocked()
         duckDepth = (duckDepth - 1).coerceAtLeast(0)
+        AudioMonitor.event("media", "duck-end") {
+            listOf("saved" to saved, "restore" to pendingRestore, "depth" to duckDepth, "hold" to pausedMediaClaimed)
+        }
         if (pausedMediaClaimed) return
         val target = pendingRestore ?: saved
-        val restored = runCatching {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-        }.isSuccess
+        val restored = if (isCarsStream()) giveBackOnceLocked(target) else setMediaVolumeLocked(target, "restore")
         if (duckDepth == 0) {
             pendingRestore = null
             // Volume first, marker second: if the process dies in between, the marker is
             // still there for restoreStuckDuck(). And if the physical restore failed, the
             // kept marker is the only remaining chance to unstick the volume at next start.
-            if (restored) prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
+            if (restored) {
+                endStackLocked(target)
+                prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
+            }
         }
-        if (restored) lastAppliedLevel = target
         Log.i(TAG, "restoreMusic: -> $target (depth $duckDepth, restored=$restored)")
     }
 
@@ -266,7 +358,8 @@ class AudioCapture(
      * the user's own volume. The level never exceeds the pending restore value, so a lower
      * user/explicit volume is not raised by a duck switch. Does nothing when no duck owns the
      * volume (callers acquire one via [duckForLevel] or [duckMusic] first) or while a paused-media
-     * hold owns it.
+     * hold owns it. During a phone call only a [target] at or above the restore level is applied,
+     * once, as the give-back of that level.
      *
      * @return true when a live duck existed and the stream accepted the (possibly unchanged) level.
      */
@@ -275,12 +368,10 @@ class AudioCapture(
         adoptManualVolumeLocked()
         val ceiling = (pendingRestore ?: return false).coerceAtLeast(0)
         val level = target.coerceIn(0, ceiling)
+        if (isCarsStream()) return level == ceiling && giveBackOnceLocked(level)
         val current = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
         if (current == level) return true
-        val applied = runCatching {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
-        }.isSuccess
-        if (applied) lastAppliedLevel = level
+        val applied = setMediaVolumeLocked(level, "set-duck-level")
         Log.i(TAG, "setDuckLevel: target=$target -> $level (ceiling=$ceiling, applied=$applied)")
         applied
     }
@@ -290,27 +381,24 @@ class AudioCapture(
      *
      * When a duck is already active its level is adjusted via [setDuckLevel] and null is returned
      * (the caller owns no new hold). Otherwise a new duck is started at [target] and the pre-duck
-     * volume is returned for [restoreMusic], or null when nothing is playing or the volume is
-     * already at or below [target]. [includePaused] lets a caller leaving a pause phase settle the
+     * volume is returned for [restoreMusic], or null when nothing is playing, a phone call owns the
+     * stream or the volume is already at or below [target]. [includePaused] lets a caller leaving a pause phase settle the
      * stream volume while the paused player is not yet active again, so it resumes already ducked.
      */
     internal fun duckForLevel(target: Int, includePaused: Boolean = false): Int? = synchronized(duckLock) {
-        if (pausedMediaClaimed) return null
+        catchUpLocked()
+        if (pausedMediaClaimed || isDuckingBlocked) return null
         if (duckDepth > 0) {
             setDuckLevel(target)
             return null
         }
+        if (isCarsStream()) return null
         if (!includePaused && !audioManager.isMusicActive) return null
         val saved = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         if (saved <= target) return null
-        val applied = runCatching {
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
-        }.isSuccess
+        val applied = writeStream("duck-level", target).isSuccess
         if (!applied) return null
-        duckDepth++
-        pendingRestore = saved
-        lastAppliedLevel = target
-        prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, saved).apply()
+        registerDuckLocked(saved, target)
         Log.i(TAG, "duckForLevel: $saved -> $target")
         return saved
     }
@@ -320,56 +408,111 @@ class AudioCapture(
      * of every owner keep their depth bookkeeping but write nothing. Writes no level itself. The
      * level to restore is that of the live duck stack, or else the current one. A level a release
      * could not write back comes before both, while the stream is still as that release left it.
-     * No-op when already held or when the volume cannot be read.
+     * No-op during a phone call or when the volume cannot be read.
+     *
+     * On an open hold only [knobSetsAssistantVolume] is taken over, also during a call. When it
+     * turns false, a level set for the assistant goes back to the level from before.
      *
      * With [knobSetsAssistantVolume] (speech follows the media volume) a driver change during the
      * hold is not adopted, and the open hold is persisted so [restoreStuckDuck] restores at any
      * level. Without it a driver change is a media change and is adopted as during a duck.
      */
     internal fun claimPausedMedia(knobSetsAssistantVolume: Boolean): Unit = synchronized(duckLock) {
-        if (pausedMediaClaimed) return
+        catchUpLocked()
+        if (pausedMediaClaimed) {
+            followPausedKnobLocked(knobSetsAssistantVolume)
+            return
+        }
+        if (isCarsStream()) {
+            AudioMonitor.event("media", "hold-refused") { listOf("why" to "call") }
+            return
+        }
         val driverChangedDuck = adoptManualVolumeLocked() != null
         val stillOwed = owedRestore?.takeIf { currentMediaVolume() == lastAppliedLevel }
         if (duckDepth <= 0) {
             val current = currentMediaVolume() ?: return
-            pendingRestore = current
-            lastAppliedLevel = current
+            pendingRestore = aftermath.takeBaseline(current, carCall.nowMs())
+            noteLevelLocked(current)
         }
         if (stillOwed != null) pendingRestore = stillOwed
         owedRestore = null
         val original = pendingRestore ?: return
-        if (knobSetsAssistantVolume) {
-            prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, original).apply()
-            prefs.edit().putBoolean(KEY_PAUSED_MEDIA_HOLD, true).apply()
-            persistPausedLevel(lastAppliedLevel ?: original)
-        }
+        if (knobSetsAssistantVolume) persistPausedHold(original)
         pausedKnobIsForAssistant = knobSetsAssistantVolume
         pausedMediaClaimed = true
+        hasPausedLevel = false
         pausedLevelOverridden = driverChangedDuck
+        AudioMonitor.event("media", "hold-begin") {
+            listOf(
+                "original" to original, "knob_for_assistant" to knobSetsAssistantVolume, "depth" to duckDepth,
+                "owed" to stillOwed, "driver_changed_duck" to driverChangedDuck,
+            )
+        }
+    }
+
+    // Changes what a knob turn means for the open hold. A turn not yet seen when the knob becomes
+    // the assistant's was a media change. When it becomes the media volume again, a level the hold
+    // or the driver had set for the assistant goes back to the level from before. Caller holds
+    // duckLock.
+    private fun followPausedKnobLocked(knobSetsAssistantVolume: Boolean) {
+        if (knobSetsAssistantVolume == pausedKnobIsForAssistant) return
+        if (knobSetsAssistantVolume) adoptManualVolumeLocked()
+        pausedKnobIsForAssistant = knobSetsAssistantVolume
+        AudioMonitor.event("media", "hold-knob") {
+            listOf("knob_for_assistant" to knobSetsAssistantVolume, "original" to pendingRestore)
+        }
+        val original = pendingRestore ?: return
+        if (knobSetsAssistantVolume) persistPausedHold(original) else leavePausedLevelLocked(original)
+    }
+
+    // Takes the stream back from the assistant. A failed write keeps the markers for the release or
+    // the next service start.
+    private fun leavePausedLevelLocked(original: Int) {
+        if (hasPausedLevel || pausedLevelOverridden) {
+            if (!putBackLocked(original, "paused-knob")) return
+            hasPausedLevel = false
+        }
+        // A write during a call may not stick: the release decides about the markers then.
+        if (isCarsStream()) return
+        removePausedHoldMarkers()
+        if (duckDepth <= 0) prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
+    }
+
+    private fun putBackLocked(level: Int, reason: String): Boolean =
+        if (isCarsStream()) giveBackOnceLocked(level) else writeMediaVolumeLocked(level, reason)
+
+    // The markers of a hold whose knob is for the assistant: restoreStuckDuck() restores at any level.
+    private fun persistPausedHold(original: Int) {
+        prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, original).apply()
+        prefs.edit().putBoolean(KEY_PAUSED_MEDIA_HOLD, true).apply()
+        persistPausedLevel(lastAppliedLevel ?: original)
     }
 
     /**
      * Sets STREAM_MUSIC to [level], clamped to the stream maximum, under the paused-media hold.
-     * No-op without the hold, or once the driver or a volume command chose a level during it.
+     * No-op without the hold, during a phone call, or once the driver or a volume command chose a
+     * level during it.
      */
     internal fun setPausedMediaLevel(level: Int): Unit = synchronized(duckLock) {
-        if (!pausedMediaClaimed) return
+        if (!pausedMediaClaimed || isCarsStream()) return
         adoptManualVolumeLocked()
         if (pausedLevelOverridden) return
         val max = runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(level)
         val target = level.coerceAtMost(max)
-        if (writeMediaVolumeLocked(target)) Log.i(TAG, "paused media level: -> $target (restore $pendingRestore)")
+        if (!writeMediaVolumeLocked(target, "paused-level")) return
+        hasPausedLevel = true
+        Log.i(TAG, "paused media level: -> $target (restore $pendingRestore)")
     }
 
     /**
-     * Puts the level to restore back while keeping the paused-media hold. No-op without the hold, or
-     * once the driver chose a level during it.
+     * Puts the level to restore back while keeping the paused-media hold. No-op without the hold,
+     * during a phone call (the release gives the level back), or once the driver chose a level.
      */
     internal fun restorePausedMedia(): Unit = synchronized(duckLock) {
-        if (!pausedMediaClaimed) return
+        if (!pausedMediaClaimed || isCarsStream()) return
         adoptManualVolumeLocked()
         if (pausedLevelOverridden) return
-        pendingRestore?.let(::writeMediaVolumeLocked)
+        pendingRestore?.let { writeMediaVolumeLocked(it, "paused-restore") }
     }
 
     /**
@@ -379,8 +522,14 @@ class AudioCapture(
     internal fun releasePausedMedia(): Unit = synchronized(duckLock) {
         if (!pausedMediaClaimed) return
         adoptManualVolumeLocked()
-        val restored = pendingRestore?.let(::writeMediaVolumeLocked) ?: false
+        val restored = pendingRestore?.let { putBackLocked(it, "paused-release") } ?: false
         pausedMediaClaimed = false
+        AudioMonitor.event("media", "hold-end") {
+            listOf(
+                "restored" to restored, "original" to pendingRestore, "depth" to duckDepth,
+                "overridden" to pausedLevelOverridden,
+            )
+        }
         // A failed write keeps the markers for the next claim or service start.
         if (!restored) {
             owedRestore = pendingRestore
@@ -388,22 +537,119 @@ class AudioCapture(
         }
         removePausedHoldMarkers()
         if (duckDepth > 0) return
+        pendingRestore?.let(::endStackLocked)
         pendingRestore = null
         prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
     }
 
+    private fun isStackLiveLocked(): Boolean = duckDepth > 0 || pausedMediaClaimed
+
+    /** Puts back the level a finished phone call left owed, if any; call it before a player resumes. */
+    internal fun settleAfterCall(): Unit = synchronized(duckLock) { catchUpLocked() }
+
+    // Takes up what a phone call left to do, before the stream is read or written.
+    private fun catchUpLocked() {
+        if (isCarsStream()) {
+            noteCallLocked()
+            return
+        }
+        if (isStuckRestoreDeferred) restoreStuckDuck()
+        settleOwedLocked()
+    }
+
+    private fun noteCallLocked() {
+        val isStackLive = isStackLiveLocked()
+        val wasOwed = aftermath.owedLevel != null
+        val levelBeforeMute = aftermath.onCallSeen(
+            callNumber = carCall.callNumber,
+            liveRestore = pendingRestore.takeIf { isStackLive },
+            liveLevel = lastAppliedLevel.takeIf { isStackLive },
+            nowMs = carCall.nowMs(),
+        )
+        if (levelBeforeMute != null && isStackLive) {
+            pendingRestore = levelBeforeMute
+            prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, levelBeforeMute).apply()
+        }
+        if (!wasOwed) persistOwedLocked()
+    }
+
+    // The last duck or hold is gone and [level] was written back.
+    private fun endStackLocked(level: Int) {
+        if (isCarsStream()) aftermath.owe() else aftermath.onStackEnded(level, carCall.nowMs())
+        if (aftermath.owedLevel == null) removeCallMarkers() else persistOwedLocked()
+    }
+
+    private fun settleOwedLocked() {
+        if (aftermath.owedLevel == null || isStackLiveLocked()) return
+        val live = currentMediaVolume() ?: return
+        val level = aftermath.settle(live, carCall.nowMs())
+        if (level != null && !setMediaVolumeLocked(level, "after-call")) return
+        if (aftermath.owedLevel == null) removeCallMarkers()
+    }
+
+    private fun persistOwedLocked() {
+        val level = aftermath.owedLevel ?: return
+        prefs.edit()
+            .putInt(KEY_CALL_RESTORE_LEVEL, level)
+            .putInt(KEY_CALL_RESTORE_LEFTOVER, aftermath.leftover ?: level)
+            .apply()
+    }
+
+    private fun removeCallMarkers() {
+        prefs.edit().remove(KEY_CALL_RESTORE_LEVEL).remove(KEY_CALL_RESTORE_LEFTOVER).apply()
+    }
+
+    // The one place STREAM_MUSIC is written. The monitor gets the level before, the level asked for
+    // and the level read back.
+    private fun writeStream(reason: String, level: Int): Result<Unit> {
+        val before = if (AudioMonitor.isOn) currentMediaVolume() else null
+        val result = runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0) }
+        AudioMonitor.event("media", "volume-write") {
+            listOf(
+                "reason" to reason, "from" to before, "to" to level, "accepted" to result.isSuccess,
+                "now" to currentMediaVolume(), "depth" to duckDepth, "hold" to pausedMediaClaimed,
+            )
+        }
+        return result
+    }
+
     // Writes STREAM_MUSIC only when it differs; false when the stream rejected the level.
-    private fun writeMediaVolumeLocked(level: Int): Boolean {
+    private fun writeMediaVolumeLocked(level: Int, reason: String): Boolean {
         if (currentMediaVolume() != level) {
-            val applied = runCatching {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
-            }.isSuccess
+            val applied = writeStream(reason, level).isSuccess
             if (!applied) return false
         }
-        lastAppliedLevel = level
-        if (pausedMediaClaimed && pausedKnobIsForAssistant) persistPausedLevel(level)
+        noteLevelLocked(level)
+        // The marker keeps the hold's own level through a call, whose writes may not stick.
+        if (pausedMediaClaimed && pausedKnobIsForAssistant && !isCarsStream()) persistPausedLevel(level)
         return true
     }
+
+    // Writes STREAM_MUSIC also when it already reads [level]; false when the stream rejected it.
+    private fun setMediaVolumeLocked(level: Int, reason: String): Boolean {
+        val isApplied = writeStream(reason, level).isSuccess
+        if (isApplied) noteLevelLocked(level)
+        return isApplied
+    }
+
+    // Gives the level from before back once per call: what the car does with the stream after that
+    // stays. True when nothing is left to write.
+    private fun giveBackOnceLocked(level: Int): Boolean {
+        val call = carCall.callNumber
+        if (givenBackCall == call) return true
+        val isWritten = writeMediaVolumeLocked(level, "call-give-back")
+        if (isWritten) givenBackCall = call
+        return isWritten
+    }
+
+    // Records [level] as the one this stack expects on the stream. A level noted during a call is
+    // no baseline, so the first look after it takes the live level without adopting it.
+    private fun noteLevelLocked(level: Int) {
+        lastAppliedLevel = level
+        baselineCall = if (isCarsStream()) NO_CALL else carCall.callNumber
+    }
+
+    private fun isCarsStream(): Boolean = carCall.phase() != CarCallPhase.IDLE
 
     private fun persistPausedLevel(level: Int) {
         prefs.edit()
@@ -446,15 +692,22 @@ class AudioCapture(
      *  too). Setting the stream and registering the restore target under one lock closes
      *  the race where a session teardown lands between the two and reverts the set. */
     fun applyExplicitVolume(level: Int): Unit = synchronized(duckLock) {
-        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
-        lastAppliedLevel = level
+        catchUpLocked()
+        writeStream("explicit", level).getOrThrow()
+        noteLevelLocked(level)
         owedRestore = null
-        if (duckDepth > 0 || pausedMediaClaimed) {
+        // The user's level replaces whatever a call or a killed process still had to put back.
+        isStuckRestoreDeferred = false
+        aftermath.onExplicitLevel(level, isStackLiveLocked(), carCall.nowMs())
+        if (isStackLiveLocked()) {
             pendingRestore = level
             pausedLevelOverridden = pausedMediaClaimed
             prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, level).apply()
             Log.i(TAG, "applyExplicitVolume: -> $level (registered as duck restore target)")
         } else {
+            prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
+            removePausedHoldMarkers()
+            removeCallMarkers()
             Log.i(TAG, "applyExplicitVolume: -> $level")
         }
     }
@@ -478,13 +731,20 @@ class AudioCapture(
     // Compares the live STREAM_MUSIC level with lastAppliedLevel while a duck or paused-media hold
     // is live; a difference means the driver turned the knob. A duck adopts it into pendingRestore
     // and the crash marker. A paused-media hold whose knob is for the assistant only stops writing
-    // the level and adopts nothing. Caller holds duckLock. Returns the adopted level or null.
+    // the level and adopts nothing. A level the car set for a phone call, or puts back late after
+    // one, is never the driver's. Caller holds duckLock. Returns the adopted level or null.
     private fun adoptManualVolumeLocked(): Int? {
-        if (duckDepth <= 0 && !pausedMediaClaimed) return null
+        catchUpLocked()
+        if (!isStackLiveLocked() || isCarsStream()) return null
         val applied = lastAppliedLevel ?: return null
         val current = currentMediaVolume() ?: return null
+        val isCallsLevel = baselineCall != carCall.callNumber || aftermath.isLateRestore(current, carCall.nowMs())
+        noteLevelLocked(current)
         if (current == applied) return null
-        lastAppliedLevel = current
+        reportLevelChange(applied, current, isCallsLevel)
+        if (isCallsLevel) return null
+        // Kept in case a call shows up right after: the car's mute can precede the call state.
+        pendingRestore?.let { aftermath.noteChange(it, applied, current, carCall.nowMs()) }
         if (pausedMediaClaimed && pausedKnobIsForAssistant) {
             pausedLevelOverridden = true
             return null
@@ -493,6 +753,17 @@ class AudioCapture(
         prefs.edit().putInt(KEY_PRE_DUCK_VOLUME, current).apply()
         Log.i(TAG, "manual media volume change: $applied -> $current (adopted as restore level)")
         return current
+    }
+
+    private fun reportLevelChange(from: Int, to: Int, isCallsLevel: Boolean) {
+        AudioMonitor.event("media", "volume-changed") {
+            val taken = when {
+                isCallsLevel -> "ignored-call"
+                pausedMediaClaimed && pausedKnobIsForAssistant -> "for-assistant"
+                else -> "adopted"
+            }
+            listOf("from" to from, "to" to to, "taken" to taken)
+        }
     }
 
     /**
@@ -510,6 +781,7 @@ class AudioCapture(
             )
         }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
         val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        AudioMonitor.event("media", "focus-request") { listOf("kind" to "transient", "result" to result) }
         if (granted) {
             transientFocusHeld = true
             lastDeniedFocusResult = null
@@ -533,6 +805,7 @@ class AudioCapture(
         }
         if (!held) return
         runCatching { audioManager.abandonAudioFocus(transientFocusListener) }
+        AudioMonitor.event("media", "focus-abandon")
         Log.i(TAG, "transient media focus abandoned")
     }
 
@@ -544,39 +817,94 @@ class AudioCapture(
      * level — a volume the user already raised by hand always wins. A death during an open
      * paused-media hold restores at any level: what the driver set then was for the assistant.
      * Once that hold is older than ten minutes or from before a reboot, it only restores while
-     * the live level is still the one the hold set.
+     * the live level is still the one the hold set. A level still owed after a call is restored over
+     * the level the stack had left, or a muted stream. During a phone call nothing is read or
+     * written; once the call is over [watchCarCall] runs the recovery, or the next duck or claim does
+     * first.
      */
-    fun restoreStuckDuck() {
+    fun restoreStuckDuck(): Unit = synchronized(duckLock) {
+        isStuckRestoreDeferred = false
         // The persisted marker is only trustworthy after a real process death. When the
         // service is recreated inside a living process (task swiped from recents ->
         // WorkManager restart) an active voice session may still own the duck — restoring
         // here would blast music mid-reply; the session's own restoreMusic() handles it.
-        if (synchronized(duckLock) { duckDepth > 0 || pausedMediaClaimed }) {
+        // The same goes for a level this process still owes after a call.
+        if (isStackLiveLocked() || aftermath.owedLevel != null) {
             Log.i(TAG, "restoreStuckDuck: skipped, duck owned by a live session in this process")
             return
         }
         val saved = prefs.getInt(KEY_PRE_DUCK_VOLUME, -1)
-        if (saved < 0) return
-        val cur = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrNull()
-        if (isPausedHoldToRestore(cur) || (cur != null && cur <= DUCK_VOLUME_INDEX)) {
-            runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0) }
-                .onSuccess {
-                    lastAppliedLevel = saved
-                    owedRestore = null
-                }
-            Log.i(TAG, "restoreStuckDuck: volume stuck at $cur, restored to $saved")
+        val owedAfterCall = storedInt(KEY_CALL_RESTORE_LEVEL)
+        if (saved < 0 && owedAfterCall < 0) return
+        if (isCarsStream()) {
+            isStuckRestoreDeferred = true
+            AudioMonitor.event("media", "stuck-restore-deferred") { listOf("saved" to saved) }
+            Log.i(TAG, "restoreStuckDuck: deferred, a phone call owns the stream")
+            return
+        }
+        val current = currentMediaVolume()
+        if (saved >= 0) {
+            val isStuck = isPausedHoldToRestore(current) || (current != null && current <= DUCK_VOLUME_INDEX)
+            restoreOrDropLocked(saved, current, isStuck)
         } else {
-            Log.i(TAG, "restoreStuckDuck: pending $saved dropped (current volume $cur)")
+            val leftover = storedInt(KEY_CALL_RESTORE_LEFTOVER)
+            val isStuck = current != null && (current == leftover || current <= DUCK_VOLUME_INDEX)
+            restoreOrDropLocked(owedAfterCall, current, isStuck)
         }
         prefs.edit().remove(KEY_PRE_DUCK_VOLUME).apply()
         removePausedHoldMarkers()
+        removeCallMarkers()
+    }
+
+    private fun storedInt(key: String): Int = runCatching { prefs.getInt(key, -1) }.getOrDefault(-1)
+
+    private fun restoreOrDropLocked(saved: Int, current: Int?, isStuck: Boolean) {
+        if (!isStuck) {
+            AudioMonitor.event("media", "stuck-restore-dropped") { listOf("saved" to saved, "current" to current) }
+            Log.i(TAG, "restoreStuckDuck: pending $saved dropped (current volume $current)")
+            return
+        }
+        writeStream("stuck-restore", saved)
+            .onSuccess {
+                lastAppliedLevel = saved
+                owedRestore = null
+            }
+        Log.i(TAG, "restoreStuckDuck: volume stuck at $current, restored to $saved")
+    }
+
+    /**
+     * Follows [carCall] until cancelled, so the end of a call is noticed while nothing else looks,
+     * does what a call left to make good and notes the level while nothing owns the stream.
+     */
+    suspend fun watchCarCall() {
+        while (true) {
+            synchronized(duckLock) { watchOnceLocked() }
+            delay(CAR_CALL_POLL_MS)
+        }
+    }
+
+    private fun watchOnceLocked() {
+        catchUpLocked()
+        if (isCarsStream() || isStackLiveLocked()) return
+        currentMediaVolume()?.let { aftermath.noteIdleLevel(it, carCall.nowMs()) }
     }
 
     private fun openCabinInput(): MicInput? {
-        if (cabinMicrophoneFailures.get() >= MAX_CABIN_MICROPHONE_FAILURES) return null
-        if (!runCatching { useCabinMicrophones() }.getOrDefault(false)) return null
+        if (cabinMicrophoneFailures.get() >= MAX_CABIN_MICROPHONE_FAILURES) {
+            AudioMonitor.event("mic", "pair-skipped") { listOf("why" to "failed-too-often") }
+            return null
+        }
+        if (!runCatching { useCabinMicrophones() }.getOrDefault(false)) {
+            AudioMonitor.event("mic", "pair-skipped") { listOf("why" to "off-or-unsupported") }
+            return null
+        }
         val input = CabinMicInput.open(READ_CHUNK)
         if (input == null) cabinMicrophoneFailures.incrementAndGet() else cabinMicrophoneFailures.set(0)
+        if (input != null) {
+            AudioMonitor.event("mic", "open") {
+                listOf("pair" to true, "source" to MediaRecorder.AudioSource.UNPROCESSED)
+            }
+        }
         return input
     }
 
@@ -585,9 +913,13 @@ class AudioCapture(
             val r = runCatching {
                 AudioRecord(src, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf)
             }.getOrNull()
-            if (r != null && r.state == AudioRecord.STATE_INITIALIZED) return r
+            if (r != null && r.state == AudioRecord.STATE_INITIALIZED) {
+                AudioMonitor.event("mic", "open") { listOf("pair" to false, "source" to src) }
+                return r
+            }
             r?.release()
         }
+        AudioMonitor.event("mic", "open-failed")
         return null
     }
 }

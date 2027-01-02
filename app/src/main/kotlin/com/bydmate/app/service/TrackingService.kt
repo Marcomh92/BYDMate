@@ -135,6 +135,7 @@ class TrackingService : Service(), LocationListener {
     @Inject lateinit var blindSpotController: com.bydmate.app.camera.BlindSpotController
     @Inject lateinit var clusterMusicBridge: com.bydmate.app.media.ClusterMusicBridge
     @Inject lateinit var logRecorder: com.bydmate.app.diagnostics.LogRecorder
+    @Inject lateinit var audioMonitorRecorder: com.bydmate.app.diagnostics.AudioMonitorRecorder
     @Inject lateinit var splitPreferences: com.bydmate.app.split.SplitPreferences
     @Inject lateinit var logTelegramSender: com.bydmate.app.diagnostics.LogTelegramSender
     @Inject lateinit var autoBackupScheduler: com.bydmate.app.data.backup.AutoBackupScheduler
@@ -589,6 +590,8 @@ class TrackingService : Service(), LocationListener {
         registerWifiRestoreCallback()
         // HUD output resumes with the service on cars where the user enabled it.
         hudController.startIfEnabled()
+        // An audio monitor left on continues from the start, before anything makes a sound.
+        audioMonitorRecorder.resumeIfEnabled()
         // Rule journal retention: 30 days, 2000 rows.
         serviceScope.launch { automationEngine.pruneJournal() }
         // Vehicle write audit rows: the newest 500 (the dump shows 40), nothing else bounds them.

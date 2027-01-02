@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /**
@@ -115,6 +117,80 @@ class VoiceControllerMediaCoordinatorTest {
             verifyOrder {
                 audioCapture.restoreMusic(any())
                 coordinator.leaveSession()
+            }
+        }
+    }
+
+    // A focus-taking cue before the media handling makes a player stop that then cannot be paused.
+    @Test fun `the start cue comes after the media handling only when it takes focus`() {
+        for (takesFocus in listOf(false, true)) {
+            val audioCapture = mockk<AudioCapture>(relaxed = true).also {
+                every { it.captureSession(any(), any<(ShortArray) -> Any?>()) } returns flow { }
+            }
+            val earcon = mockk<VoiceEarcon>(relaxed = true) { every { stopsPlayers } returns takesFocus }
+            val controller = makeController(
+                FakeContinuousAsr(ready = true),
+                mockk(relaxed = true),
+                audioCapture = audioCapture,
+                earcon = earcon,
+            )
+            val coordinator = mockk<AssistantMediaCoordinator>(relaxed = true)
+            controller.injectAssistantMediaCoordinator(coordinator)
+
+            controller.onPttPressed()
+            awaitTrue { controller.listening.value }
+
+            verify(exactly = 1) { earcon.ok() }
+            verifyOrder {
+                if (takesFocus) {
+                    coordinator.enterSession()
+                    audioCapture.duckMusic()
+                    earcon.ok()
+                } else {
+                    earcon.ok()
+                    coordinator.enterSession()
+                }
+            }
+
+            controller.onPttPressed()
+            awaitReleased(controller)
+        }
+    }
+
+    // A focus-taking cue after the resume would stop the player that was just resumed.
+    @Test fun `the end cue comes before the resume only when it takes focus`() {
+        for (takesFocus in listOf(false, true)) {
+            for (isCancelledBeforeStart in listOf(false, true)) {
+                val name = "takesFocus=$takesFocus cancelledBeforeStart=$isCancelledBeforeStart"
+                val earcon = mockk<VoiceEarcon>(relaxed = true) { every { stopsPlayers } returns takesFocus }
+                val controller = makeController(FakeContinuousAsr(ready = true), mockk(relaxed = true), earcon = earcon)
+                // Held back until advanced, so the second press lands before the session body runs.
+                val held = StandardTestDispatcher()
+                if (isCancelledBeforeStart) controller.coroutineDispatcher = held
+                val coordinator = mockk<AssistantMediaCoordinator>(relaxed = true)
+                controller.injectAssistantMediaCoordinator(coordinator)
+
+                controller.onPttPressed()
+                awaitTrue { controller.listening.value }
+                controller.onPttPressed()
+                if (isCancelledBeforeStart) held.scheduler.advanceUntilIdle()
+                awaitReleased(controller)
+
+                awaitVerify {
+                    verify(exactly = 1) { earcon.off() }
+                    verify(exactly = 1) { coordinator.leaveSession() }
+                }
+                verifyOrder {
+                    if (takesFocus) {
+                        earcon.off()
+                        coordinator.leaveSession()
+                    } else {
+                        coordinator.leaveSession()
+                        earcon.off()
+                    }
+                }
+                verify(exactly = if (isCancelledBeforeStart) 0 else 1) { coordinator.onLeaseSettled() }
+                assertFalse(name, controller.listening.value)
             }
         }
     }

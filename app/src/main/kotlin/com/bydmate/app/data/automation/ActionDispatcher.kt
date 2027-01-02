@@ -45,6 +45,7 @@ import com.bydmate.app.data.vehicle.VehicleApi
 import com.bydmate.app.data.vehicle.VehicleWriteError
 import com.bydmate.app.data.vehicle.WindowPane
 import com.bydmate.app.data.vehicle.WriteAllowlist
+import com.bydmate.app.diagnostics.AudioMonitor
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.helper.HelperBinderProtocol
@@ -1258,10 +1259,12 @@ class ActionDispatcher @Inject @Suppress("LongParameterList") constructor( // Hi
             }
             VolumeOp.Mute -> {
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+                AudioMonitor.event("media", "mute-write") { listOf("action" to "mute") }
                 DispatchResult(true)
             }
             VolumeOp.Unmute -> {
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                AudioMonitor.event("media", "mute-write") { listOf("action" to "unmute") }
                 DispatchResult(true)
             }
             VolumeOp.Invalid -> DispatchResult(false, appStrings.get(R.string.dispatch_volume_invalid, payload))

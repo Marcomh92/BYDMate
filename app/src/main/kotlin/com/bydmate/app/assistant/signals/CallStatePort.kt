@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.bydmate.app.voice.ReportOnChange
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -93,6 +94,10 @@ class AndroidCallStatePort(
     private var audioModeStale: Boolean = false
     private var audioOnlySinceMs: Long? = null
     private var telecomActive: Boolean = false
+    // What the audio mode and telecom last said, for the monitor only. Guarded by lock.
+    private var lastAudioMode: Int? = null
+    private var lastTelecomInCall: Boolean = false
+    private val sourcesReport = ReportOnChange("call", "sources")
 
     /**
      * Feeds a link `ringing` push and publishes it before returning. It overrules what telecom and
@@ -135,6 +140,7 @@ class AndroidCallStatePort(
      */
     fun onCallAudioMode(mode: Int?) {
         synchronized(lock) {
+            lastAudioMode = mode
             audioModeRinging = mode == AudioManager.MODE_RINGTONE
             audioModeInCall = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION
             if (!audioModeInCall) audioModeStale = false
@@ -145,6 +151,7 @@ class AndroidCallStatePort(
     override fun current(): CallState {
         val telecom = telecomInCall()
         return synchronized(lock) {
+            lastTelecomInCall = telecom
             val ringing = linkRinging ?: audioModeRinging
             // A pushed ring overrules local evidence, also evidence that was there before it.
             val pushedRinging = linkRinging == true
@@ -189,6 +196,20 @@ class AndroidCallStatePort(
         _state.update { current() }
         CallActivityProbe.active = { _state.value.busy }
         CallActivityProbe.inCall = { _state.value.active }
+        sourcesReport.report {
+            synchronized(lock) {
+                listOf(
+                    "link_active" to linkActive,
+                    "link_ringing" to linkRinging,
+                    "telecom_in_call" to lastTelecomInCall,
+                    "telecom_counts" to telecomActive,
+                    "audio_mode" to lastAudioMode,
+                    "audio_stale" to audioModeStale,
+                    "active" to _state.value.active,
+                    "ringing" to _state.value.ringing,
+                )
+            }
+        }
     }
 
     /** [refresh] for the poll: a failed read is logged so a bad reading never kills the poll. */

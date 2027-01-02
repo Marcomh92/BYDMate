@@ -252,18 +252,24 @@ class AssistantMediaCoordinatorTest {
         assertEquals(listOf("set:1", "pause", "set:20", "set:1", "resume", "set:20"), rig.events)
     }
 
-    @Test fun `pause failure degrades to duck without touching the transport again`() = runTest {
-        val rig = rig(listen = MediaAction.DUCK, speak = MediaAction.PAUSE, pauseResult = false)
+    @Test fun `pause failure never ducks the pause phase and never resumes what it did not pause`() = runTest {
+        val rig = rig(
+            listen = MediaAction.DUCK,
+            speak = MediaAction.PAUSE,
+            pauseResult = false,
+            focusPausesPlayer = true,
+        )
 
-        rig.coordinator.enterSession()
+        rig.coordinator.enterSession() // set:1, the listen duck
         rig.speaking.value = true
         runCurrent()
-        assertEquals(1, rig.currentVol()) // honest duck fallback
+        // Nothing could be paused: focus asks the player to stop and the listen duck is undone.
+        assertEquals(listOf("set:1", "pause", "focus", "set:20"), rig.events)
         rig.speaking.value = false
         runCurrent()
         rig.coordinator.leaveSession()
 
-        assertEquals(listOf("set:1", "pause", "set:20"), rig.events)
+        assertEquals(listOf("set:1", "pause", "focus", "set:20", "set:1", "abandonFocus", "set:20"), rig.events)
     }
 
     @Test fun `duck mute switches adjust the live hold without a restore`() = runTest {

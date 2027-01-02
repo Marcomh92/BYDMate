@@ -14,6 +14,28 @@ internal class CabinTape(private val acoustics: SeatAcoustics) {
     private var dropped = 0
     private var beam: SeatBeam? = null
 
+    /** The noise the last [reading] took out, or null when it had none; for the audio monitor. */
+    var noiseOfLastReading: SeatEvidence? = null
+        private set
+
+    /** How many frames back the noise of a reading is taken from. */
+    val noiseWindowFrames: Int get() = NOISE_WINDOW_FRAMES
+
+    /** The constants a stretch is measured with, by name, for the audio monitor. */
+    val constants: List<Pair<String, Any?>>
+        get() = listOf(
+            "noise_window_frames" to NOISE_WINDOW_FRAMES,
+            "quiet_share" to QUIET_SHARE,
+            "stretch_frames" to STRETCH_FRAMES,
+            "audible" to AUDIBLE,
+            "clear_speech" to CLEAR_SPEECH,
+            "window_frames" to WINDOW_FRAMES,
+            "takeover_frames" to TAKEOVER_FRAMES,
+            "takeover_db" to TAKEOVER_DB,
+            "takeover_loudness" to TAKEOVER_LOUDNESS,
+            "audible_claimant_db" to AUDIBLE_CLAIMANT_DB,
+        )
+
     /**
      * Adds the next frame (null when the frame has only one microphone) and returns its sound as
      * heard from [seat], or null when no seat is asked for. The lasting voice of the seat beside it
@@ -28,9 +50,15 @@ internal class CabinTape(private val acoustics: SeatAcoustics) {
         }
         if (focused == null) return null
         val newest = dropped + entries.lastIndex
-        val latest = focused(newest - TAKEOVER_FRAMES + 1, newest, seat!!) ?: return focused.pcm
+        val latest = focused(newest - TAKEOVER_FRAMES + 1, newest, seat!!)
+        if (latest == null) {
+            reportSeatFocus(newest, focused, isReplaced = false)
+            return focused.pcm
+        }
         val quiet = quiet(newest, seat)
-        return if (takeovers(latest, quiet).last()) cabinNoise(focused.pcm.size, quiet.own) else focused.pcm
+        val isReplaced = takeovers(latest, quiet).last()
+        reportSeatFocus(newest, focused, isReplaced)
+        return if (isReplaced) cabinNoise(focused.pcm.size, quiet.own) else focused.pcm
     }
 
     private fun beamFor(seat: SpeakerSeat): SeatBeam =
@@ -39,10 +67,13 @@ internal class CabinTape(private val acoustics: SeatAcoustics) {
 
     /** Where the sound of the frames [first]..[last] came from; null when that is not clear. */
     fun reading(first: Int, last: Int): SeatReading? {
+        noiseOfLastReading = null
         val speech = range(first, last).mapNotNull { it.frame?.evidence }
         if (speech.isEmpty()) return null
         val around = range(last - NOISE_WINDOW_FRAMES, last).mapNotNull { it.frame?.evidence }.sortedBy { it.energy }
-        return SeatLocator.read(speech, average(around.take(around.size / QUIET_SHARE)))
+        val noise = average(around.take(around.size / QUIET_SHARE))
+        noiseOfLastReading = noise
+        return SeatLocator.read(speech, noise)
     }
 
     /** The frames [first]..[last]; with [seat], without those in which only the person beside it speaks. */
@@ -92,7 +123,11 @@ internal class CabinTape(private val acoustics: SeatAcoustics) {
         val to = (last - dropped).coerceAtMost(entries.lastIndex)
         val stale = (from..to).lastOrNull { entries[it].focused?.seat != seat } ?: return
         val late = SeatBeam(acoustics, seat, entries.getOrNull(from - 1)?.frame)
-        for (i in from..stale) entries[i].frame?.let { entries[i] = Entry(it, late.next(it)) }
+        for (i in from..stale) entries[i].frame?.let {
+            val heard = late.next(it)
+            entries[i] = Entry(it, heard)
+            reportSeatFocus(dropped + i, heard, isReplaced = null)
+        }
     }
 
     private fun range(first: Int, last: Int): List<Entry> {

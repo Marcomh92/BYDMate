@@ -47,7 +47,8 @@ class OutputCheckTest {
     }
     private val backing = mutableMapOf<String, Any?>()
     private val prefs = fakeSplitSharedPrefs(backing)
-    private val capture = AudioCapture(audioManager, prefs)
+    private var callClockMs = 0L
+    private val capture = AudioCapture(audioManager, prefs, carCall = CarCallTracker(elapsedClock = { callClockMs }))
     private val target = OutputCheckTarget()
     private val daemon = mutableListOf<Boolean>()
 
@@ -233,6 +234,23 @@ class OutputCheckTest {
         check.run(AssistantOutputRoute.NOTIFICATION) {}
         assertTrue(check.playedMethods.isEmpty())
     }
+    @Test fun `within 2 s after a call nothing is played and the report names the call`() = runTest {
+        val check = check()
+        CallActivityProbe.active = { true }
+        capture.carCall.phase()
+        CallActivityProbe.active = { false }
+        capture.carCall.phase() // the end of the call is seen
+        callClockMs += 1_999
+
+        assertFalse(check.run(AssistantOutputRoute.VOICE) {})
+
+        assertTrue(heard.isEmpty())
+        assertEquals(14, volume)
+        assertTrue(OutputCheck.lastReport(prefs)!!.contains("stopped: call"))
+        callClockMs += 1
+        assertFalse(check.isCallActive())
+    }
+
     @Test fun `an off call that fails after the voice mode method is reported`() = runTest {
         offReply = HelperBinderProtocol.AUTO_VOICE_FAILED
         val check = check()

@@ -5,6 +5,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.MicrophoneInfo
 import android.util.Log
+import com.bydmate.app.diagnostics.AudioMonitor
 
 /** One read of an open microphone recording. */
 internal class MicRead(val pcm: ShortArray, val cabin: CabinFrame?)
@@ -96,15 +97,27 @@ internal class CabinMicInput private constructor(
             val record = runCatching { createRecord() }.getOrNull()
             if (record?.state != AudioRecord.STATE_INITIALIZED) {
                 runCatching { record?.release() }
+                AudioMonitor.event("mic", "pair-refused") { listOf("why" to "not-available") }
                 Log.i(TAG, "cabin microphones: not available")
                 return null
             }
             val input = CabinMicInput(record, chunk)
-            val isUsable = runCatching {
+            val check = runCatching {
                 record.startRecording()
                 input.isUsable()
-            }.getOrDefault(false)
-            if (isUsable) return input
+            }
+            if (check.getOrDefault(false)) return input
+            AudioMonitor.event("mic", "pair-refused") {
+                val mics = runCatching { activeMics(record) }.getOrNull()
+                val heard = input.checked.lastOrNull()?.cabin?.evidence
+                listOf(
+                    "why" to "not-usable",
+                    "error" to check.exceptionOrNull()?.let(::errorText),
+                    "mics" to mics?.map { "${it.address}:ch${it.directChannels.joinToString("+")}" },
+                    "d" to heard?.driverSide,
+                    "p" to heard?.passengerSide,
+                )
+            }
             Log.i(TAG, "cabin microphones: not usable, ${runCatching { activeMics(record) }.getOrNull()}")
             runCatching { record.stop() }
             runCatching { record.release() }

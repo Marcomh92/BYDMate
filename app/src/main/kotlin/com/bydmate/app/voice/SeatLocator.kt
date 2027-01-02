@@ -159,14 +159,14 @@ internal class SeatReading(val lag: Double, val levelDb: Double, val correlation
  * the gain of either microphone.
  */
 internal object SeatLocator {
-    private const val LAG_MIDPOINT = -1.0
-    private const val LAG_HALF_SPAN = 3.0
-    private const val LEVEL_MIDPOINT_DB = -0.6
-    private const val LEVEL_HALF_SPAN_DB = 1.5
-    private const val LAG_WEIGHT = 0.65
-    private const val MIN_CORRELATION = 0.5
+    const val LAG_MIDPOINT = -1.0
+    const val LAG_HALF_SPAN = 3.0
+    const val LEVEL_MIDPOINT_DB = -0.6
+    const val LEVEL_HALF_SPAN_DB = 1.5
+    const val LAG_WEIGHT = 0.65
+    const val MIN_CORRELATION = 0.5
     // Speech weaker than half the noise around it says more about the noise.
-    private const val MIN_SPEECH_TO_NOISE = 0.5
+    const val MIN_SPEECH_TO_NOISE = 0.5
 
     /**
      * Reads the summed evidence of [speech] after taking out [noise] (the average quiet frame) for

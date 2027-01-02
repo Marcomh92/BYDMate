@@ -1644,7 +1644,7 @@
     <string name="settings_output_check_hint" tools:ignore="MissingTranslation">Подберите в машине способ, который звучит с громкостью выбранного канала.</string>
     <string name="settings_output_check_auto_hint" tools:ignore="MissingTranslation">Для проверки выберите «Голос», «Навигация» или «Уведомления».</string>
     <string name="settings_output_check_saved" tools:ignore="MissingTranslation">Выбранный способ: %1$s</string>
-    <string name="settings_output_check_intro" tools:ignore="MissingTranslation">Прозвучат пронумерованные фразы разными способами, громкость медиа на это время будет 0. Затем отметьте фразу, прозвучавшую с правильной громкостью.</string>
+    <string name="settings_output_check_intro" tools:ignore="MissingTranslation">Прозвучат пронумерованные фразы разными способами, громкость медиа на это время будет 0. Не крутите регулятор громкости во время проверки. Затем отметьте фразу, прозвучавшую с правильной громкостью.</string>
     <string name="settings_output_check_start" tools:ignore="MissingTranslation">Начать</string>
     <string name="settings_output_check_again" tools:ignore="MissingTranslation">Повторить</string>
     <string name="settings_output_check_clear" tools:ignore="MissingTranslation">Сбросить выбор</string>
@@ -1658,6 +1658,9 @@
     <string name="settings_output_method_stream_6" tools:ignore="MissingTranslation">Поток 6 (Bluetooth-вызовы)</string>
     <string name="settings_output_method_voice_mode_17" tools:ignore="MissingTranslation">Голосовой режим + поток 17</string>
     <string name="settings_output_method_stream_17" tools:ignore="MissingTranslation">Поток 17</string>
+    <string name="settings_output_method_focus_stream_17" tools:ignore="MissingTranslation">Поток 17 с аудиофокусом</string>
+    <string name="settings_output_method_focus_stream_15" tools:ignore="MissingTranslation">Поток 15 с аудиофокусом</string>
+    <string name="settings_output_check_none_hint" tools:ignore="MissingTranslation">На этой машине ни у одного способа нет собственной громкости, поэтому ассистент использует громкость медиа.</string>
     <string name="settings_output_method_assistant" tools:ignore="MissingTranslation">Звук ассистента</string>
     <string name="settings_output_method_accessibility" tools:ignore="MissingTranslation">Спец. возможности</string>
     <string name="settings_output_method_call" tools:ignore="MissingTranslation">Голосовая связь</string>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Audio and voice monitoring: the toggle and the log saving rows under Settings, Assistant, Additional. -->
+    <string name="settings_audio_monitor_title" tools:ignore="MissingTranslation">Мониторинг звука и голоса</string>
+    <string name="settings_audio_monitor_description" tools:ignore="MissingTranslation">Записывает, что делают аудиосистема машины и ассистент: громкости, звуковые каналы, звонки, микрофоны, кто распознан как говорящий, передачу и скорость, а также отчёты машины о состоянии звука и строки аудиожурнала. Без звука, произнесённого текста, имён, номеров и местоположения; названия приложений записываются. Включён, пока не выключите, и после перезагрузки. Хранится только в машине, пока не сохраните.</string>
+    <string name="settings_audio_monitor_logs_title" tools:ignore="MissingTranslation">Журналы мониторинга</string>
+    <string name="settings_audio_monitor_logs_description" tools:ignore="MissingTranslation">Сохраняет их ZIP-файлом в папку «Загрузки».</string>
+    <string name="settings_audio_monitor_save" tools:ignore="MissingTranslation">Сохранить журналы</string>
+    <string name="settings_audio_monitor_saving" tools:ignore="MissingTranslation">Сохранение…</string>
+    <string name="settings_audio_monitor_saved" tools:ignore="MissingTranslation">Сохранено: %1$s</string>
+    <string name="settings_audio_monitor_empty" tools:ignore="MissingTranslation">Пока ничего не записано.</string>
+    <string name="settings_audio_monitor_failed" tools:ignore="MissingTranslation">Не удалось сохранить: %1$s</string>
+</resources>

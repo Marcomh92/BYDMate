@@ -265,6 +265,21 @@ class VoiceAutomationActionsSpeakTest {
         }
     }
 
+    @Test fun `speaking action PAUSE - no duck, no lift and no focus of its own`() = runTest {
+        val capture = mockk<AudioCapture>(relaxed = true)
+        val record = SpeechStreamRecord(predict = { AudioManager.STREAM_MUSIC })
+        val (actions, tts) = makeActions(audioCapture = capture, speechStream = record)
+        actions.speakAction = { MediaAction.PAUSE }
+
+        val r = actions.speak("тест")
+
+        assertTrue(r.success)
+        verify(exactly = 1) { tts.speak(any()) }
+        verify(exactly = 0) { capture.duckMusic() }
+        verify(exactly = 0) { capture.setDuckLevel(any()) }
+        verify(exactly = 0) { capture.requestTransientMediaFocus() }
+    }
+
     @Test fun `session starting before the shared-stream preparation skips lift and focus but still speaks`() = runTest {
         var sessionNow = false
         val capture = mockk<AudioCapture>(relaxed = true)

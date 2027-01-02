@@ -940,6 +940,44 @@ private val SEARCH_ENTRIES: List<SettingsSearchEntry> = listOf(
         ),
     ),
 
+    SettingsSearchEntry(
+        id = "assistant_audio_monitor",
+        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE),
+        titleRu = "Мониторинг звука и голоса",
+        titleEn = "Audio and voice monitoring",
+        keywords = listOf(
+            "мониторинг",
+            "звук",
+            "голос",
+            "журналы",
+            "логи",
+            "диагностика",
+            "микрофон",
+            "monitoring",
+            "audio",
+            "voice",
+            "logs",
+            "diagnostics",
+            "microphone",
+        ),
+    ),
+    SettingsSearchEntry(
+        id = "assistant_channel_volumes",
+        destination = SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE),
+        titleRu = "Громкость каналов",
+        titleEn = "Channel volumes",
+        keywords = listOf(
+            "громкость",
+            "каналы",
+            "звук",
+            "уровень",
+            "volume",
+            "channels",
+            "streams",
+            "audio",
+        ),
+    ),
+
     // Assistant v3 phone link, calendar and reminders, messages, calls and proactive (Section 4.13)
     SettingsSearchEntry(
         id = "assistant_phone_link",

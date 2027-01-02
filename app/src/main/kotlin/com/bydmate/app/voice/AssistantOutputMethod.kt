@@ -14,8 +14,16 @@ enum class AssistantOutputMethod(
     val usesVoiceMode: Boolean = false,
     /** Communication mode with the built-in speaker while sound plays ([CommunicationSpeechMode]). */
     val usesCommunicationMode: Boolean = false,
+    /** Transient audio focus with the channel's own attributes while sound plays ([SpeechAudioFocus]). */
+    val usesFocus: Boolean = false,
 ) {
     STREAM_17("stream_17", AssistantOutputRoute.VOICE, RouteCandidate.Stream(SherpaTtsEngine.BYD_STREAM_BTTS)),
+    FOCUS_STREAM_17(
+        "focus_stream_17",
+        AssistantOutputRoute.VOICE,
+        RouteCandidate.Stream(SherpaTtsEngine.BYD_STREAM_BTTS),
+        usesFocus = true,
+    ),
     ASSISTANT_USAGE(
         "usage_assistant",
         AssistantOutputRoute.VOICE,
@@ -48,6 +56,7 @@ enum class AssistantOutputMethod(
     ),
     STREAM_14("stream_14", AssistantOutputRoute.NAVIGATION, RouteCandidate.Stream(SherpaTtsEngine.BYD_STREAM_NAVI)),
     STREAM_15("stream_15", AssistantOutputRoute.NAVIGATION, RouteCandidate.Stream(15)),
+    FOCUS_STREAM_15("focus_stream_15", AssistantOutputRoute.NAVIGATION, RouteCandidate.Stream(15), usesFocus = true),
     NAVIGATION_USAGE(
         "usage_navigation",
         AssistantOutputRoute.NAVIGATION,

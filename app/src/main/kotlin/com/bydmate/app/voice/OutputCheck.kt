@@ -8,6 +8,7 @@ import android.util.Log
 import com.bydmate.app.assistant.signals.CallActivityProbe
 import com.bydmate.app.data.vehicle.AutoVoiceReply
 import com.bydmate.app.data.vehicle.HelperClient
+import com.bydmate.app.diagnostics.AudioMonitor
 import com.bydmate.app.helper.HelperBinderProtocol
 import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -49,6 +50,7 @@ class OutputCheck @Inject constructor(
     private val autoVoiceDuck: AutoVoiceDuck,
     private val helper: HelperClient,
     private val beeper: MethodBeeper? = null,
+    private val speechFocus: SpeechAudioFocus? = null,
 ) {
     private val prefs = context.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -76,11 +78,14 @@ class OutputCheck @Inject constructor(
                 audioStreamAvailable(audioManager, (method.candidate as RouteCandidate.Stream).streamType)
         }
 
-    /** True while a phone call rings or runs, or another app holds a call audio mode. */
+    /**
+     * True while a phone call rings or runs, another app holds a call audio mode, or the media
+     * volume still belongs to the car just after a call ([AudioCapture.carCall]).
+     */
     fun isCallActive(): Boolean {
         val mode = audioManager.mode
         val isOtherMode = mode != AudioManager.MODE_NORMAL && !CommunicationSpeechMode.isOwnMode(mode)
-        return CallActivityProbe.active() || isOtherMode
+        return CallActivityProbe.active() || isOtherMode || audioCapture.carCall.phase() != CarCallPhase.IDLE
     }
 
     /** True while something else already owns the media volume. */
@@ -98,6 +103,7 @@ class OutputCheck @Inject constructor(
         voiceModeReply = null
         played.clear()
         isRunning = true
+        AudioMonitor.event("tts", "output-check-start") { listOf("route" to route.prefValue) }
         try {
             // A level left low by a killed process must not be taken for the driver's own.
             audioCapture.restoreStuckDuck()
@@ -106,6 +112,7 @@ class OutputCheck @Inject constructor(
         } finally {
             abort()
             save(report)
+            AudioMonitor.event("tts", "output-check-end") { listOf("played" to played.map { it.prefValue }) }
         }
     }
 
@@ -173,7 +180,7 @@ class OutputCheck @Inject constructor(
         return "$answer ${reply?.detail.orEmpty()}".trim()
     }
 
-    /** Stops the playing method and gives back the voice mode and the media volume; idempotent. */
+    /** Stops the playing method and gives back its audio focus, the voice mode and the media volume; idempotent. */
     fun abort() {
         if (!isRunning) return
         stopMethod()
@@ -185,12 +192,15 @@ class OutputCheck @Inject constructor(
         muteMedia()
         target.method = method
         target.openedTrack = null
+        // Clears the focus result of whatever played before.
+        speechFocus?.release()
         try {
             if (method.usesVoiceMode && !takeVoiceMode(report)) return
             val isBeepPlayed = beeper?.playThrough(method)
             if (isBeepPlayed == true) played += method
             if (isBeepPlayed == false) report += "beep: not played"
             speakNumber(method, number, report)
+            if (method.usesFocus) report += "focus: ${speechFocus?.lastResult ?: "not requested"}"
         } finally {
             stopMethod()
         }
@@ -230,6 +240,8 @@ class OutputCheck @Inject constructor(
     private fun stopMethod() {
         if (target.method != null) engine.get().stop()
         target.method = null
+        // At once, without the tail: the focus of one method must not overlap the next one.
+        speechFocus?.release()
         voiceLease?.let(autoVoiceDuck::deactivate)
         voiceLease = null
     }

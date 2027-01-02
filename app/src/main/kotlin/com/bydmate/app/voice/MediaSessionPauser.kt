@@ -93,37 +93,37 @@ class MediaSessionPauser @Inject constructor(
         val target = index?.let { candidates.getOrNull(it) }
         if (target == null) {
             Log.i(TAG, "pause: no media session")
-            return false
+            return reportPause(false, "no-media-session", null, all)
         }
         if (target.playbackState?.state != PlaybackState.STATE_PLAYING) {
             if (keepAlreadyPaused(previous, all, epoch, playInFlight)) {
                 Log.i(TAG, "pause: ${target.packageName} is already paused, keeping the pause")
-                return true
+                return reportPause(true, "already-paused", target.packageName, all)
             }
             Log.i(TAG, "pause: ${target.packageName} is not playing, nothing to pause")
-            return false
+            return reportPause(false, "not-playing", target.packageName, all)
         }
         val token = runCatching { target.sessionToken }.getOrNull()
         if (token == null) {
             Log.i(TAG, "pause: ${target.packageName} has no readable session token, not pausing")
-            return false
+            return reportPause(false, "no-token", target.packageName, all)
         }
         val paused = sendPause(target)
         if (!paused) {
             Log.i(TAG, "pause: transport pause failed for ${target.packageName}")
-            return false
+            return reportPause(false, "send-failed", target.packageName, all)
         }
         val remembered = synchronized(lock) {
-            if (resumeEpoch != epoch) return false
+            if (resumeEpoch != epoch) return@synchronized false
             pausedPackage = target.packageName
             pausedToken = token
             playSentSincePause = false
             true
         }
-        if (!remembered) return false
+        if (!remembered) return reportPause(false, "superseded", target.packageName, all)
         Log.i(TAG, "pause: paused ${target.packageName}")
         Trace.event(TraceArea.VOICE, "media-pause", "pkg" to target.packageName)
-        return true
+        return reportPause(true, "paused", target.packageName, all)
     }
 
     override fun resume() {
@@ -131,7 +131,7 @@ class MediaSessionPauser @Inject constructor(
         val token: MediaSession.Token
         val epoch: Int
         synchronized(lock) {
-            pkg = pausedPackage ?: return
+            pkg = pausedPackage ?: return reportResume(null, "nothing-remembered", 0, emptyList())
             token = pausedToken ?: return
             resumeEpoch++
             epoch = resumeEpoch
@@ -147,7 +147,9 @@ class MediaSessionPauser @Inject constructor(
             controller.packageName == pkg &&
                 runCatching { controller.sessionToken }.getOrNull() == token
         }
+        reportResume(pkg, "attempt", attempt, all)
         if (target == null) {
+            reportResume(pkg, "gone", attempt, all)
             if (clearRemembered(pkg, token, epoch)) {
                 Log.i(TAG, "resume: paused session $pkg is gone, not resumed")
                 Trace.event(TraceArea.VOICE, "media-resume", "pkg" to pkg, "ok" to false, "reason" to "gone")
@@ -172,6 +174,7 @@ class MediaSessionPauser @Inject constructor(
                 if (resumed) {
                     // Traced whenever play() went out, even when a pause() already superseded
                     // this epoch so clearRemembered() below refuses to clear its target.
+                    reportResume(pkg, "play-sent", attempt, all)
                     Log.i(TAG, "resume: $pkg resumed=true")
                     Trace.event(TraceArea.VOICE, "media-resume", "pkg" to pkg, "ok" to true)
                     clearRemembered(pkg, token, epoch)
@@ -185,6 +188,7 @@ class MediaSessionPauser @Inject constructor(
                 scheduleRetryOrGiveUp(pkg, token, attempt, epoch, "still-playing")
             }
             else -> {
+                reportResume(pkg, "left-state-$state", attempt, all)
                 if (clearRemembered(pkg, token, epoch)) {
                     Log.i(TAG, "resume: $pkg is $state, leaving it as the user left it")
                     Trace.event(
@@ -208,6 +212,7 @@ class MediaSessionPauser @Inject constructor(
     ) {
         if (!synchronized(lock) { isCurrentLocked(pkg, token, epoch) }) return
         if (attempt >= maxResumeAttempts) {
+            reportResume(pkg, "gave-up-$reason", attempt, emptyList())
             if (clearRemembered(pkg, token, epoch)) {
                 Log.i(TAG, "resume: $pkg not resumed after $attempt attempt(s) ($reason)")
                 Trace.event(TraceArea.VOICE, "media-resume", "pkg" to pkg, "ok" to false, "reason" to reason)

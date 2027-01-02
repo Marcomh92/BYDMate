@@ -3,6 +3,7 @@ package com.bydmate.app.voice
 import android.content.SharedPreferences
 import android.util.Log
 import com.bydmate.app.data.vehicle.AutoVoiceReply
+import com.bydmate.app.diagnostics.AudioMonitor
 import com.bydmate.app.helper.HelperBinderProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -205,6 +206,7 @@ class AutoVoiceDuck(
         try {
             call?.let { job ->
                 if (withTimeoutOrNull(activateTimeoutMs) { job.join() } == null) {
+                    AudioMonitor.event("voicemode", "wait-timeout") { listOf("ms" to activateTimeoutMs) }
                     Log.i(TAG, "activate: no answer in $activateTimeoutMs ms, media duck; a late apply still counts")
                 }
             }
@@ -216,6 +218,12 @@ class AutoVoiceDuck(
             if (!lease.released && !(lease.level && applied)) {
                 lease.mediaDucked = true
                 lease.mediaSaved = runCatching(duckMedia).getOrNull()
+            }
+            AudioMonitor.event("voicemode", "level-taken") {
+                listOf(
+                    "level" to lease.level, "depth" to depth, "applied" to applied, "tone" to isTone,
+                    "verdict" to verdict, "media_ducked" to lease.mediaDucked, "media_saved" to lease.mediaSaved,
+                )
             }
         }
         return lease
@@ -236,6 +244,9 @@ class AutoVoiceDuck(
             lease.mediaDucked = true
             lease.mediaSaved = runCatching(duckMedia).getOrNull()
         }
+        AudioMonitor.event("voicemode", "level-nested") {
+            listOf("depth" to depth, "applied" to applied, "media_saved" to lease.mediaSaved)
+        }
         lease
     }
 
@@ -248,6 +259,7 @@ class AutoVoiceDuck(
         if (!lease.level) return
         leases -= lease
         depth--
+        AudioMonitor.event("voicemode", "level-released") { listOf("depth" to depth, "applied" to applied) }
         if (depth > 0) return
         applied = false
         retryJob?.cancel()
@@ -290,6 +302,9 @@ class AutoVoiceDuck(
             // Late apply: callers that already fell back to the media duck get it restored, the
             // firmware one alone stays for the rest of this nesting.
             val fellBack = leases.filter { it.mediaDucked }
+            AudioMonitor.event("voicemode", "on-answer") {
+                listOf("status" to statusName(reply), "live" to live, "media_ducked_levels" to fellBack.size)
+            }
             when (reply?.outcome) {
                 HelperBinderProtocol.AUTO_VOICE_APPLIED -> if (live) {
                     applied = true
@@ -352,7 +367,15 @@ class AutoVoiceDuck(
 
     /** One daemon call; its status is persisted for the dump. */
     private suspend fun ask(active: Boolean, what: String): AutoVoiceReply? {
+        val startedNs = System.nanoTime()
         val reply = runCatching { setActive(active) }.getOrNull()
+        AudioMonitor.event("voicemode", "call") {
+            listOf(
+                "what" to what, "on" to active, "status" to statusName(reply), "outcome" to reply?.outcome,
+                "refused" to reply?.refused, "detail" to reply?.detail,
+                "ms" to (System.nanoTime() - startedNs) / 1_000_000,
+            )
+        }
         prefs?.edit()?.putString(KEY_LAST, "$what ${statusName(reply)} ${reply?.detail.orEmpty()}".trim())?.apply()
         return reply
     }

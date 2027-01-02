@@ -30,6 +30,7 @@ import com.bydmate.app.data.automation.ActionDispatcher
 import com.bydmate.app.data.automation.AutomationEngine
 import com.bydmate.app.data.automation.VoiceFireResult
 import com.bydmate.app.data.local.entity.ActionDef
+import com.bydmate.app.diagnostics.AudioMonitor
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import com.bydmate.app.ui.overlay.ListeningOverlay
@@ -443,6 +444,12 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         journal.add(e)
         Log.i(TAG, logLine(e))
         Log.i(TAG, logDetail(logMsg))
+        AudioMonitor.event("session", "result") {
+            listOf(
+                "route" to e.route.code, "outcome" to e.outcome, "reason" to e.refusal,
+                "len" to e.transcript.length, "asr_ms" to e.asrMs,
+            )
+        }
         Trace.event(TraceArea.VOICE, "result", "route" to e.route.code, "outcome" to e.outcome, "reason" to e.refusal,
             by = if (e.asrMs != null) turn.heardId else null)
     }
@@ -654,7 +661,9 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         stopRequested.set(false)
         _driverSpeaking.value = false
         _state.value = VoiceUiState.Listening
-        earcon.ok()
+        // A cue that takes audio focus waits for the media handling below, see VoiceEarcon.stopsPlayers.
+        val isCueAfterMedia = earcon.stopsPlayers
+        if (!isCueAfterMedia) earcon.ok()
         // Duck the music the instant the orb appears -- captureSession's own duck fires only after
         // the GigaAM recognizer is constructed (~1.3 s, field defect APK 337). duckMusic() is
         // idempotent (volume already at the duck target returns null), so the inner call becomes
@@ -662,12 +671,16 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
         // #353: first ask the firmware to duck the stock assistant's way (session coroutine
         // below); once a car is known not to take it, the duck stays right here.
         val askFirmwareDuck = autoVoiceDuck.mayApply()
+        AudioMonitor.event("session", "start") {
+            listOf("stop_speech" to stopSpeech, "window" to openingWindow?.mode, "firmware_duck" to askFirmwareDuck)
+        }
         // Media handling for the listening phase starts with the session (before the recognizer
         // warm-up); when the firmware duck may apply, volume is deferred until the lease settles
         // and PAUSE still applies at once. syncDuck stays the fallback for the no-coordinator path
         // (unit tests) and for PAUSE, where the coordinator pauses but does not lower the volume.
         runCatching { mediaCoordinator?.enterSession() }
         val syncDuck = if (askFirmwareDuck) null else runCatching { audioCapture.duckMusic() }.getOrNull()
+        if (isCueAfterMedia) earcon.ok()
         // Warm the TTS model, the online-voice connections and the LLM host while the driver is
         // still speaking: a cold turn otherwise pays DNS + TLS on the voice and LLM hosts inside
         // the reply latency.
@@ -758,6 +771,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         echoFilter.onPlaybackEnd()
                     }
                     if (audible != wasAudible) {
+                        AudioMonitor.event("session", "playback") { listOf("audible" to audible) }
                         Trace.event(TraceArea.VOICE, if (audible) "tts-start" else "tts-end")
                         // Speech start replaces any open listening window: its scheduled close
                         // must not cut off the speech that just started.
@@ -767,6 +781,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                     val gated = inPlaybackWindow(now, lastSpeakingSeenMs + TTS_ECHO_GRACE_MS, audible)
                     if (gated != micGated) {
                         micGated = gated
+                        AudioMonitor.event("session", "mic-gate") { listOf("gated" to gated) }
                         Log.i(TAG, if (gated) "mic gated: playback" else "mic open: playback ended +${now - lastSpeakingSeenMs}ms")
                         if (gated) Trace.event(TraceArea.VOICE, "mic-gated")
                         else Trace.event(TraceArea.VOICE, "mic-open", "after_ms" to now - lastSpeakingSeenMs)
@@ -892,6 +907,12 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                                 ?: speechStartElapsedMs
                             speechStartCapturedAtMs = null
                             val speaker = timing?.let { claim.speakerOf(it.firstFrame) }
+                            AudioMonitor.event("session", "utterance") {
+                                listOf(
+                                    "len" to ev.text.length, "decode_ms" to decodeMs, "speaker" to speaker,
+                                    "first" to timing?.firstFrame, "last" to timing?.lastFrame,
+                                )
+                            }
                             val previous = previousRouting
                             val job = launch(routing, start = CoroutineStart.LAZY) {
                                 try {
@@ -978,6 +999,10 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 processingUtterance = false
                 runCatching { audioCapture.restoreMusic(syncDuck) }
                 duckLease?.let { runCatching { autoVoiceDuck.deactivate(it) } }
+                // Distinct off-cue so the driver can tell session start (ok) and stop apart by ear.
+                // One that takes audio focus comes first, or it would stop the resumed player.
+                val isCueBeforeResume = earcon.stopsPlayers
+                if (isCueBeforeResume) earcon.off()
                 // After restore/deactivate: leaving a paused phase resumes with the user's own
                 // volume already back in place.
                 runCatching { mediaCoordinator?.leaveSession() }
@@ -985,8 +1010,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                 _driverSpeaking.value = false
                 clearListenWindowAndArm()
                 _state.value = VoiceUiState.Idle
-                // Distinct off-cue so the driver can tell session start (ok) and stop apart by ear.
-                earcon.off()
+                if (!isCueBeforeResume) earcon.off()
                 runCatching { showPartialHook(null) }
                 runCatching { hideListeningOverlay() }
                 sessionJob = null
@@ -999,6 +1023,13 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
                         "Continuous session heard speech but no phrase: stop=${stopReason ?: "cancel"}")
                 }
                 Trace.event(TraceArea.VOICE, "session-stop", "reason" to (stopReason ?: "cancel"), by = traceId)
+                AudioMonitor.event("session", "stop") {
+                    listOf(
+                        "reason" to (stopReason ?: "cancel"), "heard_speech" to heardSpeech,
+                        "utterances" to utterances, "decode_failures" to decodeFailures, "ignored" to ignoredPhrases,
+                    )
+                }
+                AudioMonitor.event("speaker", "claim-ended") { listOf("owner" to claim.owner) }
                 emitSessionEndedOnce()
                 speakerClaim = SpeakerClaim()
                 busy.set(false)
@@ -1009,16 +1040,21 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
             // teardown so _listening, overlay, syncDuck, and busy never stay wedged.
             if (!entered.get()) {
                 runCatching { audioCapture.restoreMusic(syncDuck) }
+                val isCueBeforeResume = earcon.stopsPlayers
+                if (isCueBeforeResume) earcon.off()
                 runCatching { mediaCoordinator?.leaveSession() }
                 _listening.value = false
                 _driverSpeaking.value = false
                 clearListenWindowAndArm()
                 _state.value = VoiceUiState.Idle
-                earcon.off()
+                if (!isCueBeforeResume) earcon.off()
                 runCatching { showPartialHook(null) }
                 runCatching { hideListeningOverlay() }
                 if (sessionJob === launchedJob) sessionJob = null
                 Trace.event(TraceArea.VOICE, "session-stop", "reason" to (stopReason ?: "cancel"), by = traceId)
+                AudioMonitor.event("session", "stop") {
+                    listOf("reason" to (stopReason ?: "cancel"), "entered" to false)
+                }
                 emitSessionEndedOnce()
                 busy.set(false)
             }
@@ -1047,6 +1083,7 @@ class VoiceController @Inject @Suppress("LongParameterList") constructor( // Hil
      *  The bridge cancels the running v2 turn and interrupts the Stage speech off [bargeIns]. */
     private fun bargeInPlayback(cause: Long) {
         Trace.event(TraceArea.VOICE, "barge-in", "by" to "ptt", by = cause)
+        AudioMonitor.event("session", "barge-in")
         _bargeIns.tryEmit(Unit)
         runCatching { ttsEngine.stop() }
         lastSpeakingSeenMs = 0L

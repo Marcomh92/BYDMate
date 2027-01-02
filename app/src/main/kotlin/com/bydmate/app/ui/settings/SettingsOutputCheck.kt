@@ -94,6 +94,7 @@ private fun OutputCheckContent(state: OutputCheckUiState, viewModel: OutputCheck
     when (val phase = state.phase) {
         OutputCheckPhase.Idle -> {
             SettingHint(stringResource(R.string.settings_output_check_intro))
+            if (state.isNoneHeard) SettingHint(stringResource(R.string.settings_output_check_none_hint))
             StartButton(R.string.settings_output_check_start, viewModel)
             if (state.saved != null) {
                 SetupGhostButton(
@@ -152,7 +153,7 @@ private fun OutputCheckContent(state: OutputCheckUiState, viewModel: OutputCheck
                 text = stringResource(R.string.settings_output_check_none),
                 onClick = {
                     Trace.event(TraceArea.USER, "settings_output_check_choice", "method" to "none")
-                    viewModel.choose(null)
+                    viewModel.chooseNone()
                 },
             )
             StartButton(R.string.settings_output_check_again, viewModel)
@@ -170,9 +171,12 @@ private fun StartButton(@StringRes label: Int, viewModel: OutputCheckViewModel) 
 }
 
 @StringRes
+@Suppress("CyclomaticComplexMethod") // one label per method
 private fun AssistantOutputMethod.labelRes(): Int = when (this) {
     AssistantOutputMethod.VOICE_MODE_STREAM_17 -> R.string.settings_output_method_voice_mode_17
     AssistantOutputMethod.STREAM_17 -> R.string.settings_output_method_stream_17
+    AssistantOutputMethod.FOCUS_STREAM_17 -> R.string.settings_output_method_focus_stream_17
+    AssistantOutputMethod.FOCUS_STREAM_15 -> R.string.settings_output_method_focus_stream_15
     AssistantOutputMethod.ASSISTANT_USAGE -> R.string.settings_output_method_assistant
     AssistantOutputMethod.ACCESSIBILITY_USAGE -> R.string.settings_output_method_accessibility
     AssistantOutputMethod.CALL_USAGE -> R.string.settings_output_method_call

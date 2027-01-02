@@ -497,6 +497,35 @@ class SettingsSearchIndexTest {
     }
 
     @Test
+    fun `the audio monitor is findable in both languages and opens the additional page`() {
+        assertSearchFinds("Audio and voice monitoring", "assistant_audio_monitor")
+        // "Monitoring zvuka i golosa"
+        assertSearchFinds(
+            "\u041c\u043e\u043d\u0438\u0442\u043e\u0440\u0438\u043d\u0433 \u0437\u0432\u0443\u043a\u0430 " +
+                "\u0438 \u0433\u043e\u043b\u043e\u0441\u0430",
+            "assistant_audio_monitor",
+        )
+        assertEquals(
+            SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE),
+            entryById("assistant_audio_monitor").destination,
+        )
+    }
+
+    @Test
+    fun `channel volumes is findable in both languages and opens the additional page`() {
+        assertSearchFinds("Channel volumes", "assistant_channel_volumes")
+        // "Gromkost kanalov"
+        assertSearchFinds(
+            "\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c \u043a\u0430\u043d\u0430\u043b\u043e\u0432",
+            "assistant_channel_volumes",
+        )
+        assertEquals(
+            SettingsDestination(SettingsSection.ASSISTANT, SettingsSearchIndex.SUBPAGE_ASSISTANT_MORE),
+            entryById("assistant_channel_volumes").destination,
+        )
+    }
+
+    @Test
     fun `v3 root entries are findable by their russian titles`() {
         // "Privyazka telefona (phone link)"
         assertSearchFinds(

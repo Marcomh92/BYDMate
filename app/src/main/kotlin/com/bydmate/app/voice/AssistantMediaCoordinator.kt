@@ -3,6 +3,7 @@ package com.bydmate.app.voice
 import android.content.SharedPreferences
 import android.media.AudioManager
 import android.util.Log
+import com.bydmate.app.diagnostics.AudioMonitor
 import com.bydmate.app.diagnostics.Trace
 import com.bydmate.app.diagnostics.TraceArea
 import kotlinx.coroutines.CoroutineScope
@@ -46,21 +47,32 @@ internal const val PAUSED_MEDIA_VOLUME = 20
  * STREAM_MUSIC change during a hold ends the hold for that session (the adopted level stays the
  * restore target through [AudioCapture]), and later speaking edges or reconciles do not
  * overwrite it. PAUSE uses [MediaPauseController] and resumes only the exact session it paused;
- * when no media session can be paused it degrades honestly to DUCK for that phase. The firmware
+ * it never lowers STREAM_MUSIC, also when no media session can be paused: if something plays on
+ * then, transient audio focus asks it to stop, until the PAUSE phases end (focus taken as the
+ * shared-stream substitute stays on only while it is what keeps a player silent). The firmware
  * voice duck ([AutoVoiceDuck]) stays orthogonal: while the firmware owns the voice duck
  * (`isActive()` or its lease is still awaiting settlement) volume actions and the transient
  * focus substitute are skipped, while PAUSE still applies independently and is deliberately not
  * routed through the firmware lease's media lambdas (a late firmware apply must never resume
  * paused media).
  *
- * While the phase's action is PAUSE and this coordinator paused the player, it alone owns
- * STREAM_MUSIC ([AudioCapture.claimPausedMedia]). Unless the firmware owns or may still take the
- * duck, the stream goes to [PAUSED_MEDIA_VOLUME] once the player is silent (waited for a bounded
- * time; speech that itself plays on the media stream does not wait, since silence cannot be told
- * apart from it). A level the driver sets then is for the assistant only: the level from before is
+ * While the phase's action is PAUSE, whether or not a player could be paused, it alone owns
+ * STREAM_MUSIC ([AudioCapture.claimPausedMedia]), so every other duck is a no-op. Unless the
+ * firmware owns or may still take the duck, the stream goes to [PAUSED_MEDIA_VOLUME] once the
+ * player is silent (waited for a bounded time, after which the level from before comes back;
+ * speech that itself plays on the media stream does not wait, since silence cannot be told apart
+ * from it). A level the driver sets then is for the assistant only: the level from before is
  * restored before the player resumes or another action takes over. When speech does not follow the
  * media volume (`speechFollowsMediaVolume`), the stream is left alone and a driver change is
- * adopted as a media level.
+ * adopted as a media level. An open hold follows a change of that answer at the next reconcile.
+ * Speech whose opened track is on the media stream follows the media volume in every case.
+ *
+ * During a phone call, and shortly after ([AudioCapture.carCall]), the stream belongs to the car
+ * and no transient focus is taken. A player paused here is not resumed while the phone rings, nor
+ * during a call that began after the pause; the resume follows the end of the call. A player paused
+ * while a call already ran resumes at the end of the phase, so a call state left behind cannot keep
+ * media paused. A player only the transient focus stopped is released by the same rules, and a
+ * resume held back by a call gives way to a new pause.
  *
  * The latched speaking phase holds its own [AutoVoiceDuck] lease, with or without a session, so
  * speech outside a session also reaches the voice channel and a session ending mid-speech does not
@@ -101,6 +113,7 @@ class AssistantMediaCoordinator(
     private val batchGapGraceMs: Long = BATCH_GAP_GRACE_MS,
     // False when speech has its own volume: PAUSE then leaves STREAM_MUSIC where it is.
     private val speechFollowsMediaVolume: () -> Boolean = { true },
+    private val carCall: CarCallTracker = audioCapture.carCall,
 ) {
     private val stateLock = Any()
 
@@ -124,7 +137,19 @@ class AssistantMediaCoordinator(
     // null means any live duck is owned by the existing session/automation lease.
     private var ownSavedVolume: Int? = null
     private var pausedByUs = false
-    // True while the paused-media hold is claimed on AudioCapture.
+    // The number of the call that already ran when we paused; null when none did.
+    private var callPausedIn: Int? = null
+    // True while a call holds the resume back: the player may meanwhile play again by itself.
+    private var isResumeHeld = false
+    // Whether the PAUSE phase took the focus, not the shared-stream substitute.
+    private var isFocusForPause = false
+    // True when something played as the focus was taken, so giving it back may start a player.
+    private var wasPlayingAtFocus = false
+    // The number of the call that already ran when the focus was taken; null when none did.
+    private var callFocusTakenIn: Int? = null
+    // Waits for the end of a call, which nothing else reports.
+    private var callOverJob: Job? = null
+    // True while the paused-media hold is wanted on AudioCapture, which refuses it during a call.
     private var pausedMediaHeld = false
     // Waits for the paused player to fall silent.
     private var silenceJob: Job? = null
@@ -291,12 +316,27 @@ class AssistantMediaCoordinator(
                 releaseOwnVolumeLocked()
                 resumePausedLocked()
             }
-            MediaAction.PAUSE -> reconcilePauseLocked(keepVolumeHold)
+            MediaAction.PAUSE -> reconcilePauseLocked()
             MediaAction.DUCK, MediaAction.MUTE -> {
                 if (keepVolumeHold) settleVolumeHoldLocked(desired) else bypassVolumeHoldLocked()
             }
         }
+        // A refused paused-media claim is taken up once the call is over.
+        if (desired == MediaAction.PAUSE && isCarsStream()) awaitCallOverLocked()
         logSnapshotLocked(desired)
+    }
+
+    private fun isCarsStream(): Boolean = carCall.phase() != CarCallPhase.IDLE
+
+    private fun awaitCallOverLocked() {
+        if (callOverJob?.isActive == true) return
+        callOverJob = scope.launch {
+            do delay(CALL_POLL_MS) while (isCarsStream())
+            synchronized(stateLock) {
+                callOverJob = null
+                reconcileLocked()
+            }
+        }
     }
 
     // Takes the firmware lease when the speaking phase latches and gives it back when it releases.
@@ -362,21 +402,38 @@ class AssistantMediaCoordinator(
         runCatching { autoVoiceDuck.deactivate(lease) }
     }
 
-    private fun reconcilePauseLocked(keepVolumeHold: Boolean) {
-        // A focus substitute we held was pausing the player: capture it before abandoning focus so
-        // the DUCK fallback below still settles the stream while the player is not active yet.
-        val focusPausedPlayer = transientFocusHeld && playerActiveAtFocus
-        syncTransientFocusLocked(false)
-        if (pausedByUs) {
-            holdPausedMediaLocked()
-        } else if (runCatching { pauser.pause() }.getOrDefault(false)) {
-            pausedByUs = true
-            holdPausedMediaLocked()
-        } else if (keepVolumeHold) {
-            applyVolumeLocked(MediaAction.DUCK, forceWhilePaused = pausedByUs || focusPausedPlayer)
-        } else {
-            bypassVolumeHoldLocked()
+    private fun reconcilePauseLocked() {
+        pausePlayerLocked()
+        // The firmware taking over gives the focus back below: the level from before goes first.
+        if (transientFocusHeld && firmwareOwnsDuck()) runCatching { audioCapture.restorePausedMedia() }
+        // Focus before the hold: players are asked to stop before the hold may raise the level. A
+        // focus this phase took stays until the PAUSE phases end, also after a later pause
+        // succeeded: given back now, its player would resume at the paused level. A substitute
+        // focus stays only while it is what keeps a player silent.
+        val keepsFocus = transientFocusHeld &&
+            (isFocusForPause || (wasPlayingAtFocus && !audioCapture.isMusicPlaying()))
+        val needsFocus = !pausedByUs && !isCarsStream() && audioCapture.isMusicPlaying()
+        // Newly wanted: something plays on although nothing could be paused.
+        if (needsFocus && !transientFocusHeld) {
+            AudioMonitor.event("media", "pause-fallback") { listOf("why" to "playing-but-not-paused") }
+            AudioMonitor.requestSystemDump("media-not-paused")
         }
+        val wantsFocus = keepsFocus || needsFocus
+        syncTransientFocusLocked(wantsFocus)
+        isFocusForPause = transientFocusHeld && wantsFocus
+        holdPausedMediaLocked()
+    }
+
+    // A player paused by us is only paused again when, after a held-back resume, something really
+    // plays: pause() forgets its target when that is briefly buffering, stopped or gone.
+    private fun pausePlayerLocked() {
+        if (pausedByUs && !(isResumeHeld && audioCapture.isMusicPlaying())) return
+        val runningCall = if (carCall.phase() == CarCallPhase.IN_CALL) carCall.callNumber else null
+        val isPaused = runCatching { pauser.pause() }.getOrDefault(false)
+        // A player already paused by us keeps the call it was first paused in.
+        if (isPaused && !pausedByUs) callPausedIn = runningCall
+        pausedByUs = isPaused
+        isResumeHeld = false
     }
 
     private fun holdPausedMediaLocked() {
@@ -384,6 +441,8 @@ class AssistantMediaCoordinator(
         // louder before the player is silent.
         pausedMediaHeld = true
         val followsMedia = speechFollowsMediaVolumeLocked()
+        // Also blocks ducks in the time a call keeps the claim refused.
+        runCatching { audioCapture.setDuckingBlocked(true) }
         runCatching { audioCapture.claimPausedMedia(knobSetsAssistantVolume = followsMedia) }
         releaseOwnVolumeLocked()
         applyPausedLevelLocked()
@@ -404,20 +463,34 @@ class AssistantMediaCoordinator(
         silenceJob = scope.launch { awaitPausedPlayerSilence() }
     }
 
-    private fun speechFollowsMediaVolumeLocked(): Boolean =
-        runCatching { speechFollowsMediaVolume() }.getOrDefault(true)
+    // The track that really opened counts too: a saved method that failed to open may have fallen
+    // back to the media stream. Not while the car's voice mode is active: there a voice mode stream
+    // can read as the media stream although it has its own volume.
+    private fun speechFollowsMediaVolumeLocked(): Boolean {
+        val isVoiceModeActive = runCatching { autoVoiceDuck.isActive() }.getOrDefault(false)
+        if (resolvedTtsStream == AudioManager.STREAM_MUSIC && !isVoiceModeActive) return true
+        return runCatching { speechFollowsMediaVolume() }.getOrDefault(true)
+    }
 
-    // Gives up after a bounded time: a player that never falls silent keeps its level.
+    // Gives up after a bounded time: a player that never falls silent keeps its own level, also
+    // when an earlier phase had lowered it, so speech does not play on a lowered stream.
     private suspend fun awaitPausedPlayerSilence() {
         repeat(SILENCE_POLL_ATTEMPTS) {
             delay(SILENCE_POLL_MS)
             synchronized(stateLock) {
                 if (!pausedMediaHeld) return
                 if (!audioCapture.isMusicPlaying()) {
+                    AudioMonitor.event("media", "silence-wait") { listOf("result" to "silent") }
                     reconcileLocked()
                     return
                 }
             }
+        }
+        synchronized(stateLock) {
+            AudioMonitor.event("media", "silence-wait") {
+                listOf("result" to "still-playing", "held" to pausedMediaHeld)
+            }
+            if (pausedMediaHeld) runCatching { audioCapture.restorePausedMedia() }
         }
     }
 
@@ -426,6 +499,7 @@ class AssistantMediaCoordinator(
         pausedMediaHeld = false
         silenceJob?.cancel()
         silenceJob = null
+        runCatching { audioCapture.setDuckingBlocked(false) }
         runCatching { audioCapture.releasePausedMedia() }
     }
 
@@ -465,10 +539,7 @@ class AssistantMediaCoordinator(
         val focusPausedPlayer = transientFocusHeld && playerActiveAtFocus
         applyVolumeLocked(desired, forceWhilePaused = resumingPause || focusPausedPlayer)
         syncTransientFocusLocked(false)
-        if (resumingPause) {
-            pausedByUs = false
-            runCatching { pauser.resume() }
-        }
+        resumePausedLocked()
     }
 
     /** True while the firmware voice duck owns media handling, or may take it after settling. */
@@ -500,13 +571,29 @@ class AssistantMediaCoordinator(
         if (effective) {
             if (!transientFocusHeld) {
                 playerActiveAtFocus = pausedByUs || ownSavedVolume != null || isMediaPlayingLocked()
+                wasPlayingAtFocus = audioCapture.isMusicPlaying()
+                callFocusTakenIn = if (carCall.phase() == CarCallPhase.IN_CALL) carCall.callNumber else null
                 transientFocusHeld = runCatching { audioCapture.requestTransientMediaFocus() }.getOrDefault(false)
             }
         } else if (transientFocusHeld) {
+            // A player only the focus stopped is released by the same rules as one we paused.
+            if (wasPlayingAtFocus && isHeldByCallLocked(callFocusTakenIn)) {
+                awaitCallOverLocked()
+                return
+            }
             transientFocusHeld = false
             playerActiveAtFocus = false
+            isFocusForPause = false
             runCatching { audioCapture.abandonTransientMediaFocus() }
         }
+    }
+
+    // Whether a phone call keeps a stopped player from starting: while it rings, and during and just
+    // after a call that was not already running when the player was stopped.
+    private fun isHeldByCallLocked(callStoppedIn: Int?): Boolean = when (carCall.phase()) {
+        CarCallPhase.IDLE -> false
+        CarCallPhase.RINGING -> true
+        CarCallPhase.IN_CALL, CarCallPhase.JUST_ENDED -> carCall.callNumber != callStoppedIn
     }
 
     // A live duck of any owner means a player was active when it was taken.
@@ -515,7 +602,18 @@ class AssistantMediaCoordinator(
 
     private fun resumePausedLocked() {
         if (!pausedByUs) return
+        // Asked for here, so a call that ends right after this check cannot strand the player.
+        isResumeHeld = isHeldByCallLocked(callPausedIn)
+        if (isResumeHeld) {
+            AudioMonitor.event("media", "resume-held") {
+                listOf("phase" to carCall.phase(), "call" to carCall.callNumber, "paused_in_call" to callPausedIn)
+            }
+            awaitCallOverLocked()
+            return
+        }
         pausedByUs = false
+        // The call watcher may not have looked yet: the player must not start at the call's level.
+        runCatching { audioCapture.settleAfterCall() }
         runCatching { pauser.resume() }
     }
 
@@ -542,7 +640,33 @@ class AssistantMediaCoordinator(
         runCatching { audioCapture.restoreMusic(saved) }
     }
 
+    // Every reconcile, also one that changed nothing: the log line below only shows changes.
+    private fun reportReconcileLocked(desired: MediaAction?) {
+        AudioMonitor.event("media", "reconcile") {
+            listOf(
+                "desired" to (desired?.prefValue ?: "none"),
+                "session" to sessionDepth,
+                "speaking" to speakingActive,
+                "raw_speaking" to rawSpeaking,
+                "reply" to replyActiveNow,
+                "paused_by_us" to pausedByUs,
+                "paused_hold" to pausedMediaHeld,
+                "own_hold" to ownSavedVolume,
+                "firmware" to autoVoiceDuck.isActive(),
+                "awaiting" to firmwareAwaiting,
+                "speak_awaiting" to speakFirmwareAwaiting,
+                "tts_stream" to resolvedTtsStream,
+                "follows_media" to speechFollowsMediaVolumeLocked(),
+                "seated" to (seatedAction?.prefValue ?: "none"),
+                "override" to manualOverrideLevel,
+                "focus" to transientFocusHeld,
+                "music_active" to audioCapture.isMusicPlaying(),
+            )
+        }
+    }
+
     private fun logSnapshotLocked(desired: MediaAction?) {
+        reportReconcileLocked(desired)
         val ttsStream = resolvedTtsStream
         val sharesMedia = speechSharesMediaStream()
         val snapshot = "desired=$desired session=$sessionDepth speaking=$speakingActive " +
@@ -589,5 +713,6 @@ class AssistantMediaCoordinator(
         // A player reports itself active for a moment after a pause: polled up to 2 s.
         private const val SILENCE_POLL_MS = 100L
         private const val SILENCE_POLL_ATTEMPTS = 20
+        private const val CALL_POLL_MS = 500L
     }
 }

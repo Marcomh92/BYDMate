@@ -9,6 +9,8 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import com.bydmate.app.assistant.signals.CallActivityProbe
+import com.bydmate.app.diagnostics.AudioMonitor
 import com.bydmate.app.platform.LegacyHeadUnit
 import com.k2fsa.sherpa.onnx.GenerationConfig
 import com.k2fsa.sherpa.onnx.OfflineTts
@@ -306,6 +308,12 @@ class SherpaTtsEngine(
     private val onTrackOpened: (OpenedTrack) -> Unit = {},
     // Engaged while sound plays through a method that uses communication mode.
     private val communicationMode: CommunicationSpeechMode? = null,
+    // The saved method also while [method] sets it aside; only read by the audio monitor.
+    private val savedMethod: () -> AssistantOutputMethod? = method,
+    // For the audio monitor to read the audio mode and stream volumes.
+    private val monitorAudio: () -> AudioManager? = { null },
+    // Held while sound plays through a method that uses audio focus.
+    private val speechFocus: SpeechAudioFocus? = null,
 ) : TtsEngine {
 
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "tts-worker") }
@@ -354,6 +362,14 @@ class SherpaTtsEngine(
 
     // The output method [track] was opened for. Worker-thread-confined like [trackFramesWritten].
     private var trackMethod: AssistantOutputMethod? = null
+
+    // For the audio monitor, worker-thread-confined: when the first write since the last playback
+    // report happened (0 = none), and the frames written and played at that report.
+    private var playbackStartedMs = 0L
+    private var playbackGen = 0
+    private var trackCandidate: RouteCandidate? = null
+    private var reportedFrames = 0L
+    private var reportedHead = 0L
 
     init {
         // With the local voice selected the very first reply after app start must not pay the
@@ -542,7 +558,7 @@ class SherpaTtsEngine(
                         // blocks for nearly the whole playback duration.
                         val written = writeSentence(
                             samples = samples,
-                            write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+                            write = { writeBlocking(out, it) },
                             publish = {
                                 pendingTarget = PendingTarget(myGen, trackFramesWritten + samples.size)
                                 stampAudibleClock(samples.size, engine.sampleRate())
@@ -568,14 +584,21 @@ class SherpaTtsEngine(
                             sampleRate = engine.sampleRate(),
                         )
                         awaitPlaybackDrain(out, trackFramesWritten, myGen, timeout)
+                        // Before the pause: a parked track no longer tells its routed device.
+                        reportPlaybackEnd("speak", out, myGen)
                         // Park the drained track: left PLAYING on an empty buffer AudioFlinger
                         // underrun-disables it within a second, and the NEXT utterance would
                         // reuse the poisoned track (restartIfDisabled never recovers on this
                         // HAL). pause() -- never flush(), see stop() -- leaves the active list
                         // cleanly; the next write resumes it with play().
                         if (generation.get() == myGen) runCatching { out.pause() }
+                    } else {
+                        reportPlaybackEnd("speak", out, myGen)
                     }
-                }.onFailure { Log.w(TAG, "tts speak failed", it) }
+                }.onFailure {
+                    Log.w(TAG, "tts speak failed", it)
+                    reportSpeechFailure("speak", it)
+                }
             } finally {
                 if (generation.get() == myGen) {
                     pendingTarget = null
@@ -664,7 +687,7 @@ class SherpaTtsEngine(
                         // Same publish-before-write ordering as speak()/enqueue() -- see writeSentence's doc.
                         val written = writeSentence(
                             samples = samples,
-                            write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+                            write = { writeBlocking(out, it) },
                             publish = {
                                 pendingTarget = PendingTarget(myGen, trackFramesWritten + samples.size)
                                 // effectiveSampleRate falls back to sampleRate on HAL rejection,
@@ -687,8 +710,8 @@ class SherpaTtsEngine(
                     // Signal the outcome to the calling thread BEFORE the drain wait so TtsRouter
                     // can decide immediately whether to fall back; drain continues here in background.
                     writeOutcome.complete(outcome)
-                    drainAndPark(out, myGen, effectiveSampleRate)
-                }.onFailure { e ->
+                    drainAndPark(out, myGen, effectiveSampleRate, "pcm")
+                }.onFailure { reportSpeechFailure("pcm", it) }.onFailure { e ->
                     Log.w(TAG, "tts playPcm failed", e)
                     if (!writeOutcome.isDone) writeOutcome.complete(false)
                 }
@@ -792,8 +815,11 @@ class SherpaTtsEngine(
                 }
                 outcome = generation.get() != myGen || result.played
                 // Settle only after the drain so the reported frames are what was rendered.
-                drainAndPark(trackOut, myGen, effectiveSampleRate)
-            }.onFailure { Log.w(TAG, "tts playPcmStream failed", it) }
+                drainAndPark(trackOut, myGen, effectiveSampleRate, "stream")
+            }.onFailure {
+                Log.w(TAG, "tts playPcmStream failed", it)
+                reportSpeechFailure("stream", it)
+            }
         } finally {
             restorePriority()
             settleProgress(progress, out, headAtStart, writtenFrames)
@@ -830,7 +856,7 @@ class SherpaTtsEngine(
                 val written = writeRecording(myGen, recording) { _, frames ->
                     if (framesWritten.getAndAdd(frames.toLong()) == 0L) notifyAudioStarted(onAudioStarted)
                 }
-                track?.let { drainAndPark(it, myGen, it.sampleRate) }
+                track?.let { drainAndPark(it, myGen, it.sampleRate, "recording") }
                 result = if (generation.get() == myGen) written else RecordingPlayback.SUPERSEDED
             } finally {
                 restorePriority()
@@ -864,6 +890,8 @@ class SherpaTtsEngine(
             }
         }
         Log.w(TAG, "recording write stalled, forcing track stop")
+        AudioMonitor.event("tts", "write-stalled") { listOf("path" to "recording", "written" to framesWritten.get()) }
+        AudioMonitor.requestSystemDump("write-stalled")
         val stale = track
         track = null
         runCatching { stale?.stop() }
@@ -975,7 +1003,7 @@ class SherpaTtsEngine(
     private fun writeStreamChunk(out: AudioTrack, myGen: Int, samples: FloatArray, effectiveSampleRate: Int): Int =
         writeSentence(
             samples = samples,
-            write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+            write = { writeBlocking(out, it) },
             publish = {
                 pendingTarget = PendingTarget(myGen, trackFramesWritten + samples.size)
                 stampAudibleClock(samples.size, effectiveSampleRate)
@@ -998,9 +1026,13 @@ class SherpaTtsEngine(
         return if (ok) requested else sampleRate
     }
 
-    /** Drain wait, then park the track; both skipped once [myGen] is superseded. */
-    private fun drainAndPark(out: AudioTrack, myGen: Int, sampleRate: Int) {
-        if (generation.get() != myGen) return
+    /** Drain wait, then park the track; both skipped once [myGen] is superseded. Either way the
+     *  monitor gets the playback report of [path]. */
+    private fun drainAndPark(out: AudioTrack, myGen: Int, sampleRate: Int, path: String) {
+        if (generation.get() != myGen) {
+            reportPlaybackEnd(path, out, myGen)
+            return
+        }
         // Remaining-frames timeout -- see the speak() drain comment.
         val timeout = queueDrainTimeoutMs(
             targetFrames = trackFramesWritten,
@@ -1008,8 +1040,66 @@ class SherpaTtsEngine(
             sampleRate = sampleRate,
         )
         awaitPlaybackDrain(out, trackFramesWritten, myGen, timeout)
+        reportPlaybackEnd(path, out, myGen)
         // Park the drained track (never flush) -- see the speak() drain comment.
         if (generation.get() == myGen) runCatching { out.pause() }
+    }
+
+    // Asked before communication mode is taken for this utterance, so the mode compared is the car's.
+    private fun requestSpeechSnapshot(nowMs: Long) {
+        if (!AudioMonitor.isOn) return
+        SpeechSnapshot.onSpeech(
+            nowMs = nowMs,
+            audioMode = runCatching { monitorAudio()?.mode }.getOrNull(),
+            outputMethod = "${trackMethod?.prefValue} $trackCandidate",
+            routedDevice = runCatching { deviceLabel(track?.routedDevice) }.getOrNull(),
+        )
+    }
+
+    // Frames written against frames played: a track the mixer stopped taking from shows here. Sound
+    // that is taken but never comes out (muted stream, lost route) does not: "played" counts frames
+    // the mixer took, which is why speech also asks for system dumps while it plays. Counts are the
+    // track's totals and what was added since the previous report. Worker thread only.
+    private fun reportPlaybackEnd(path: String, out: AudioTrack, myGen: Int) {
+        val startedMs = playbackStartedMs
+        playbackStartedMs = 0L
+        if (!AudioMonitor.isOn) return
+        val head = runCatching { playbackFrames(out) }.getOrNull()
+        val written = trackFramesWritten
+        val isInterrupted = generation.get() != myGen
+        val device = runCatching { deviceLabel(out.routedDevice) }.getOrNull()
+        SpeechSnapshot.onDevice(device)
+        AudioMonitor.event("tts", "playback-end") {
+            val attributes = runCatching { out.audioAttributes }.getOrNull()
+            val requested = trackCandidate as? RouteCandidate.Stream
+            val volumeStream = requested?.streamType ?: runCatching { attributes?.volumeControlStream }.getOrNull()
+            listOf(
+                "path" to path,
+                "method" to trackMethod?.prefValue,
+                "stream" to runCatching { out.streamType }.getOrNull(),
+                "usage" to attributes?.usage,
+                "interrupted" to isInterrupted,
+                "written" to written,
+                "played" to head,
+                "new_written" to written - reportedFrames,
+                "new_played" to head?.let { it - reportedHead },
+                "underruns" to runCatching { out.underrunCount }.getOrNull(),
+                "device" to device,
+                "state" to runCatching { out.playState }.getOrNull(),
+                "ms" to startedMs.takeIf { it > 0L }?.let { SystemClock.elapsedRealtime() - it },
+            ) + streamFields(runCatching(monitorAudio).getOrNull(), volumeStream)
+        }
+        reportedFrames = written
+        reportedHead = head ?: 0L
+        if (!isInterrupted && head != null && head < written) AudioMonitor.requestSystemDump("frames-not-played")
+    }
+
+    private fun writeBlocking(out: AudioTrack, samples: FloatArray): Int {
+        val written = out.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+        if (written < samples.size) {
+            AudioMonitor.event("tts", "short-write") { listOf("asked" to samples.size, "result" to written) }
+        }
+        return written
     }
 
     /** Caller-side wait for a worker write; a hung write is rescued by force-stopping the track. */
@@ -1018,6 +1108,8 @@ class SherpaTtsEngine(
             writeOutcome.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (e: TimeoutException) {
             Log.w(TAG, "audio write stalled after ${timeoutMs}ms, forcing track stop")
+            AudioMonitor.event("tts", "write-stalled") { listOf("path" to "online", "ms" to timeoutMs) }
+            AudioMonitor.requestSystemDump("write-stalled")
             val stale = track
             track = null
             runCatching { stale?.stop() }
@@ -1072,6 +1164,8 @@ class SherpaTtsEngine(
         createTrack(sampleRate).also {
             track = it
             trackFramesWritten = 0L // fresh track, head restarts at 0
+            reportedFrames = 0L
+            reportedHead = 0L
             trackOwnerGen = ownerGen
         }
 
@@ -1113,9 +1207,17 @@ class SherpaTtsEngine(
     private fun stampAudibleClock(writtenFrames: Int, sampleRate: Int) {
         if (sampleRate <= 0) return
         val now = SystemClock.elapsedRealtime()
+        // A new generation also counts: a superseded queue may never be reported.
+        if (playbackStartedMs == 0L || playbackGen != generation.get()) {
+            playbackStartedMs = now
+            playbackGen = generation.get()
+            requestSpeechSnapshot(now)
+        }
         audibleUntilMs = maxOf(audibleUntilMs, now) + writtenFrames * 1000L / sampleRate
-        // Every write passes here, so the mode is on before the first frame sounds.
-        if (method()?.usesCommunicationMode == true) communicationMode?.sync(::audible)
+        // Every write passes here, so mode and focus are taken before the first frame sounds.
+        val current = method()
+        if (current?.usesCommunicationMode == true) communicationMode?.sync(::audible)
+        speechFocus?.sync(current, ::audible)
     }
 
     /** Test seam: queue tests pin that enqueue() must not bump the generation. */
@@ -1299,7 +1401,10 @@ class SherpaTtsEngine(
                     writeQueuedSentence(engine, out, samples, messageId)
                 }
                 // No drain and no speaking=false here: the queue stays hot for the next sentence.
-            }.onFailure { Log.w(TAG, "tts enqueue failed", it) }
+            }.onFailure {
+                Log.w(TAG, "tts enqueue failed", it)
+                reportSpeechFailure("queue", it)
+            }
             // Also here: a superseded queue may never be finished.
             armIdleRelease()
         }
@@ -1318,7 +1423,7 @@ class SherpaTtsEngine(
             val startFloorMs = maxOf(audibleUntilMs, SystemClock.elapsedRealtime())
             val written = writeSentence(
                 samples = samples,
-                write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+                write = { writeBlocking(out, it) },
                 publish = {
                     pendingTarget = PendingTarget(myGen, framesBefore + samples.size)
                     stampAudibleClock(samples.size, engine.sampleRate())
@@ -1371,7 +1476,7 @@ class SherpaTtsEngine(
                 // and can leave it underrun-disabled on this HAL.
                 val written = writeSentence(
                     samples = samples,
-                    write = { out.write(it, 0, it.size, AudioTrack.WRITE_BLOCKING) },
+                    write = { writeBlocking(out, it) },
                     publish = {
                         pendingTarget = PendingTarget(myGen, trackFramesWritten + samples.size)
                         stampAudibleClock(samples.size, engine.sampleRate())
@@ -1389,7 +1494,10 @@ class SherpaTtsEngine(
         override fun finish() {
             worker.execute {
                 try {
-                    if (generation.get() != myGen) return@execute
+                    if (generation.get() != myGen) {
+                        AudioMonitor.event("tts", "queue-superseded") { listOf("written" to totalFramesWritten) }
+                        return@execute
+                    }
                     val out = track ?: return@execute
                     if (totalFramesWritten > 0) {
                         val targetFrames = trackFramesWritten
@@ -1405,6 +1513,7 @@ class SherpaTtsEngine(
                         // is the tail of the utterance it superseded.
                         awaitWrittenAudio(myGen)
                     }
+                    reportPlaybackEnd("queue", out, myGen)
                     // Park the drained track (never flush) -- see the speak() drain comment.
                     // Outside the frames-written check on purpose: a zero-length write still
                     // leaves the track play()ed and starving, and pause() on a never-started
@@ -1573,8 +1682,50 @@ class SherpaTtsEngine(
         )
         Log.i(TAG, "track granted: stream=$grantedStream usage=$grantedUsage")
         publishOpenedStream(chosen.candidate, routePref)
-        onTrackOpened(OpenedTrack(chosen.candidate, grantedStream, grantedUsage))
+        trackCandidate = chosen.candidate
+        val opened = OpenedTrack(chosen.candidate, grantedStream, grantedUsage)
+        onTrackOpened(opened)
+        reportTrackOpened(opened, chosen.viaFallback, routePref, result, appliedGain)
         return result
+    }
+
+    // Which output method this track speaks through, and why when it is not the saved one.
+    private fun reportTrackOpened(
+        opened: OpenedTrack,
+        isViaFallback: Boolean,
+        routePref: AssistantOutputRoute,
+        out: AudioTrack,
+        appliedGain: Float,
+    ) {
+        if (!AudioMonitor.isOn) return
+        val saved = runCatching(savedMethod).getOrNull()
+        val used = trackMethod
+        val difference = when {
+            saved == null -> null
+            used == null && saved.usesCommunicationMode -> "set-aside-for-call"
+            used != saved -> "other-method"
+            opened.requested != saved.candidate -> "saved-candidate-failed"
+            else -> null
+        }
+        AudioMonitor.event("tts", "track-open") {
+            listOf(
+                "route" to routePref.prefValue,
+                "saved" to saved?.prefValue,
+                "method" to used?.prefValue,
+                "differs" to difference,
+                "call_active" to CallActivityProbe.active(),
+                "candidate" to routeText(opened.requested),
+                "via_fallback" to isViaFallback,
+                "allows_fallback" to allowsFallback,
+                "stream" to opened.stream,
+                "usage" to opened.usage,
+                "rate" to out.sampleRate,
+                "buffer_frames" to out.bufferSizeInFrames,
+                "gain" to appliedGain,
+                "device" to deviceLabel(out.routedDevice),
+            )
+        }
+        if (difference != null) AudioMonitor.requestSystemDump("not-saved-method")
     }
 
     private fun candidatesFor(

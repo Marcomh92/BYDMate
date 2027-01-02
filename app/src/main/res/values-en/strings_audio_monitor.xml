@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Audio and voice monitoring: the toggle and the log saving rows under Settings, Assistant, Additional. -->
+    <string name="settings_audio_monitor_title" tools:ignore="MissingTranslation">Audio and voice monitoring</string>
+    <string name="settings_audio_monitor_description" tools:ignore="MissingTranslation">Records what the car\'s audio system and the assistant do: volumes, sound channels, calls, microphones, who was recognised as speaking, gear and speed, plus the car\'s audio status reports and audio log lines. No sound, spoken text, names, numbers or locations; app names are included. Stays on until switched off, also after a restart. Kept only on the car until you save it.</string>
+    <string name="settings_audio_monitor_logs_title" tools:ignore="MissingTranslation">Monitoring logs</string>
+    <string name="settings_audio_monitor_logs_description" tools:ignore="MissingTranslation">Saves them as a ZIP file in the Downloads folder.</string>
+    <string name="settings_audio_monitor_save" tools:ignore="MissingTranslation">Save logs</string>
+    <string name="settings_audio_monitor_saving" tools:ignore="MissingTranslation">Saving…</string>
+    <string name="settings_audio_monitor_saved" tools:ignore="MissingTranslation">Saved: %1$s</string>
+    <string name="settings_audio_monitor_empty" tools:ignore="MissingTranslation">Nothing recorded yet.</string>
+    <string name="settings_audio_monitor_failed" tools:ignore="MissingTranslation">Saving failed: %1$s</string>
+</resources>

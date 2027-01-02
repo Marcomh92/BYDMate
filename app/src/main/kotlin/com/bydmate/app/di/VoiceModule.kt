@@ -39,7 +39,11 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -255,6 +259,7 @@ object VoiceModule {
         @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard,
         latencyStats: TtsLatencyStats,
         communicationMode: CommunicationSpeechMode = CommunicationSpeechMode(ctx),
+        speechFocus: SpeechAudioFocus = SpeechAudioFocus(ctx),
     ): TtsEngine {
         if (BuildConfig.DEBUG) DebugVoiceSeam.ttsEngine?.let { return ReplyTrackedTtsEngine(it) }
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
@@ -275,6 +280,9 @@ object VoiceModule {
             keepModelLoaded = { selectedSource() == TtsRouter.OFFLINE },
             method = { VoiceAudioPrefs.usableMethod(prefs()) },
             communicationMode = communicationMode,
+            savedMethod = { VoiceAudioPrefs.savedMethod(prefs()) },
+            monitorAudio = { ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager },
+            speechFocus = speechFocus,
         )
         // Tells the driver why the online voice went quiet, once per voice and reason, and what
         // covered the rest of the reply.
@@ -326,6 +334,7 @@ object VoiceModule {
         selectedTtsVoice: () -> TtsVoice,
         @Named("ttsLoadGuard") ttsGuard: AsrLoadGuard,
         communicationMode: CommunicationSpeechMode,
+        speechFocus: SpeechAudioFocus,
     ): TtsEngine {
         val prefs = { ctx.getSharedPreferences("voice", Context.MODE_PRIVATE) }
         val offline = SherpaTtsEngine(
@@ -343,6 +352,8 @@ object VoiceModule {
             allowsFallback = false,
             onTrackOpened = { target.openedTrack = it },
             communicationMode = communicationMode,
+            monitorAudio = { ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager },
+            speechFocus = speechFocus,
         )
         return TtsRouter(
             delegate = offline,
@@ -502,7 +513,7 @@ object VoiceModule {
     fun provideAudioCapture(@ApplicationContext ctx: Context, autoVoiceDuck: AutoVoiceDuck): AudioCapture {
         val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val prefs = ctx.getSharedPreferences("voice", Context.MODE_PRIVATE)
-        return AudioCapture(
+        val capture = AudioCapture(
             audioManager,
             prefs,
             autoVoiceDuck,
@@ -510,18 +521,27 @@ object VoiceModule {
                 AssistantSettings.speakerSeatsEnabledFromPrefs(prefs) &&
                     audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED).toBoolean()
             },
+            isSpeechFocusUsed = { VoiceAudioPrefs.usableMethod(prefs)?.usesFocus == true },
         )
+        // For the life of the process: a call must be seen to end also when no audio work runs.
+        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch { capture.watchCarCall() }
+        return capture
     }
 
     // One instance for speech, beeps and the output check: the mode has a single owner.
     @Provides @Singleton
     fun provideCommunicationSpeechMode(@ApplicationContext ctx: Context) = CommunicationSpeechMode(ctx)
 
+    // One instance for speech, beeps and the output check: there is never a second focus of ours.
+    @Provides @Singleton
+    fun provideSpeechAudioFocus(@ApplicationContext ctx: Context) = SpeechAudioFocus(ctx)
+
     @Provides @Singleton
     fun provideMethodBeeper(
         @ApplicationContext ctx: Context,
         communicationMode: CommunicationSpeechMode,
         autoVoiceDuck: AutoVoiceDuck,
+        speechFocus: SpeechAudioFocus,
     ): MethodBeeper {
         val prefs = { ctx.getSharedPreferences(VoiceAudioPrefs.PREFS_NAME, Context.MODE_PRIVATE) }
         return MethodBeeper(
@@ -529,6 +549,7 @@ object VoiceModule {
             gain = { VoiceAudioPrefs.gainFraction(VoiceAudioPrefs.volumePercent(prefs())) },
             communicationMode = communicationMode,
             autoVoiceDuck = autoVoiceDuck,
+            speechFocus = speechFocus,
         )
     }
 
@@ -543,6 +564,7 @@ object VoiceModule {
             },
             streamAvailable = { stream -> audioStreamAvailable(audioManager, stream) },
             methodTone = { tone, ms -> beeper?.play(tone, ms) },
+            takesFocus = { VoiceAudioPrefs.usableMethod(prefs())?.usesFocus == true },
         )
     }
 

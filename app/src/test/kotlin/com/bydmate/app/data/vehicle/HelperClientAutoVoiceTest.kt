@@ -75,6 +75,148 @@ class HelperClientAutoVoiceTest {
         assertNull(clientOver(daemon(false, 0)).readAudioDiag())
     }
 
+    @Test fun `audio system dump - each part has its wire number and returns the first string`() = runBlocking {
+        var seenPart = -1
+        val fake = object : FakeIBinder() {
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                data.setDataPosition(0)
+                data.enforceInterface(HelperBinderProtocol.DESCRIPTOR)
+                seenPart = data.readInt()
+                reply!!.writeInt(0)
+                reply.writeString("dump")
+                reply.writeString("")
+                reply.setDataPosition(0)
+                return true
+            }
+        }
+        val wireParts = mapOf(
+            AudioDumpPart.AUDIO to HelperBinderProtocol.AUDIO_DIAG_DUMP_AUDIO,
+            AudioDumpPart.AUDIO_POLICY to HelperBinderProtocol.AUDIO_DIAG_DUMP_POLICY,
+            AudioDumpPart.AUDIO_FLINGER to HelperBinderProtocol.AUDIO_DIAG_DUMP_FLINGER,
+            AudioDumpPart.LOG_LINES to HelperBinderProtocol.AUDIO_DIAG_LOG_LINES,
+        )
+
+        for (part in AudioDumpPart.values()) {
+            assertEquals("dump", clientOver(fake).readAudioSystemDump(part))
+            assertEquals(part.name, wireParts.getValue(part), seenPart)
+        }
+    }
+
+    @Test fun `audio system dump - only a log read from a moment on writes that moment`() = runBlocking {
+        val seen = mutableListOf<Pair<Int, Long?>>()
+        val fake = object : FakeIBinder() {
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                data.setDataPosition(0)
+                data.enforceInterface(HelperBinderProtocol.DESCRIPTOR)
+                val part = data.readInt()
+                seen += part to if (data.dataAvail() >= Long.SIZE_BYTES) data.readLong() else null
+                reply!!.writeInt(0)
+                reply.writeString("dump")
+                reply.setDataPosition(0)
+                return true
+            }
+        }
+        val client = clientOver(fake)
+
+        client.readAudioSystemDump(AudioDumpPart.LOG_LINES, 1_700_000_000_007)
+        client.readAudioSystemDump(AudioDumpPart.LOG_LINES)
+        client.readAudioSystemDump(AudioDumpPart.AUDIO, 1_700_000_000_007)
+
+        assertEquals(
+            listOf(
+                HelperBinderProtocol.AUDIO_DIAG_LOG_LINES to 1_700_000_000_007L,
+                HelperBinderProtocol.AUDIO_DIAG_LOG_LINES to null,
+                HelperBinderProtocol.AUDIO_DIAG_DUMP_AUDIO to null,
+            ),
+            seen,
+        )
+    }
+
+    @Test fun `audio system dump - a slow dump holds no shared lock`() = runBlocking {
+        val inDump = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fake = object : FakeIBinder() {
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (code != HelperBinderProtocol.TX_READ_AUDIO_DIAG) {
+                    appliedReply(reply)
+                    return true
+                }
+                inDump.countDown()
+                release.await(10, TimeUnit.SECONDS)
+                reply!!.writeInt(0)
+                reply.writeString("dump")
+                reply.setDataPosition(0)
+                return true
+            }
+        }
+        val client = clientOver(fake)
+
+        val dump = async(Dispatchers.IO) { client.readAudioSystemDump(AudioDumpPart.AUDIO) }
+        try {
+            assertTrue(inDump.await(2, TimeUnit.SECONDS))
+            assertTrue("lock is free during the dump", !client.transportLockedForTest)
+            assertEquals(HelperBinderProtocol.AUTO_VOICE_APPLIED, client.setAutoVoiceActive(true)?.outcome)
+            assertTrue("the dump was still in flight", !dump.isCompleted)
+        } finally {
+            release.countDown()
+        }
+        assertEquals("dump", dump.await())
+    }
+
+    @Test fun `audio system dump - two dumps reach the daemon one after the other`() = runBlocking {
+        val n = AtomicInteger()
+        val inFirst = CountDownLatch(1)
+        val inSecond = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fake = object : FakeIBinder() {
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (n.getAndIncrement() == 0) {
+                    inFirst.countDown()
+                    release.await(10, TimeUnit.SECONDS)
+                } else {
+                    inSecond.countDown()
+                }
+                reply!!.writeInt(0)
+                reply.writeString("dump")
+                reply.setDataPosition(0)
+                return true
+            }
+        }
+        val client = clientOver(fake)
+
+        val first = async(Dispatchers.IO) { client.readAudioSystemDump(AudioDumpPart.AUDIO) }
+        assertTrue(inFirst.await(2, TimeUnit.SECONDS))
+        val second = async(Dispatchers.IO) { client.readAudioSystemDump(AudioDumpPart.AUDIO_POLICY) }
+        // Only a short real wait can show that nothing arrives.
+        val overlapped = inSecond.await(300, TimeUnit.MILLISECONDS)
+        release.countDown()
+
+        assertTrue("second dump sent while the first ran", !overlapped)
+        assertEquals("dump", first.await())
+        assertEquals("dump", second.await())
+    }
+
+    @Test fun `audio system dump - null from an unreachable, refusing or old daemon`() = runBlocking {
+        // A daemon from before the dumps answers -1 to a part it does not know, an older one not at all.
+        fun daemon(handles: Boolean, status: Int) = object : FakeIBinder() {
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                reply!!.writeInt(status)
+                reply.writeString("")
+                reply.writeString("")
+                reply.setDataPosition(0)
+                return handles
+            }
+        }
+        val dead = object : FakeIBinder() {
+            override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean =
+                throw android.os.DeadObjectException()
+        }
+
+        for (binder in listOf(dead, daemon(handles = true, status = -1), daemon(handles = false, status = 0))) {
+            assertNull(clientOver(binder).readAudioSystemDump(AudioDumpPart.AUDIO))
+        }
+    }
+
     @Test fun `daemon that throws is no answer, not unsupported`() = runBlocking {
         val fake = object : FakeIBinder() {
             override fun transact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean = error("boom")

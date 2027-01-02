@@ -6,6 +6,7 @@ import android.media.AudioTrack
 import android.media.ToneGenerator
 import android.os.SystemClock
 import android.util.Log
+import com.bydmate.app.diagnostics.AudioMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +18,8 @@ import kotlin.math.sin
 
 /**
  * Plays the earcons of a confirmed [AssistantOutputMethod] as generated PCM with the attributes,
- * communication mode and voice mode speech uses on it, which a [ToneGenerator] cannot do.
+ * communication mode, audio focus and voice mode speech uses on it, which a [ToneGenerator] cannot
+ * do.
  */
 class MethodBeeper(
     private val method: () -> AssistantOutputMethod?,
@@ -25,6 +27,7 @@ class MethodBeeper(
     private val communicationMode: CommunicationSpeechMode,
     private val autoVoiceDuck: AutoVoiceDuck,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val speechFocus: SpeechAudioFocus? = null,
 ) {
     /**
      * Starts the [ToneGenerator] tone [tone] of [ms] through the current method without blocking.
@@ -33,15 +36,17 @@ class MethodBeeper(
     fun play(tone: Int, ms: Int): EarconPlayback? {
         val current = method() ?: return null
         val track = openTrack(current, tone, ms) ?: return null
+        // The message chime takes no audio focus: it would stop the radio for far longer than it sounds.
+        val isFocusTone = tone != ToneGenerator.TONE_PROP_PROMPT
         // Undispatched: without the voice mode the tone starts before this returns.
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { sound(current, track, ms) }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { sound(current, track, ms, isFocusTone) }
         return EarconPlayback(stream = VoiceAudioPrefs.streamTypeForCandidate(current.candidate), started = true)
     }
 
     /** Plays the confirmation tone through [method] to its end; false when it could not be played. */
     suspend fun playThrough(method: AssistantOutputMethod): Boolean {
         val track = openTrack(method, ToneGenerator.TONE_PROP_ACK, CHECK_TONE_MS) ?: return false
-        return sound(method, track, CHECK_TONE_MS)
+        return sound(method, track, CHECK_TONE_MS, isFocusTone = true)
     }
 
     private fun openTrack(method: AssistantOutputMethod, tone: Int, ms: Int): AudioTrack? = runCatching {
@@ -65,17 +70,36 @@ class MethodBeeper(
         }
         track.setVolume(gain().coerceIn(0f, 1f))
         track
-    }.onFailure { Log.w(TAG, "beep track not built: ${method.prefValue}", it) }.getOrNull()
+    }.onFailure {
+        AudioMonitor.event("beep", "not-built") {
+            listOf("method" to method.prefValue, "error" to errorText(it))
+        }
+        Log.w(TAG, "beep track not built: ${method.prefValue}", it)
+    }.getOrNull()
 
     // False when the track refused to start.
-    private suspend fun sound(method: AssistantOutputMethod, track: AudioTrack, ms: Int): Boolean {
+    private suspend fun sound(
+        method: AssistantOutputMethod,
+        track: AudioTrack,
+        ms: Int,
+        isFocusTone: Boolean,
+    ): Boolean {
         var lease: AutoVoiceDuck.Lease? = null
         try {
             if (method.usesVoiceMode) lease = autoVoiceDuck.activateForTone()
             val endsAtMs = SystemClock.elapsedRealtime() + ms + TAIL_MS
-            if (method.usesCommunicationMode) communicationMode.sync { SystemClock.elapsedRealtime() < endsAtMs }
+            val isSounding = { SystemClock.elapsedRealtime() < endsAtMs }
+            if (method.usesCommunicationMode) communicationMode.sync(isSounding)
+            if (isFocusTone) speechFocus?.sync(method, isSounding)
             val started = runCatching { track.play() }.onFailure { Log.w(TAG, "beep not played", it) }
             delay((ms + TAIL_MS).toLong())
+            AudioMonitor.event("beep", "method") {
+                listOf(
+                    "method" to method.prefValue, "ms" to ms, "started" to started.isSuccess,
+                    "voice_mode" to autoVoiceDuck.isActive(), "frames" to track.bufferSizeInFrames,
+                    "played" to track.playbackHeadPosition, "device" to deviceLabel(track.routedDevice),
+                )
+            }
             return started.isSuccess
         } finally {
             runCatching { track.release() }

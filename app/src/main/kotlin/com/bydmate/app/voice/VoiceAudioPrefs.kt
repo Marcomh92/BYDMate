@@ -112,8 +112,9 @@ object VoiceAudioPrefs {
     /**
      * Returns the STREAM_MUSIC index a phase action must leave the media stream at while active.
      *
-     * [MediaAction.MUTE] silences the stream at index 0; [MediaAction.DUCK] and the duck fallback
-     * of a failed [MediaAction.PAUSE] use the existing near-zero duck index.
+     * [MediaAction.MUTE] silences the stream at index 0; [MediaAction.DUCK] uses the near-zero duck
+     * index. [MediaAction.PAUSE] maps to the same index only to be complete: the media policy never
+     * ducks for it, also when nothing could be paused.
      */
     fun volumeTarget(action: MediaAction): Int = when (action) {
         MediaAction.MUTE -> 0

@@ -1497,7 +1497,7 @@
     <string name="settings_output_check_hint" tools:ignore="MissingTranslation">Find in the car which method plays at the volume of the selected channel.</string>
     <string name="settings_output_check_auto_hint" tools:ignore="MissingTranslation">Select Voice, Navigation or Notifications to run the test.</string>
     <string name="settings_output_check_saved" tools:ignore="MissingTranslation">Chosen method: %1$s</string>
-    <string name="settings_output_check_intro" tools:ignore="MissingTranslation">Numbered phrases are played in different ways while the media volume is 0. Then tap the one you heard at the right volume.</string>
+    <string name="settings_output_check_intro" tools:ignore="MissingTranslation">Numbered phrases are played in different ways while the media volume is 0. Do not touch the volume knob during the test. Then tap the one you heard at the right volume.</string>
     <string name="settings_output_check_start" tools:ignore="MissingTranslation">Start</string>
     <string name="settings_output_check_again" tools:ignore="MissingTranslation">Play again</string>
     <string name="settings_output_check_clear" tools:ignore="MissingTranslation">Clear choice</string>
@@ -1511,6 +1511,9 @@
     <string name="settings_output_method_stream_6" tools:ignore="MissingTranslation">Stream 6 (Bluetooth calls)</string>
     <string name="settings_output_method_voice_mode_17" tools:ignore="MissingTranslation">Voice mode + stream 17</string>
     <string name="settings_output_method_stream_17" tools:ignore="MissingTranslation">Stream 17</string>
+    <string name="settings_output_method_focus_stream_17" tools:ignore="MissingTranslation">Stream 17 with audio focus</string>
+    <string name="settings_output_method_focus_stream_15" tools:ignore="MissingTranslation">Stream 15 with audio focus</string>
+    <string name="settings_output_check_none_hint" tools:ignore="MissingTranslation">No method has its own volume on this car, so the assistant uses the media volume.</string>
     <string name="settings_output_method_assistant" tools:ignore="MissingTranslation">Assistant audio</string>
     <string name="settings_output_method_accessibility" tools:ignore="MissingTranslation">Accessibility audio</string>
     <string name="settings_output_method_call" tools:ignore="MissingTranslation">Voice communication</string>

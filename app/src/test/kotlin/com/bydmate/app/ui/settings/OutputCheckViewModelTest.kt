@@ -74,6 +74,30 @@ class OutputCheckViewModelTest {
         verify(exactly = 3) { tts.reload() }
     }
 
+    @Test fun `none removes the saved method and shows the hint until the next action`() {
+        val vm = viewModel()
+        val key = VoiceAudioPrefs.outputMethodKey(AssistantOutputRoute.VOICE)
+        val next = listOf<Pair<String, () -> Unit>>(
+            "other choice" to { vm.choose(AssistantOutputMethod.STREAM_17) },
+            "other channel" to { vm.showRoute(AssistantOutputRoute.NAVIGATION) },
+            "new check" to { vm.start() },
+        )
+        for ((name, action) in next) {
+            vm.showRoute(AssistantOutputRoute.VOICE)
+            vm.choose(AssistantOutputMethod.FOCUS_STREAM_17)
+
+            vm.chooseNone()
+
+            assertEquals(name, null, backing[key])
+            assertEquals(name, null, vm.state.value.saved)
+            assertEquals(name, true, vm.state.value.isNoneHeard)
+
+            action()
+
+            assertEquals(name, false, vm.state.value.isNoneHeard)
+        }
+    }
+
     @Test fun `start is refused during a session, speech, a call or another volume hold`() {
         val vm = viewModel()
         val blockers: List<Pair<String, (Boolean) -> Unit>> = listOf(

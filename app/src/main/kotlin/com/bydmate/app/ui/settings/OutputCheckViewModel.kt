@@ -46,6 +46,8 @@ data class OutputCheckUiState(
     val voiceModeProblem: VoiceModeProblem? = null,
     /** Methods that made a sound in the last check: the ones the driver can choose. */
     val playedMethods: List<AssistantOutputMethod> = emptyList(),
+    /** The driver heard none of the methods in the check just answered. */
+    val isNoneHeard: Boolean = false,
 )
 
 /** Runs [OutputCheck] for the settings dialog and stores the driver's answer. */
@@ -67,7 +69,9 @@ class OutputCheckViewModel @Inject constructor(
     /** Shows [route] and its confirmed method. */
     fun showRoute(route: AssistantOutputRoute) {
         val saved = VoiceAudioPrefs.savedMethod(prefs, route)
-        _state.update { it.copy(route = route, saved = saved, methods = outputCheck.methods(route)) }
+        _state.update {
+            it.copy(route = route, saved = saved, methods = outputCheck.methods(route), isNoneHeard = false)
+        }
     }
 
     /** Plays all methods of the shown route; refused during a call or an assistant session. */
@@ -77,7 +81,7 @@ class OutputCheckViewModel @Inject constructor(
             showPhase(OutputCheckPhase.Blocked)
             return
         }
-        _state.update { it.copy(voiceModeProblem = null) }
+        _state.update { it.copy(voiceModeProblem = null, isNoneHeard = false) }
         checkJob = viewModelScope.launch {
             // Main.immediate: a session that starts restores the volume before it ducks anything.
             val watchers = listOf(
@@ -114,7 +118,13 @@ class OutputCheckViewModel @Inject constructor(
         editor.apply()
         speechStream.forget()
         ttsEngine.reload()
-        _state.update { it.copy(saved = method, phase = OutputCheckPhase.Idle) }
+        _state.update { it.copy(saved = method, phase = OutputCheckPhase.Idle, isNoneHeard = false) }
+    }
+
+    /** The driver heard no method: keeps the default and says what that means. */
+    fun chooseNone() {
+        choose(null)
+        _state.update { it.copy(isNoneHeard = true) }
     }
 
     override fun onCleared() {

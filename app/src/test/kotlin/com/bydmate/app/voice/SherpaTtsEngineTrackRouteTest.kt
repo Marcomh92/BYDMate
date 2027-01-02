@@ -1,7 +1,11 @@
 package com.bydmate.app.voice
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.AudioTrack
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import org.junit.Assert.assertEquals
@@ -209,6 +213,34 @@ class SherpaTtsEngineTrackRouteTest {
             verify(exactly = expected) { mode.sync(any()) }
             engine.stop()
         }
+    }
+
+    @Test
+    @Config(shadows = [PlayOrderAudioTrackShadow::class, FakeAudioAttributesBuilderShadow::class])
+    fun `a focus method takes focus before the first frame, another method never does`() {
+        val cases = mapOf(AssistantOutputMethod.FOCUS_STREAM_17 to "focus", AssistantOutputMethod.STREAM_17 to "write")
+        for ((method, first) in cases) {
+            val order = mutableListOf<String>()
+            PlayOrderAudioTrackShadow.onWrite = { order += "write" }
+            val audioManager = mockk<AudioManager>(relaxed = true) {
+                every { mode } returns AudioManager.MODE_NORMAL
+                every { requestAudioFocus(any<AudioFocusRequest>()) } answers {
+                    order += "focus"
+                    AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                }
+            }
+            val context = mockk<Context> { every { getSystemService(Context.AUDIO_SERVICE) } returns audioManager }
+            val focus = SpeechAudioFocus(context, { false })
+            val engine = SherpaTtsEngine(mockk(), route = { method.route }, method = { method }, speechFocus = focus)
+
+            engine.playPcm(FloatArray(100), 22_050)
+            engine.stop()
+            focus.release()
+
+            assertEquals(method.name, first, order.first())
+            assertEquals(method.name, if (method.usesFocus) 1 else 0, order.count { it == "focus" })
+        }
+        PlayOrderAudioTrackShadow.onWrite = {}
     }
 
     @Test fun `a parked track is rebuilt when the method in use changes`() {

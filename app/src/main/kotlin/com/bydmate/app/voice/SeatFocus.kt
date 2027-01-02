@@ -30,6 +30,13 @@ internal class SeatAcoustics {
     private val learned = HashMap<SpeakerSeat, Covariance>()
     private val filters = HashMap<SpeakerSeat, SeatFilter>()
 
+    /** The constants the filters are designed with, by name, for the audio monitor. */
+    val constants: List<Pair<String, Any?>>
+        get() = listOf("filter_loading" to LOADING, "filter_learning_rate" to LEARNING_RATE) +
+            MEASURED.flatMap { (seat, path) ->
+                listOf("measured_${seat.wire}_lag" to path.lag, "measured_${seat.wire}_level_db" to path.levelDb)
+            }
+
     /** The filter that listens to [seat]; the same instance until something new was learned. */
     @Synchronized
     fun filter(seat: SpeakerSeat): SeatFilter = filters.getOrPut(seat) { design(seat) }
@@ -158,7 +165,7 @@ internal class SeatAcoustics {
 
     /** How much later (samples) the passenger side microphone hears a seat, and how loud compared
      *  with the driver side one. */
-    private class Path(val lag: Double, levelDb: Double) {
+    private class Path(val lag: Double, val levelDb: Double) {
         val gain = 10.0.pow(-levelDb / 20)
     }
 

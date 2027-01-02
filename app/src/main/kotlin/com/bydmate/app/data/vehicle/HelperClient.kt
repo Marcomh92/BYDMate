@@ -94,6 +94,9 @@ data class AutoVoiceReply(
 /** TX_READ_AUDIO_DIAG answer: newline-joined lines, empty when nothing matched. */
 data class AudioDiagReply(val mcuVolumeLines: String, val streamState: String)
 
+/** A system-side view of the audio state that TX_READ_AUDIO_DIAG can read for the audio monitor. */
+enum class AudioDumpPart { AUDIO, AUDIO_POLICY, AUDIO_FLINGER, LOG_LINES }
+
 /** Result of TX_SET_CLUSTER_COVER: outcome is HelperBinderProtocol.COVER_*, detail is raw sendInfo return. */
 data class ClusterCoverReply(val outcome: Int, val detail: Int = 0)
 
@@ -492,6 +495,14 @@ interface HelperClient {
     /** The daemon's amplifier volume log lines and audio stream state (TX_READ_AUDIO_DIAG), for
      *  the output check. Null when the daemon is unreachable or too old to know the transaction. */
     suspend fun readAudioDiag(): AudioDiagReply? = null
+
+    /** One of the daemon's audio dumps (TX_READ_AUDIO_DIAG): at most 200,000 characters, with a
+     *  `[cut: ...]` or `[timeout ...]` line when incomplete. [sinceMs] (wall clock) limits
+     *  LOG_LINES to the lines from then on and is ignored for the other parts; a daemon that cannot
+     *  do that returns its recent window. Takes up to a few seconds without holding up other helper
+     *  calls; calls run one after another. Null when the daemon is unreachable or too old to know
+     *  the part. */
+    suspend fun readAudioSystemDump(part: AudioDumpPart, sinceMs: Long? = null): String? = null
 
     /** Starts the daemon's manual fault-code scan (TX_DTC_SCAN_START): 0 started, 1 busy, -1 refused,
      *  -2 daemon too old to know the code; null when the daemon is unreachable. */
@@ -1090,6 +1101,57 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
         val streams = readAudioDiagPart(HelperBinderProtocol.AUDIO_DIAG_STREAMS)
         if (mcu == null && streams == null) return null
         return AudioDiagReply(mcu?.mcuVolumeLines.orEmpty(), streams?.streamState.orEmpty())
+    }
+
+    // The daemon refuses a dump while another one runs.
+    private val dumpMutex = Mutex()
+
+    override suspend fun readAudioSystemDump(part: AudioDumpPart, sinceMs: Long?): String? {
+        val wirePart = when (part) {
+            AudioDumpPart.AUDIO -> HelperBinderProtocol.AUDIO_DIAG_DUMP_AUDIO
+            AudioDumpPart.AUDIO_POLICY -> HelperBinderProtocol.AUDIO_DIAG_DUMP_POLICY
+            AudioDumpPart.AUDIO_FLINGER -> HelperBinderProtocol.AUDIO_DIAG_DUMP_FLINGER
+            AudioDumpPart.LOG_LINES -> HelperBinderProtocol.AUDIO_DIAG_LOG_LINES
+        }
+        val logSinceMs = sinceMs.takeIf { part == AudioDumpPart.LOG_LINES }
+        return dumpMutex.withLock {
+            withContext(Dispatchers.IO) {
+                withTimeoutOrNull(AUDIO_DUMP_TIMEOUT_MS) { transactAudioDump(wirePart, logSinceMs) }
+            }
+        }
+    }
+
+    /**
+     * TX_READ_AUDIO_DIAG for a dump, sent outside [mutex]: the daemon takes seconds, serves binder
+     * calls in parallel and keeps no state for this one, while a car command waits at most
+     * [REQ_TIMEOUT_MS] for the lock. [mutex] only guards the binder lookup here.
+     */
+    private suspend fun transactAudioDump(part: Int, sinceMs: Long?): String? {
+        repeat(2) {
+            val binder = mutex.withLock { ensureBinder() } ?: return null
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(HelperBinderProtocol.DESCRIPTOR)
+                data.writeInt(part)
+                // Trailing and optional: a daemon that does not know it leaves it unread.
+                sinceMs?.let(data::writeLong)
+                if (!binder.transact(HelperBinderProtocol.TX_READ_AUDIO_DIAG, data, reply, 0)) return null
+                if (reply.dataAvail() < 4 || reply.readInt() != 0) return null
+                // A dump comes in the first string, where the output check has its MCU lines.
+                return reply.readString().orEmpty()
+            } catch (e: DeadObjectException) {
+                Log.w(TAG, "audio dump: binder dead: ${e.message}")
+                mutex.withLock { if (cached === binder) cached = null }
+            } catch (e: Exception) {
+                Log.w(TAG, "audio dump failed: ${e.message}")
+                return null
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+        return null
     }
 
     private suspend fun readAudioDiagPart(part: Int): AudioDiagReply? = transactParsed(
@@ -1934,6 +1996,8 @@ open class HelperClientImpl @Inject constructor() : HelperClient {
         private const val AUTO_VOICE_LOCK_WAIT_MS = 5_000L
         // One bounded shell read in the daemon per transaction (800 ms).
         private const val AUDIO_DIAG_TIMEOUT_MS = 1_500L
+        // A monitor dump: 1.5 s of shell reads plus masking and cutting; it holds no shared lock.
+        private const val AUDIO_DUMP_TIMEOUT_MS = 6_000L
         /** TX_READ_BATCH budget: 58 in-process transacts typically take ~100 ms; 5 s is a 50× margin. */
         const val BATCH_TIMEOUT_MS = 5_000L
         /** TX_RAISE_FREEFORM_TASK budget: two shell spawns (resolve-activity + am start).

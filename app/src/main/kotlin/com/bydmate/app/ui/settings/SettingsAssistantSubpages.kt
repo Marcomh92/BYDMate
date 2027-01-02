@@ -894,6 +894,9 @@ internal fun AssistantMorePage(
                 onClick = onNavigateToSessionTranscripts,
                 style = SettingButtonStyle.Secondary,
             )
+            AudioMonitorRows()
+            SettingDivider()
+            ChannelVolumesRow()
             SettingDivider()
             SettingActionRow(
                 title = stringResource(R.string.settings_agent_debug_row_title),

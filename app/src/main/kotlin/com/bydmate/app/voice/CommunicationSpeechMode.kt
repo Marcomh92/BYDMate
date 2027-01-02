@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.bydmate.app.assistant.signals.CallActivityProbe
+import com.bydmate.app.diagnostics.AudioMonitor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +35,8 @@ class CommunicationSpeechMode(
     // Non-null while the mode is ours. Guarded by this, like [sounds].
     private var watch: Job? = null
     private val sounds = mutableListOf<() -> Boolean>()
+    // Every write of speech asks again, so only a changed refusal is reported.
+    private val refusalReport = ReportOnChange("comm", "refused")
 
     /** Takes the mode when [isSounding] and keeps it until no registered sound is left. */
     @Synchronized
@@ -42,7 +45,11 @@ class CommunicationSpeechMode(
         val manager = audioManager ?: return
         if (watch == null) {
             val mode = manager.mode
-            if (isCallActive() || (mode != AudioManager.MODE_NORMAL && !isOwnMode(mode))) return
+            if (isCallActive() || (mode != AudioManager.MODE_NORMAL && !isOwnMode(mode))) {
+                refusalReport.report { listOf("why" to if (isCallActive()) "call" else "mode", "mode" to mode) }
+                return
+            }
+            refusalReport.forget()
             engage(manager)
             watch = scope.launch {
                 do delay(POLL_MS) while (!releaseWhenDone(manager))
@@ -56,6 +63,10 @@ class CommunicationSpeechMode(
         sounds.removeAll { !it() }
         val callMode = manager.mode == AudioManager.MODE_RINGTONE || manager.mode == AudioManager.MODE_IN_CALL
         if (sounds.isNotEmpty() && !isCallActive() && !callMode) return false
+        AudioMonitor.event("comm", "released") {
+            val why = if (sounds.isEmpty()) "sounds-done" else "call"
+            listOf("why" to why, "mode" to manager.mode)
+        }
         sounds.clear()
         release(manager)
         watch = null
@@ -64,7 +75,7 @@ class CommunicationSpeechMode(
 
     private fun engage(manager: AudioManager) {
         ownModeUntilMs = Long.MAX_VALUE
-        runCatching {
+        val result = runCatching {
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 manager.availableCommunicationDevices
@@ -73,8 +84,15 @@ class CommunicationSpeechMode(
             } else {
                 @Suppress("DEPRECATION")
                 manager.isSpeakerphoneOn = true
+                true
             }
         }.onFailure { Log.w(TAG, "communication mode not set", it) }
+        AudioMonitor.event("comm", "engaged") {
+            listOf(
+                "ok" to result.isSuccess, "speaker_set" to result.getOrNull(), "mode" to manager.mode,
+                "error" to result.exceptionOrNull()?.let(::errorText),
+            )
+        }
     }
 
     private fun release(manager: AudioManager) {
